@@ -2,11 +2,15 @@
 
 ## User control over behavior
 
+**Before the first public release, breaking changes are allowed within the requested work.** You may change or remove unreleased APIs, configuration options and data formats without separate approval. Update affected callers, tests and documentation. Explain what breaks and what users need to update. Do not add compatibility layers or workarounds unless requested.
+
+After the first public release, ask before breaking compatibility unless the user explicitly requested that change.
+
 **If you spot a problem, tell the user immediately and wait for their decision. Do not change anything on your own.**
 
 Implement exactly what the user requested. Before editing, check how the affected feature works today. Preserve existing behavior outside the requested change, including undocumented behavior, defaults, errors, side effects, timing guarantees and save compatibility.
 
-Stop if you find a possible bug, a conflict with existing functionality, an ambiguity that affects the result, or a need to change the request or add a workaround. This also applies if your own edits caused the problem.
+Stop if you find a possible bug, a conflict with functionality outside the request, an ambiguity that affects the result, or a need to change the request or add a workaround. This also applies if your own edits caused the problem.
 
 1. Tell the user what you found, how you know and what it affects. If you already made changes, say what changed.
 2. Explain the available options and their consequences. Ask one clear question about what the user wants to do.
@@ -37,7 +41,7 @@ Use `docs/proposals/` for proposed direction, `docs/research/upstream/` for pinn
 
 Verify upstream symbols and signatures against a pinned revision. Separate observations, hypotheses and proposals. Document failed experiments and verification limits. Never present placeholders as working features or claim speedups without measurements.
 
-Keep changes small and upstream edits isolated. Avoid speculative abstractions and unrelated refactors. Preserve Papyrus semantics, VM ownership, thread affinity and save compatibility. Define ownership across native boundaries. Propagate failures according to the existing contract. Never commit proprietary game assets.
+Keep changes small and upstream edits isolated. Avoid speculative abstractions and unrelated refactors. Preserve Papyrus semantics, VM ownership and thread affinity. Apply the release policy above to project save formats. Define ownership across native boundaries. Propagate failures according to the existing contract. Never commit proprietary game assets.
 
 ## Task tracking
 
@@ -70,7 +74,7 @@ Use all applicable skills. Never compress, minify or obfuscate code, including t
 ## Definition of done
 
 - [ ] The requested outcome and acceptance criteria are met.
-- [ ] Every behavioral change and workaround has explicit user authorization. No unresolved decision affects delivery.
+- [ ] Changes stay within the request. Breaking changes follow the release policy and are documented. The user explicitly requested any workarounds. No unresolved decision affects delivery.
 - [ ] The diff follows conventions and contains no unrelated edits.
 - [ ] Relevant tests pass, including failure paths. Report skipped checks and limitations. Keep work blocked if required verification is unavailable.
 - [ ] Affected documentation, links and examples are verified.
