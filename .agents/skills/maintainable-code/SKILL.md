@@ -9,6 +9,6 @@ description: Use when designing, modifying, refactoring, or reviewing code to ke
 2. Give each function one responsibility. Keep file access and user interaction outside data transformations.
 3. Reuse an existing rule when its meaning matches. Avoid introducing abstractions for hypothetical callers.
 4. Exercise a normal case, a boundary, and a failure. For refactors, compare behavior before and after. Keep tests as readable and expanded as production code.
-5. Review the diff for unrelated edits. Update affected guides under `docs/` and report which checks ran.
+5. Review the diff for unrelated edits. Update affected guides in the relevant topic folder under `docs/` and report which checks ran.
 
-See the [decoder example](../../../docs/README.md#keep-changes-local). A byte-order change belongs in the decoder and its tests. The loader should remain unchanged.
+See the [decoder example](../../../docs/development/coding-guide.md#keep-changes-local). A byte-order change belongs in the decoder and its tests. The loader should remain unchanged.

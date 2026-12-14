@@ -1,6 +1,6 @@
 # Coding guide
 
-Keep project documentation in `docs/`. Link new guides from this page. The examples below use JavaScript for illustration and do not establish a project language.
+The examples below use JavaScript for illustration and do not establish a project language.
 
 ## Make control flow visible
 

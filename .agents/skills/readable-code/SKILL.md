@@ -11,4 +11,4 @@ description: Use when writing or reviewing source code, tests, or documentation 
 4. Explain a surprising constraint in a comment when the code alone cannot convey it. Remove comments that simply repeat the operation.
 5. Read the result in order. Check that each branch has an obvious outcome and that formatting preserves the expanded structure.
 
-See the [readByte example](../../../docs/README.md#make-control-flow-visible). Check that a zero byte succeeds and an invalid offset fails.
+See the [readByte example](../../../docs/development/coding-guide.md#make-control-flow-visible). Check that a zero byte succeeds and an invalid offset fails.
