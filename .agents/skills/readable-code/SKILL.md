@@ -12,3 +12,5 @@ description: Use when writing or reviewing source code, tests, or documentation 
 5. Read the result in order. Check that each branch has an obvious outcome and that formatting preserves the expanded structure.
 
 See the [readByte example](../../../docs/development/coding-guide.md#make-control-flow-visible). Check that a zero byte succeeds and an invalid offset fails.
+
+Follow [user control over behavior](../../../AGENTS.md#user-control-over-behavior). Preserve requested and established behavior. Before any unrequested deviation or workaround, stop affected work, explain the concern to the user and wait for their explicit decision.

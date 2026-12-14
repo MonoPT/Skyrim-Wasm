@@ -12,3 +12,5 @@ description: Use when designing, modifying, refactoring, or reviewing code to ke
 5. Review the diff for unrelated edits. Update affected guides in the relevant topic folder under `docs/` and report which checks ran.
 
 See the [decoder example](../../../docs/development/coding-guide.md#keep-changes-local). A byte-order change belongs in the decoder and its tests. The loader should remain unchanged.
+
+Follow [user control over behavior](../../../AGENTS.md#user-control-over-behavior). Preserve requested and established behavior. Before any unrequested deviation or workaround, stop affected work, explain the concern to the user and wait for their explicit decision.
