@@ -1,6 +1,6 @@
 # I0 original mod launch
 
-Current status 2026-12-14. D06 closed by user decision. Use the original shipped AE DLL. D08 verified startup with the shipped AE DLL; the user confirmed normal exit in a disposable session without Skyrim-Wasm. The fresh loader log identifies Steam Skyrim `1.6.1170.0` and SKSE `2.2.6`; the OpenPapyrus log reports VM replacement and Papyrus registration. The effective DLL matched the D06 SHA-256. Still open: effective Address Library verification, D09 calls, and save, reload and menu checks. No upstream build required.
+Current status 2026-12-14. D06 closed by user decision. Use the original shipped AE DLL. D08 verified startup with the shipped AE DLL; the user confirmed normal exit in a disposable session without Skyrim-Wasm. The fresh loader log identifies Steam Skyrim `1.6.1170.0` and SKSE `2.2.6`; the OpenPapyrus log reports VM replacement and Papyrus registration. The effective DLL matched the D06 SHA-256. Completed 2026-12-14. The user confirmed the matching Address Library file (`versionlib-1-6-1170-0.bin`) was present in the deployed profile and that the disposable manual save, reload, and return to menu worked. This is user-reported verification; no fresh logs from that run were independently reviewed. [D09](D09-baseline-calls.md) records six successful caller-observed baseline passes. No upstream build required.
 
 ## Historical attempts
 
