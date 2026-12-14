@@ -2,7 +2,7 @@
 
 14 December 2026 · [Setup](../../development/setup.md) · [Opcode coverage](../../compatibility/opcodes.md) · [Game validation](../phase-e/README.md)
 
-**The developer loop runs without a game installation.** The Windows cross-build ran under Wine. OpenPapyrus still fails its own compiler check, so the results below cannot establish Skyrim compatibility.
+**The developer loop runs without a game installation.** The [hosted checks](https://github.com/MonoPT/Skyrim-Wasm/actions/runs/49316695601) passed on Ubuntu 24.04 and Windows Server 2022. The Windows cross-build also ran under Wine. OpenPapyrus still fails its own compiler check, so the results below cannot establish Skyrim compatibility.
 
 ## Infrastructure
 
@@ -13,7 +13,7 @@
 | F03 | Zig 0.14.1 produced a Windows x64 replay executable. Wine 10 ran both generated modules with the Windows Wasmtime DLL. This does not resolve the upstream clang-cl failure. |
 | F04 | One command decodes the Phase B fixture, computes expected outputs, generates WASM and executes the native runner. Separate commands inspect PEX and WASM, benchmark the loop and compile fresh PSC files. |
 | F05 | The default suite includes the Phase A isolation tests, Phase B verification and cache tests, native smoke and replay, and developer tool regressions. |
-| F06 | The proposed Linux and Windows jobs run doctor, setup and check. Native Windows results require a hosted or local Windows run. |
+| F06 | Both jobs passed doctor, setup and check on commit df83a67. The Windows job built the native runner with the Visual Studio toolchain. |
 | F07 | Ruff, clang-format, clang-tidy and rustfmt run alongside the existing justfile checks. |
 | F08–F09 | The user deferred mod staging and MO2 deployment until a real plugin exists. No test binaries are installed. |
 
@@ -21,10 +21,10 @@
 
 The [runner](../../../tools/lab.py) uses the Phase B Python instruction interpreter for expectations. The compiler shares its decoder. The native runner compiles the corresponding WASM with the Wasmtime C API 48.0.11 and calls the exported run function. The fixed fixture has no imports. Each invocation gets five million fuel units. A missing result or value mismatch fails the process.
 
-| Function | Inputs | Linux | Windows under Wine |
-| --- | --- | ---: | ---: |
-| Sum | −64 through 256, 1,000, 10,000 and 65,536 | 324 matched | 324 matched |
-| Affine | 2,000 seeded inputs and both signed 32-bit limits | 2,002 matched | 2,002 matched |
+| Function | Inputs | Linux | Windows under Wine | Native Windows |
+| --- | --- | ---: | ---: | ---: |
+| Sum | −64 through 256, 1,000, 10,000 and 65,536 | 324 matched | 324 matched | 324 matched |
+| Affine | 2,000 seeded inputs and both signed 32-bit limits | 2,002 matched | 2,002 matched | 2,002 matched |
 
 A second, synthetic trace computed outputs by formula and passed the full comparator. Regression tests reject missing or duplicate inputs, changed PEX digests, wrong results, unexpected errors, side effects and duplicate completions. The [trace guide](../../development/setup.md#comparing-an-actual-vm-trace) describes the input and recording requirements.
 

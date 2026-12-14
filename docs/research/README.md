@@ -71,7 +71,7 @@ Xmake builds a standalone runner. The just recipes cover dependency setup, inspe
 
 | Topic | Main finding |
 | --- | --- |
-| R22 · Differential testing | 2,326 reference cases matched on Linux and Windows under Wine. A live VM trace is still required. |
+| R22 · Differential testing | 2,326 reference cases matched on Linux, native Windows and Wine. A live VM trace is still required. |
 | R23 · Opcode matrix | All [36 formats](../compatibility/opcodes.md) are recognized for inspection. Eight operations are eligible within restricted functions. |
 | R24 · Values and lifetime | Preserve case-insensitive comparison, nonempty handle identity, array aliasing and owner-managed references. |
 | R25 · Dispatch | The VM searches ancestors in the requested state before retrying the empty state. New fixtures exercise parent and virtual calls, a named state and property writes. |
