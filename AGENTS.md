@@ -79,3 +79,14 @@ Use all applicable skills. Never compress, minify or obfuscate code, including t
 - [ ] Relevant tests pass, including failure paths. Report skipped checks and limitations. Keep work blocked if required verification is unavailable.
 - [ ] Affected documentation, links and examples are verified.
 - [ ] The tracker reflects the result and verification evidence.
+
+## Developer commands
+
+Keep [justfile](justfile) and the [README](README.md) in sync without waiting for a reminder. Review them on every change to tools, dependencies, source languages, tests, build targets or packaged files. Update the recipes, prerequisites, examples and current limitations in the same change.
+
+- `just build` compiles the project. Keep generated files under the ignored build directory.
+- `just dist` builds first and stages all required mod files under the ignored dist directory. Maintain the install rules for binaries, scripts, assets and required dependencies. Verify the contents against a clean staging directory. Never commit generated packages.
+- `just check` runs non-editing checks. Include compilation, tests and relevant linters as they become available. Report missing coverage.
+- `just fmt` runs the formatters for maintained source files. Add matching formatting checks to `just check`. Preserve the original uploaded proposal.
+
+Run the affected recipes before finishing. Verify that errors propagate and document anything that could not run. Remove the README warning about missing targets when the first working build and package are verified.
