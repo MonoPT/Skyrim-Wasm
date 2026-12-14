@@ -82,6 +82,8 @@ Use all applicable skills. Never compress, minify or obfuscate code, including t
 
 ## Developer commands
 
+Use Xmake for Skyrim-Wasm. Define targets, tests and mod installation rules in `xmake.lua`. Keep upstream OpenPapyrus build instructions separate. Its own CMake presets apply only to that checkout.
+
 Keep [justfile](justfile) and the [README](README.md) in sync without waiting for a reminder. Review them on every change to tools, dependencies, source languages, tests, build targets or packaged files. Update the recipes, prerequisites, examples and current limitations in the same change.
 
 - `just build` compiles the project. Keep generated files under the ignored build directory.

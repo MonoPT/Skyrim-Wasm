@@ -171,8 +171,7 @@ workspace/                       # local, not necessarily a Git repo
     ├── Cargo.toml                # Rust workspace, initially one crate
     ├── Cargo.lock
     ├── rust-toolchain.toml
-    ├── CMakeLists.txt            # native bridge build
-    ├── CMakePresets.json
+    ├── xmake.lua                 # native bridge build and mod installation
     ├── crates/
     │   ├── runtime/              # engine, stores, async, host interface
     │   └── pex-compiler/         # add when I5 starts
@@ -203,7 +202,7 @@ The tree is a target layout, not a checklist to create empty folders. Begin with
 3. On a Windows x64 development machine, install Visual Studio C++ Build Tools, CMake, the package tooling required by the fork (upstream includes vcpkg configuration), Git and Rust's MSVC target. Use the fork's actual presets and local environment template; do not replace its build system. A Linux cross-build can wait.
 4. Create an isolated mod-manager development profile and disposable saves. Keep game binaries, private paths, generated PEX from commercial content and saves out of Git. Use a single small self-authored game fixture.
 5. Build the unchanged fork once, deploy, launch and observe the plugin loading. This is an environment check, not an exhaustive regression pass.
-6. Create the extension repo and pin the selected Wasmtime release plus Rust toolchain. Prefer a supported Windows x64 release; enable only necessary features initially. Use Cargo for Rust and CMake for the C++ DLL; a Rust `staticlib` linked into the extension DLL through a C ABI is a reasonable initial choice. Check CRT/linkage and symbol/panic behavior in I3; a separate Rust DLL is an acceptable fallback.
+6. Create the extension repo and pin the selected Wasmtime release plus Rust toolchain. Prefer a supported Windows x64 release; enable only necessary features initially. Use Cargo for Rust and Xmake for the C++ DLL; a Rust `staticlib` linked into the extension DLL through a C ABI is a reasonable initial choice. Check CRT/linkage and symbol/panic behavior in I3; a separate Rust DLL is an acceptable fallback.
 7. Make build/deploy/log collection repeatable with a short script or existing tool. Copy artifacts into the isolated mod profile, never blindly overwrite the user's main installation. Build optimized-with-symbols for measurements.
 
 Illustrative shell commands after creating both repositories (replace placeholders; these are not verified upstream preset names):

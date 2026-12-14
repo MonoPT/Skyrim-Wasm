@@ -4,13 +4,24 @@ default:
 
 # Compile the project in release mode.
 build:
-    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-    cmake --build build --config Release
+    #!/bin/sh
+    set -eu
+
+    if [ ! -f xmake.lua ]; then
+        echo "No xmake.lua yet. This checkout has no build targets." >&2
+        exit 1
+    fi
+
+    xmake config -m release -o build
+    xmake build
 
 # Stage the complete mod using the project's install rules.
 dist: build
-    cmake --install build --config Release --prefix "{{ justfile_directory() }}/dist"
-    @test -s build/install_manifest.txt
+    #!/bin/sh
+    set -eu
+    xmake install -o "$PWD/dist"
+    test -d dist
+    test -n "$(find dist -type f -print -quit)"
 
 # Check formatting and tracked edits, then compile and test available targets.
 check:
@@ -20,9 +31,9 @@ check:
     git diff --check
     git diff --cached --check
 
-    if [ -f CMakeLists.txt ]; then
+    if [ -f xmake.lua ]; then
         just build
-        ctest --test-dir build -C Release --output-on-failure
+        xmake test
     fi
 
 # Format the project's justfile.

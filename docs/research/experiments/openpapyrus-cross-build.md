@@ -1,5 +1,7 @@
 # OpenPapyrus cross-compilation from Linux
 
+Skyrim-Wasm uses Xmake. These CMake commands apply only to upstream OpenPapyrus.
+
 14 December 2026 · [Source map and dependency revisions](../upstream/README.md)
 
 **Export VCPKG_ROOT before invoking CMake.** The [preset](https://github.com/Nightfallstorm/OpenPapyrus/blob/15511129e1ee5c9f5b69fd88bc7057d2b25ba6e2/CMakePresets.json#L60-L69) expands the environment variable before the project reads local-env.cmake. Setting it only in the [local settings file](https://github.com/Nightfallstorm/OpenPapyrus/blob/15511129e1ee5c9f5b69fd88bc7057d2b25ba6e2/local-env-TEMPLATE.cmake#L9-L20) leaves the toolchain path incomplete.
