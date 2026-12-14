@@ -1,7 +1,17 @@
-# I0 build and launch
+# I0 original mod launch
+
+Current status 2026-12-14. D06 closed by user decision. Use the original shipped AE DLL. D08 verified startup with the shipped AE DLL; the user confirmed normal exit in a disposable session without Skyrim-Wasm. The fresh loader log identifies Steam Skyrim `1.6.1170.0` and SKSE `2.2.6`; the OpenPapyrus log reports VM replacement and Papyrus registration. The effective DLL matched the D06 SHA-256. Still open: effective Address Library verification, D09 calls, and save, reload and menu checks. No upstream build required.
+
+## Historical attempts
 
 Blocked 2026-12-14. See docs/research/upstream/README.md. The Linux host lacks the cross-build tools on PATH. No target game session was available. Next, confirm the installed executable and matching SKSE, build unchanged upstream and capture startup, baseline caller and save/load evidence. No runtime pair has been validated.
 
 Update 2026-12-14. CMake and Ninja ran in an isolated tool directory. Configuration still needs vcpkg, clang-cl and the Windows toolchain. See docs/research/experiments/openpapyrus-cross-build.md.
 
 Update 2026-12-14. The pinned vcpkg toolchain now loads with manifest installation disabled for diagnosis. All three upstream presets failed compiler detection under clang-cl 19.1.7 because /WX makes the unrecognized -fwrapv flag fatal. No upstream files changed. See docs/research/phase-e/README.md for the diagnostic, remaining Windows dependencies and baseline scripts. Resolve the compiler configuration with the user before changing flags.
+
+Update 2026-12-14 (D06, local Windows): verified clean detached checkouts of OpenPapyrus `15511129e1ee5c9f5b69fd88bc7057d2b25ba6e2` and alandtse/CommonLibSSE-NG `ea5d53a6422ac604d8dbfaf245c09775ea8a9445`. `cmake --list-presets` (CMake 4.5.1) exited 0 and listed the SE, flatrim and VR Linux cross-build presets only. The flatrim preset leaves AE enabled for the selected Steam `1.6.1170.0` target but chainloads the Linux clang-cl toolchain. Stopped before configuration because no documented native Windows path was found. Did not reproduce the Linux compiler failure locally. No settings, flags or source changes; no DLL.
+
+Update 2026-12-14 (D06, authorized native Windows attempt): CMake 4.5.1 and Ninja 1.13.2 ran with clang-cl/lld-link 23.1.7, native x64 MSVC 14.44.35207, Windows SDK 10.0.26100.0 and vcpkg `x64-windows`. The manifest dependencies installed and the upstream `-fwrapv` / `/WX` flags passed C++ compiler detection. Configuration then exited 1 when CommonLibSSE-NG enabled C and CMake detected GNU-style Clang for C alongside MSVC-style clang-cl for C++. CMake rejects those mixed compiler frontends. Only ignored local settings and build outputs were written. No source was compiled into a DLL and nothing was installed in Skyrim.
+
+Update 2026-12-14 (D06, authorized retry): setting both `CMAKE_C_COMPILER` and `CMAKE_CXX_COMPILER` to clang-cl in a fresh native build directory resolved the mixed-frontend configuration failure. `cmake --build ../windows-native-clangcl --target OpenPapyrus` exited 1 compiling OpenPapyrus against CommonLib `ea5d53a6`: its headers do not declare `IObjectHandlePolicy::GetHandlePolicy` or `ObjectTypeInfo::LookupMemberVariable`, and `IForEachScriptObjectFunctor::Visit` takes one argument rather than two. OpenPapyrus remained at `15511129`; both revisions were checked before the retry. No source patches, revision changes, DLL, or install.

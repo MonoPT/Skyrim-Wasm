@@ -1,0 +1,26 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <span>
+
+namespace skyrim_wasm::runtime {
+
+class GuestCall {
+  public:
+    // Borrows module bytes only during construction. Each object owns one store and instance.
+    explicit GuestCall(std::span<const uint8_t> moduleBytes);
+    ~GuestCall();
+
+    GuestCall(const GuestCall &) = delete;
+    GuestCall &operator=(const GuestCall &) = delete;
+
+    // Calls run in the same instance and throw on Wasmtime errors, traps or non-i32 results.
+    int32_t invoke(int32_t input);
+
+  private:
+    struct State;
+    std::unique_ptr<State> state;
+};
+
+} // namespace skyrim_wasm::runtime

@@ -4,8 +4,8 @@ Use this path to change and test developer tools without Skyrim. It does not bui
 
 ## Prerequisites
 
-- Windows x64 with Visual Studio C++ tools in a developer shell, or x86-64 Linux with GCC/G++ and standard build tools.
-- Git, just (tested 1.59.0), Xmake 3.0+ (tested 3.0.1), Python 3.11+ with pip and venv, and rustfmt (tested with Rust 1.88). Use python on Windows or python3 on Linux. On Debian install the matching python3-venv package.
+- Windows x64 with the Visual Studio C++ x64 tools, or x86-64 Linux with GCC/G++ and standard build tools. On Windows, the build recipe selects Windows x64 and MSVC explicitly, including when launched from Git Bash. A Visual Studio developer shell is not required.
+- Git, just (tested 1.59.0), Xmake 3.0+ (tested 3.0.1), [uv](https://docs.astral.sh/uv/getting-started/installation/) and rustfmt (tested with Rust 1.88). Python and pip do not need to be on PATH.
 - PowerShell 7 or the repository launcher. Windows bootstrap uses Windows PowerShell 5.1 and requires local scripts to be allowed. Linux bootstrap uses sh, curl, tar, gzip, GNU coreutils and [PowerShell runtime dependencies](https://learn.microsoft.com/powershell/scripting/install/install-powershell-on-linux). The launchers verify the pinned archive before installation.
 
 Run at the repository root.
@@ -16,7 +16,9 @@ just setup
 just check
 ```
 
-Doctor reports tools on PATH and checks Python's minimum version. The build is the compiler and linker check. Setup creates a local virtual environment and verifies the C API and WABT downloads. Other development recipes initialize dependencies on first use. If setup fails, read the first tool error. A checksum mismatch requires checking the source and cached archive before replacing anything. Never accept a new digest solely because a download changed.
+Doctor reports tools on PATH and the uv version. The build is the compiler and linker check. Setup recreates `.tools/dev` with Python 3.12 and installs the pinned wheels using uv. If uv cannot find a suitable Python, it can download one into its user-local managed Python directory. You do not need to activate the environment. Setup also verifies the C API and WABT downloads. Other development recipes initialize dependencies on first use and replace environments created by the old pip bootstrap.
+
+If setup fails, read the first tool error. A checksum mismatch requires checking the source and cached archive before replacing anything. Never accept a new digest solely because a download changed.
 
 The [Python lock](../../tools/requirements.txt) pins wheels for both platforms. [Native hashes](../research/phase-d/artifacts.sha256) select Wasmtime C API 48.0.11. The Python experiments use wasmtime 48.0.0. The [installer](../../tools/dependencies.py) verifies WABT 1.0.39 for wasm-objdump. Keep the two runtime versions distinct in reports. Build products, the environment and downloads stay in ignored directories. No global installation is required for these dependencies.
 
@@ -30,7 +32,9 @@ The [Python lock](../../tools/requirements.txt) pins wheels for both platforms. 
 | All three and the developer tool regressions | `just test` |
 | Before review | `just fmt`, then `just check` |
 
-The formatter covers the justfile, Python tools and tests, native runner and the two existing Rust examples. The check also runs Ruff, clang-tidy and Git whitespace checks. The [CI definition](../../.github/workflows/standalone.yml) runs the default suite on Windows and Linux. It has no deployment step. Benchmark timings are excluded from pass criteria.
+The formatter covers the justfile, Python tools and tests, native replay CLI, reusable guest call and the two existing Rust examples. The check also runs Ruff, clang-tidy and Git whitespace checks. The [CI definition](../../.github/workflows/standalone.yml) runs the default suite on Windows and Linux. It has no deployment step. Benchmark timings are excluded from pass criteria.
+
+`just test` and `just check` also exercise the native runner with a self-authored WAT fixture that returns 41 for input 0. They verify that a missing export, wrong result type, deliberate trap and fuel exhaustion fail without reporting a successful comparison. No game files are used.
 
 ```sh
 just test-compatibility
@@ -47,7 +51,7 @@ The benchmark writes build/fixtures/timing.csv. It excludes compilation, discard
 
 Run `just cross` with Zig 0.14.1 on Linux to produce build/windows/replay.exe and wasmtime.dll. Keep them together. This builds the test runner with the GNU Windows ABI. It cannot replace the MSVC toolchain needed to validate a real plugin.
 
-For `just compile-papyrus`, set CAPRICA to the absolute path of [Caprica 0.3.0](https://github.com/Orvid/Caprica/releases/tag/v0.3.0/). Use Wine on Linux, optionally setting WINE to a launcher path. See the [tested binary digest and Wine requirements](../research/phase-e/README.md#reproduce-the-cloud-run). The command compiles Probe, ValueBase and ValueChild in a new build/caprica directory and checks the emitted instructions. It prints the directory for inspection. No files are installed in Skyrim.
+For `just compile-papyrus`, set CAPRICA to the absolute path of [Caprica 0.3.0](https://github.com/Orvid/Caprica/releases/tag/v0.3.0/). Use Wine on Linux, optionally setting WINE to a launcher path. See the [tested binary digest and Wine requirements](../research/phase-e/README.md#reproduce-the-cloud-run). Each run writes five files to a fresh `build/caprica/` subdirectory: `Probe.pex`, `ValueBase.pex`, `ValueChild.pex`, `PhaseEControl.pex` and `PhaseECaller.pex`. The recipe checks the instructions in all five files, including the Phase E call targets and how the callers use their results. The recipe prints the output directory so you can inspect `PhaseECaller.pex` with `just inspect-pex`. No files are installed in Skyrim.
 
 ## Comparing an actual VM trace
 

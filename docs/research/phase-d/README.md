@@ -115,4 +115,4 @@ wine build/windows/probe.exe
 
 The Wine step requires a working x64 prefix. For the negative control copy only probe.exe and extension.dll to another empty directory, ensure the runtime is outside the search path and expect exit 3. Keep the executable directory private to this experiment.
 
-**Next step.** Phase E should begin with a clean OpenPapyrus build, an exact game and SKSE version pair, and an unchanged nested Papyrus call. Collect the baseline log, return value and save/load result before introducing an extension.
+**Next step.** Phase E should begin with the original mod’s shipped DLL, an exact game and SKSE version pair, and an unchanged nested Papyrus call. Collect the baseline log, return value and save/load result before introducing an extension.

@@ -9,7 +9,7 @@ default:
 doctor:
     @doctor
 
-# Install verified dependencies locally.
+# Create the uv virtual environment and install verified dependencies.
 setup:
     @setup
 
@@ -53,7 +53,7 @@ test-compatibility:
 compare-trace file:
     @compare-trace {{ file }}
 
-# Compile the self-authored scripts with Caprica.
+# Compile five standalone Papyrus fixtures with Caprica.
 compile-papyrus:
     @compile-papyrus
 

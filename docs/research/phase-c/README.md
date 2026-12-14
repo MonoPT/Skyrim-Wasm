@@ -73,7 +73,7 @@ The Linux library copied a versioned, size-checked callback table from Python. I
 
 **Recommended upstream sequence**
 
-1. In a pinned fork, trace one selected nested call and compare return value, frame ownership, errors and scheduling with the unchanged VM. Leave unrelated calls untouched. Never rerun a partially executed function after a trap.
+1. With the hook on the verified original DLL, trace one selected nested call and compare return value, frame ownership, errors and scheduling with the unchanged VM. Leave unrelated calls untouched. Never rerun a partially executed function after a trap.
 2. Propose a small optional execution interface upstream with a version, size, opaque IDs, explicit completion states and lifecycle notifications. Keep frame creation, latent transitions and save ordering inside OpenPapyrus. Keep Wasmtime, bindings and package resolution in a separate consumer. No C++ containers or allocator ownership cross the DLL boundary.
 3. Test missing and incompatible consumers, new game, failed load and revert. Stop intake, invalidate generations, cancel queued work and drain active callbacks before releasing provider memory. Validate the handshake with two SKSE DLLs before relying on it. No upstream change or acceptance is assumed.
 

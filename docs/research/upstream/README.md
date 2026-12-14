@@ -16,9 +16,11 @@ These are local shallow clones. The links below use their exact commits. The pro
 
 ## First build candidate
 
+Historical build notes follow. The [current integration plan](../../proposals/integration.md) requires the shipped AE DLL.
+
 Try Skyrim SE 1.5.97 with SKSE 2.0.20 if that executable is available. The [SKSE tag](https://github.com/ianpatt/skse64/blob/0d6c91dc84f1d384da113bec9e298867a5c86ce1/skse64_common/skse_version.h#L42-L43) names that pairing. The [current SKSE checkout](https://github.com/ianpatt/skse64/blob/25b72352adb6543fa6d0bd3795780672b2e238e0/skse64_common/skse_version.h#L65-L66) targets 1.7.104 with SKSE 2.3.1. Do not mix them. OpenPapyrus cites [1.5.97 as its source reference](https://github.com/Nightfallstorm/OpenPapyrus/blob/15511129e1ee5c9f5b69fd88bc7057d2b25ba6e2/README.md#L3-L18). Its [constructor hook](https://github.com/Nightfallstorm/OpenPapyrus/blob/15511129e1ee5c9f5b69fd88bc7057d2b25ba6e2/src/hook/hooks.h#L55-L83) selects different locations by runtime. These facts alone cannot establish plugin compatibility.
 
-**CommonLib selection matters.** OpenPapyrus calls PushFrame and PopFrame. The [CharmedBaryon Stack declaration](CommonLibSSE-NG:include/RE/S/Stack.h:64-80) lacks both methods. The [alandtse ng branch](https://github.com/alandtse/CommonLibSSE-NG/blob/ea5d53a6422ac604d8dbfaf245c09775ea8a9445/include/RE/S/Stack.h#L70-L90) exposes both and the [upstream Linux guide](https://github.com/Nightfallstorm/OpenPapyrus/blob/15511129e1ee5c9f5b69fd88bc7057d2b25ba6e2/linux-cross-compile/README.md#L1-L5) points to this fork. Use the pinned alandtse checkout for the first build attempt. Matching declarations are only a preliminary check.
+**CommonLib selection matters.** OpenPapyrus calls PushFrame and PopFrame. The [CharmedBaryon Stack declaration](CommonLibSSE-NG:include/RE/S/Stack.h:64-80) lacks both methods. The [alandtse ng branch](https://github.com/alandtse/CommonLibSSE-NG/blob/ea5d53a6422ac604d8dbfaf245c09775ea8a9445/include/RE/S/Stack.h#L70-L90) exposes both and the [upstream Linux guide](https://github.com/Nightfallstorm/OpenPapyrus/blob/15511129e1ee5c9f5b69fd88bc7057d2b25ba6e2/linux-cross-compile/README.md#L1-L5) points to this fork. The first build attempt used the pinned alandtse checkout. Matching declarations are only a preliminary check.
 
 The [CMake entry point](https://github.com/Nightfallstorm/OpenPapyrus/blob/15511129e1ee5c9f5b69fd88bc7057d2b25ba6e2/CMakeLists.txt#L1-L11) requires CMake 3.22 or later and local-env.cmake. Copy the [template](https://github.com/Nightfallstorm/OpenPapyrus/blob/15511129e1ee5c9f5b69fd88bc7057d2b25ba6e2/local-env-TEMPLATE.cmake#L1-L20) locally and set CLIB_PATH, LLVM MinGW, Windows SDK and CRT via xwin, and vcpkg. Keep local paths out of Git. Preserve the [dependency baseline](https://github.com/Nightfallstorm/OpenPapyrus/blob/15511129e1ee5c9f5b69fd88bc7057d2b25ba6e2/vcpkg.json#L1-L18). The [SE debug preset](https://github.com/Nightfallstorm/OpenPapyrus/blob/15511129e1ee5c9f5b69fd88bc7057d2b25ba6e2/CMakePresets.json#L117-L165) uses Ninja and clang-cl. For a prepared Linux host, the intended commands from OpenPapyrus are
 
@@ -41,7 +43,7 @@ This Linux x86-64 workspace returned “cmake: command not found” on preset di
 
 Use an unchanged caller that assigns the result of a zero-argument global integer function to a local, then adds one. Give the original function a body returning 7. Record the caller's result of 8 with upstream alone.
 
-In a disposable fork, test a branch in ScriptFunction::Call after stack validation and before kSetupForVM. Require a tasklet caller, a nested frame, and the exact fixture type, state, name and signature. The [function metadata](https://github.com/Nightfallstorm/OpenPapyrus/blob/15511129e1ee5c9f5b69fd88bc7057d2b25ba6e2/src/engine/BSScript/Internal/ScriptFunction.cpp#L29-L59) helps distinguish unrelated calls. Write a typed integer 41 to the stack return slot and report kCompleted. Leave frame removal and destination assignment to the VM. Manually popping or calling AttemptFunctionReturn here risks processing the same return twice.
+Verify whether a hook in the shipped DLL can preserve stack validation and intercept before kSetupForVM in ScriptFunction::Call. Stop if that cannot be established. Require a tasklet caller, a nested frame, and the exact fixture type, state, name and signature. The [function metadata](https://github.com/Nightfallstorm/OpenPapyrus/blob/15511129e1ee5c9f5b69fd88bc7057d2b25ba6e2/src/engine/BSScript/Internal/ScriptFunction.cpp#L29-L59) helps distinguish unrelated calls. Write a typed integer 41 to the stack return slot and report kCompleted. Leave frame removal and destination assignment to the VM. Manually popping or calling AttemptFunctionReturn here risks processing the same return twice.
 
 | Check | Expected observation |
 | --- | --- |
@@ -62,6 +64,6 @@ Record the stack ID, frame depth, thread, call result, return slot and caller de
 
 ## Evidence still needed
 
-Finish I0 with an unmodified launch on a disposable profile. Record executable version, SKSE version, matching Address Library data, compiler, dependency pins, build log and plugin log. Look for both DLL initialization and “VM replacement set!” and run the baseline caller. Test save, reload and return to menu before introducing the probe.
+Finish I0 with an unmodified launch on a disposable profile. Record executable version, SKSE version, matching Address Library data, original mod version, loaded DLL hash and plugin log. Look for both DLL initialization and “VM replacement set!” and run the baseline caller. Test save, reload and return to menu before introducing the probe.
 
 Only then run I1 above. Separately test Wasmtime loading and cancellation in process (I3). Neither a successful scalar return nor a standalone WASM benchmark establishes latent calls, persistence, PEX equivalence or speedup. Defer a permanent backend interface until those paths have evidence.

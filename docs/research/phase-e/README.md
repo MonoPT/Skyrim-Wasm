@@ -4,7 +4,11 @@
 
 **In-game validation is blocked at G01.** The cloud machine ran the Windows Wasmtime DLL under Wine with WebAssembly generated from fresh Skyrim PEX files. It has no installed Skyrim executable or SKSE loader. No OpenPapyrus DLL was built or loaded. The tests below establish a repeatable comparison for the first game session.
 
-## G01 · Unmodified OpenPapyrus build
+## G01 · Original OpenPapyrus launch
+
+Follow the [current integration plan](../../proposals/integration.md). Verify the installed original mod and capture startup without Skyrim-Wasm. The earlier build failures below no longer block G01.
+
+### Historical build attempts
 
 Used an archive of [OpenPapyrus 15511129](https://github.com/Nightfallstorm/OpenPapyrus/tree/15511129e1ee5c9f5b69fd88bc7057d2b25ba6e2), [alandtse CommonLibSSE-NG ea5d53a6](https://github.com/alandtse/CommonLibSSE-NG/tree/ea5d53a6422ac604d8dbfaf245c09775ea8a9445) and the [vcpkg baseline](https://github.com/microsoft/vcpkg/tree/ee12231b20c95013c6638d845d04c91559a1d1ff) declared in the OpenPapyrus manifest. No upstream flags or source files changed. The local settings file came from the template. The SDK and LLVM MinGW paths were unpopulated.
 

@@ -2,11 +2,11 @@
 
 Created 2026-12-14. Local Codex task. Run one task per session.
 
-**Prerequisites** — D05 and D08. Needs an approved way to invoke Papyrus in the isolated session.
+**Prerequisites** — D05 and D08. Recheck the D08 DLL hash with no hook active. Needs an approved way to invoke Papyrus in the isolated session.
 
 **Outcome** — Record the actual return values and execution counts of the unchanged fixtures.
 
-**Read first** — docs/research/phase-e/README.md (First in-game baseline), docs/research/phase-e/PhaseECaller.psc, docs/research/phase-e/PhaseEControl.psc
+**Read first** — [Integration plan](../../../docs/proposals/integration.md), docs/research/phase-e/README.md (First in-game baseline), docs/research/phase-e/PhaseECaller.psc, docs/research/phase-e/PhaseEControl.psc
 
 ## Work
 
@@ -21,7 +21,7 @@ Created 2026-12-14. Local Codex task. Run one task per session.
 
 If blocked, record the exact missing dependency or failed check, move this file to blocked/ and tell the user. Ask before changing behavior or adding a workaround. Keep private paths, credentials, binaries and raw logs out of Git.
 
-D10 needs this baseline. R22 still requires the separate full input manifest and a genuine trace.
+Complete the I0 disposable save, reload and return-to-menu checks before D10. Record the results in i0-runtime. R22 still requires the separate full input manifest and a genuine trace.
 
 ## Completion
 

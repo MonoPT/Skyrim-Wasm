@@ -4,9 +4,9 @@ Created 2026-12-14. Local Codex task. Run one task per session.
 
 **Prerequisites** — D07 and D11. Confirm the user-approved runtime linkage and failure behavior before integration.
 
-**Outcome** — Replace only the selected test constant with one bounded Wasmtime call in the isolated fork.
+**Outcome** — Replace only the selected test constant with one bounded Wasmtime call through the Skyrim-Wasm hook on the original mod.
 
-**Read first** — src/runtime/ from D03, D07 fixture, docs/research/phase-d/README.md, upstream ScriptFunction::Call and the D11 patch
+**Read first** — [Integration plan](../../../docs/proposals/integration.md), src/runtime/ from D03, D07 fixture, docs/research/phase-d/README.md, upstream ScriptFunction::Call and the D11 hook
 
 ## Work
 
@@ -15,7 +15,7 @@ Created 2026-12-14. Local Codex task. Run one task per session.
 - [ ] Use the D07 module and the D11 selector. Verify the runtime version, initialize outside the hot path and make store ownership explicit. Do not share a live store between concurrent VM calls. Keep native exceptions inside the adapter.
 - [ ] Call run(0) for the selected zero-argument fixture. Pass the guest's integer to the same completion path. No second execution, silent interpreter retry, literal result substitution or new public ABI.
 - [ ] Run D09 with selection on and off. Prove the value came from WASM by changing the test module alone to return 40 and observing 41 in Baseline. Restore the original module. Test the approved failure cases separately.
-- [ ] Run `just check` in Skyrim-Wasm and the fork's build and game tests. Record both revisions, module hash and results.
+- [ ] Run `just check` in Skyrim-Wasm and repeat the isolated game tests with the original mod. Record the Skyrim-Wasm revision, loaded DLL hash, module hash and results.
 - [ ] Review the diff and run affected checks. Preserve unrelated work. Do not stage a mod or write to MO2.
 
 ## Decisions and handoff

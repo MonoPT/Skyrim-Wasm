@@ -1,8 +1,8 @@
 # Skyrim-Wasm research
 
-**Phase F standalone tools are available. Phase E game validation is blocked.** Windows Wasmtime executed two functions translated from Skyrim PEX under Wine. The next step is to build unchanged OpenPapyrus and run a baseline in Skyrim. All three upstream presets currently fail the compiler check. No game performance, mod compatibility or save compatibility claim has been verified.
+**Phase F standalone tools are available. Phase E game validation is blocked.** Windows Wasmtime executed two functions translated from Skyrim PEX under Wine. The next game test requires the original OpenPapyrus mod. Verify its shipped AE DLL before testing a runtime hook. No game performance, mod compatibility or save compatibility claim has been verified.
 
-[Developer setup](../development/setup.md) · [Phase F results](phase-f/README.md) · [Main proposal](../proposals/README.md) · [Phase E results and blockers](phase-e/README.md) · [Distribution review](phase-d/distribution.md)
+[Developer setup](../development/setup.md) · [Phase F results](phase-f/README.md) · [Current integration plan](../proposals/integration.md) · [Original proposal](../proposals/README.md) · [Phase E results and blockers](phase-e/README.md) · [Distribution review](phase-d/distribution.md)
 
 ## Initial investigations
 

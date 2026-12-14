@@ -6,11 +6,14 @@ Set-Location (Split-Path $PSScriptRoot -Parent)
 
 $command, $file = $Recipe -split ' ', 2
 $platform = if ($IsWindows) { 'windows' } else { 'linux' }
-$bootstrap = if ($IsWindows) { 'python' } else { 'python3' }
-$bin = if ($IsWindows) { '.tools/dev/Scripts' } else { '.tools/dev/bin' }
-$python = Join-Path $bin 'python'
+$pythonVersion = '3.12'
+$venv = '.tools/dev'
+$bin = if ($IsWindows) { "$venv/Scripts" } else { "$venv/bin" }
+$python = if ($IsWindows) { "$bin/python.exe" } else { "$bin/python" }
 $requirements = 'tools/requirements.txt'
-$stamp = '.tools/dev/requirements.sha256'
+$stamp = "$venv/dependencies.stamp"
+$nativeSources = @('tools/replay.cpp', 'src/runtime/guest_call.cpp')
+$nativeHeaders = @('src/runtime/guest_call.h')
 $env:PYTHONDONTWRITEBYTECODE = '1'
 $env:RUFF_CACHE_DIR = Join-Path $PWD 'build/ruff'
 
@@ -29,23 +32,33 @@ function Initialize-Dependencies {
         throw 'The standalone toolchain supports Windows and Linux x64.'
     }
 
-    $hash = (Get-FileHash $requirements).Hash
+    $requirementsHash = (Get-FileHash $requirements).Hash
+    $expectedStamp = "uv $pythonVersion $requirementsHash"
+    $environmentReady = (Test-Path $python -PathType Leaf) -and
+        (Test-Path $stamp -PathType Leaf) -and
+        ((Get-Content $stamp -Raw).Trim() -eq $expectedStamp)
 
-    if (!(Test-Path $stamp) -or (Get-Content $stamp -Raw).Trim() -ne $hash -or $command -eq 'setup') {
-        Invoke-ProjectTool $bootstrap @('-m', 'venv', '.tools/dev')
-        Invoke-ProjectTool $python @(
-            '-m', 'pip', 'install', '--disable-pip-version-check',
-            '--require-hashes', '--only-binary=:all:', '-r', $requirements
+    if (!$environmentReady -or $command -eq 'setup') {
+        Invoke-ProjectTool uv @('venv', '--python', $pythonVersion, '--clear', $venv)
+        Invoke-ProjectTool uv @(
+            'pip', 'sync', '--python', $python,
+            '--require-hashes', '--only-binary', ':all:', $requirements
         )
 
-        Set-Content $stamp $hash
+        Set-Content $stamp $expectedStamp
     }
 
     Invoke-ProjectTool $python @('-B', 'tools/dependencies.py', $platform)
 }
 
 function Build-Project {
-    Invoke-ProjectTool xmake @('config', '-m', 'release', '-o', 'build')
+    $options = @('config', '-m', 'release', '-o', 'build')
+
+    if ($IsWindows) {
+        $options += @('--plat=windows', '--arch=x64', '--toolchain=msvc')
+    }
+
+    Invoke-ProjectTool xmake $options
     Invoke-ProjectTool xmake @('build')
 }
 
@@ -90,16 +103,17 @@ function Test-Formatting {
     Invoke-ProjectTool git @('diff', '--cached', '--check')
     Invoke-ProjectTool "$bin/ruff" @('format', '--check', 'tools', 'tests')
     Invoke-ProjectTool "$bin/ruff" @('check', 'tools', 'tests')
-    Invoke-ProjectTool "$bin/clang-format" @('--dry-run', '--Werror', 'tools/replay.cpp')
-    Invoke-ProjectTool "$bin/clang-tidy" @(
-        'tools/replay.cpp', '--', '-std=c++20', '-isystem', ".tools/wasmtime-$platform/include"
-    )
+    Invoke-ProjectTool "$bin/clang-format" (@('--dry-run', '--Werror') + $nativeSources + $nativeHeaders)
+    Invoke-ProjectTool "$bin/clang-tidy" ($nativeSources + @(
+        '--header-filter=guest_call\.h$', '--', '-std=c++20', '-Isrc/runtime',
+        '-isystem', ".tools/wasmtime-$platform/include"
+    ))
 }
 
 function Show-Environment {
     $missing = @()
 
-    foreach ($tool in @('git', 'just', 'xmake', 'rustfmt', $bootstrap)) {
+    foreach ($tool in @('git', 'just', 'xmake', 'rustfmt', 'uv')) {
         $path = Get-Command $tool -CommandType Application -ErrorAction SilentlyContinue |
             Select-Object -First 1
 
@@ -117,6 +131,8 @@ function Show-Environment {
 
     if ($compiler) {
         Write-Host "Compiler $($compiler.Source)"
+    } elseif ($IsWindows) {
+        Write-Host 'Compiler: Xmake will look for Visual Studio C++ tools at build time.'
     } else {
         $missing += ($compilers -join ' or ')
     }
@@ -130,11 +146,7 @@ function Show-Environment {
         throw "Install the missing prerequisites listed in README.md — $($missing -join ', ')"
     }
 
-    & $bootstrap -c 'import sys; print(sys.version); sys.exit(int(sys.version_info < (3, 11)))'
-
-    if ($LASTEXITCODE -ne 0) {
-        throw 'Install Python 3.11 or later with venv and pip.'
-    }
+    Invoke-ProjectTool uv @('--version')
 }
 
 function Compile-Fixtures {
@@ -145,11 +157,12 @@ function Compile-Fixtures {
     $output = Join-Path $PWD "build/caprica/$([guid]::NewGuid())"
     New-Item -ItemType Directory -Path $output | Out-Null
     Copy-Item docs/research/phase-b/Probe.psc, docs/research/phase-b/Probe.flg, tests/*.psc $output
+    Copy-Item docs/research/phase-e/PhaseEControl.psc, docs/research/phase-e/PhaseECaller.psc $output
 
     Push-Location $output
 
     try {
-        foreach ($script in @('Probe', 'ValueBase', 'ValueChild')) {
+        foreach ($script in @('Probe', 'ValueBase', 'ValueChild', 'PhaseEControl', 'PhaseECaller')) {
             $options = @('-g', 'skyrim', '-f', 'Probe.flg', '--enable-debug-info=0', "$script.psc")
 
             if ($IsWindows) {
@@ -188,6 +201,7 @@ Initialize-Dependencies
 switch ($command) {
     'setup' {
         Show-Environment
+        Invoke-ProjectTool $python @('--version')
     }
     'build' {
         Build-Project
@@ -208,7 +222,7 @@ switch ($command) {
         Format-Rust
         Invoke-ProjectTool just @('--unstable', '--fmt')
         Invoke-ProjectTool "$bin/ruff" @('format', 'tools', 'tests')
-        Invoke-ProjectTool "$bin/clang-format" @('-i', 'tools/replay.cpp')
+        Invoke-ProjectTool "$bin/clang-format" (@('-i') + $nativeSources + $nativeHeaders)
     }
     'test' {
         Test-Project

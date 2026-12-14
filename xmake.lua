@@ -6,7 +6,8 @@ add_rules("mode.release", "mode.debug")
 target("replay")
     set_kind("binary")
     set_targetdir("build/bin")
-    add_files("tools/replay.cpp")
+    add_files("tools/replay.cpp", "src/runtime/guest_call.cpp")
+    add_includedirs("src/runtime")
     add_sysincludedirs(".tools/wasmtime-$(plat)/include")
     add_linkdirs(".tools/wasmtime-$(plat)/lib")
     add_tests("smoke")
@@ -32,7 +33,8 @@ target("windows-replay")
 
         os.vrunv("zig", {
             "c++", "-target", "x86_64-windows-gnu", "-O2", "-std=c++20",
-            "-I" .. sdk .. "/include", "tools/replay.cpp",
+            "-I" .. sdk .. "/include", "-Isrc/runtime", "tools/replay.cpp",
+            "src/runtime/guest_call.cpp",
             sdk .. "/lib/wasmtime.dll.lib", "-o", "build/windows/replay.exe"
         })
 

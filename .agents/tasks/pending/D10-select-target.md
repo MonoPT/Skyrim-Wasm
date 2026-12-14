@@ -2,19 +2,19 @@
 
 Created 2026-12-14. Local Codex task. Run one task per session.
 
-**Prerequisites** — D09 and explicit assignment to work in a disposable OpenPapyrus fork.
+**Prerequisites** — D09, completed I0 checks and authorization for an observation-only Skyrim-Wasm hook.
 
 **Outcome** — Identify one nested target without yet changing any return value.
 
-**Read first** — docs/research/upstream/README.md (First experiment after a clean launch), upstream src/engine/README.md and src/engine/BSScript/Internal/ScriptFunction.cpp
+**Read first** — [Integration plan](../../../docs/proposals/integration.md), docs/research/upstream/README.md (First experiment after a clean launch), upstream src/engine/README.md and src/engine/BSScript/Internal/ScriptFunction.cpp
 
 ## Work
 
 - [ ] Read AGENTS.md and applicable skills. Find prerequisite records by ID across .agents/tasks/. Confirm their evidence. Move this file to ongoing/ when assigned and record the start date.
-- [ ] Verify the fork starts from D06 and read its own instructions. Work only in the experimental engine path. Never edit src/reference.
-- [ ] Inspect the actual metadata available in ScriptFunction::Call. Isolate a predicate requiring the approved test build, a valid nested tasklet call, PhaseECaller, empty state, Original, global, zero arguments and Int result. Confirm the selected fixture identity. If information is unavailable, stop rather than broadening the match.
-- [ ] Test the predicate with the target, PhaseEControl.Original, wrong state, wrong signature, a top-level call and a disabled build. Keep the existing dispatch path intact for every case.
-- [ ] Build the fork. Use a debugger or an approved test-only diagnostic to confirm selection without modifying return slots. Repeat D09. Identify the fork commit or local diff for handoff.
+- [ ] Work in Skyrim-Wasm only. Verify the loaded original DLL hash, initialization order, target and calling convention against D06 and its matching PDB. Test absent and mismatched modules. Report failures and install no hook in either case. Never rebuild or replace OpenPapyrus.
+- [ ] Inspect the actual metadata available in ScriptFunction::Call. Isolate a predicate requiring the verified original DLL and enabled test hook, a valid nested tasklet call, PhaseECaller, empty state, Original, global, zero arguments and Int result. Confirm the selected fixture identity. If information is unavailable, stop rather than broadening the match.
+- [ ] Test the predicate with the target, PhaseEControl.Original, wrong state, wrong signature, a top-level call and a disabled hook. Keep the existing dispatch path intact for every case.
+- [ ] Build only Skyrim-Wasm with Xmake. Forward all calls to the original exactly once. Use a debugger or an approved test-only diagnostic to confirm selection without modifying return slots. Repeat D09. Record the Skyrim-Wasm revision, original DLL hash and hook verification evidence.
 - [ ] Review the diff and run affected checks. Preserve unrelated work. Do not stage a mod or write to MO2.
 
 ## Decisions and handoff

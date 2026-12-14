@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import lab  # noqa: E402
 from dependencies import verify  # noqa: E402
 from pex_info import Inspector, OPCODES  # noqa: E402
+from verify_fixtures import check_phase_e  # noqa: E402
 
 
 class InspectorTests(unittest.TestCase):
@@ -57,11 +58,201 @@ class InspectorTests(unittest.TestCase):
                 Inspector(bytes.fromhex(encoded)).instruction(0, 1)
 
 
+class PhaseEFixtureTests(unittest.TestCase):
+    def setUp(self):
+        # Reduced snapshot of Caprica 0.3.0's decoded Phase E fixtures.
+        def decoded_function(name, parameters, code):
+            return {
+                "name": name,
+                "parameters": parameters,
+                "result": "Int",
+                "global": True,
+                "native": False,
+                "instructions": [
+                    {
+                        "op": opcode,
+                        "operands": [
+                            {"identifier": value} if isinstance(value, str) else value
+                            for value in operands
+                        ],
+                    }
+                    for opcode, operands in code
+                ],
+            }
+
+        def decoded_call(name, owner, target, parameters, arguments):
+            return decoded_function(
+                name,
+                parameters,
+                [
+                    ("CALLSTATIC", [owner, target, "::temp0", *arguments]),
+                    ("ASSIGN", ["result", "::temp0"]),
+                    ("IADD", ["::temp0", "result", 1]),
+                    ("RETURN", ["::temp0"]),
+                ],
+            )
+
+        self.baseline = decoded_call("Baseline", "phaseECaller", "Original", [], [])
+        self.control_call = decoded_call("Control", "phaseEControl", "Original", [], [])
+        self.nested = decoded_call(
+            "Nested", "probe", "Affine", [("value", "Int")], ["value"]
+        )
+        caller_original = decoded_function("Original", [], [("RETURN", [7])])
+        self.control_original = decoded_function("Original", [], [("RETURN", [7])])
+        self.caller = {
+            "name": "PhaseECaller",
+            "states": [
+                {
+                    "name": "",
+                    "functions": [
+                        self.baseline,
+                        self.control_call,
+                        self.nested,
+                        caller_original,
+                    ],
+                }
+            ],
+        }
+        self.control = {
+            "name": "PhaseEControl",
+            "states": [{"name": "", "functions": [self.control_original]}],
+        }
+
+    def test_decoded_phase_e_calls(self):
+        check_phase_e(self.caller, self.control)
+
+    def test_wrong_control_owner(self):
+        self.control_call["instructions"][0]["operands"][0] = {
+            "identifier": "phaseECaller"
+        }
+
+        with self.assertRaisesRegex(
+            ValueError,
+            r"PhaseECaller\.Control: expected call to phaseEControl\.Original",
+        ):
+            check_phase_e(self.caller, self.control)
+
+    def test_missing_increment(self):
+        del self.baseline["instructions"][2]
+        self.baseline["instructions"][2]["operands"][0] = {"identifier": "result"}
+
+        with self.assertRaisesRegex(
+            ValueError, r"PhaseECaller\.Baseline: expected increment"
+        ):
+            check_phase_e(self.caller, self.control)
+
+    def test_wrong_nested_argument(self):
+        self.nested["instructions"][0]["operands"][-1] = 16
+
+        with self.assertRaisesRegex(
+            ValueError, r"PhaseECaller\.Nested: expected call to probe\.Affine"
+        ):
+            check_phase_e(self.caller, self.control)
+
+    def test_control_original_is_global(self):
+        self.control_original["global"] = False
+
+        with self.assertRaisesRegex(
+            ValueError,
+            r"PhaseEControl\.Original: expected a scripted global Int function",
+        ):
+            check_phase_e(self.caller, self.control)
+
+
 class ReplayTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.folder = Path(directory.name)
+
+    def test_fixed_guest_contract(self):
+        fixture = Path(__file__).with_name("fixtures") / "fixed_return.wat"
+        fixed_module = self.folder / "fixed_return.wasm"
+        fixed_module.write_bytes(wasmtime.wat2wasm(fixture.read_text(encoding="utf-8")))
+
+        cases = self.folder / "cases.txt"
+        cases.write_text("0 41\n", encoding="utf-8")
+
+        def run_module(module):
+            return subprocess.run(
+                [lab.EXECUTABLE, module, cases],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=10,
+            )
+
+        def assert_fixed_return():
+            result = run_module(fixed_module)
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "1 native comparisons passed\n")
+            self.assertEqual(result.stderr, "")
+
+        assert_fixed_return()
+
+        failure_cases = (
+            (
+                "missing_export",
+                """
+                (module
+                    (func (param i32) (result i32)
+                        i32.const 41
+                    )
+                )
+                """,
+                "Missing export run",
+            ),
+            (
+                "wrong_signature",
+                """
+                (module
+                    (func (export "run") (param i32) (result i64)
+                        i64.const 41
+                    )
+                )
+                """,
+                "Expected an i32 result",
+            ),
+            (
+                "deliberate_trap",
+                """
+                (module
+                    (func (export "run") (param i32) (result i32)
+                        unreachable
+                    )
+                )
+                """,
+                "wasm `unreachable` instruction executed",
+            ),
+            (
+                "fuel_exhaustion",
+                """
+                (module
+                    (func (export "run") (param i32) (result i32)
+                        (loop $repeat
+                            br $repeat
+                        )
+                        unreachable
+                    )
+                )
+                """,
+                "all fuel consumed by WebAssembly",
+            ),
+        )
+
+        for name, source, diagnostic in failure_cases:
+            with self.subTest(case=name):
+                module = self.folder / f"{name}.wasm"
+                module.write_bytes(wasmtime.wat2wasm(source))
+
+                result = run_module(module)
+
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertEqual(result.stdout, "")
+
+        assert_fixed_return()
 
     def test_mismatch_and_invalid_input(self):
         module = self.folder / "identity.wasm"
