@@ -2,16 +2,26 @@
 
 ## User control over behavior
 
-**Only the user may authorize a change to requested behavior, established functionality, or the introduction of a workaround.** Implement exactly what the user asked for. Preserve all existing behavior outside explicitly requested changes, including undocumented behavior, defaults, errors, side effects, timing guarantees and save compatibility. This applies even when the agent considers existing behavior a bug.
+**If you spot a problem, tell the user immediately and wait for their decision. Do not change anything on your own.**
 
-1. Before editing, identify the requested outcome and the existing contract from callers, tests, documentation and observed behavior. Record what must remain unchanged.
-2. If the request conflicts with that contract, is ambiguous in a way that affects behavior, or appears to need a workaround, stop the affected work before making the change. Raise the concern directly with the user. Describe the evidence, impact and viable options, then ask for a specific decision.
-3. Wait for explicit user direction. Silence, urgency, a passing test, a proposal or an agent recommendation never constitute approval. A tracker entry alone is insufficient. Continue only independent work that leaves the decision open.
-4. Record the decision and its scope in the task. Resume only within that scope. An explicit request already authorizes the exact change requested. Routine implementation choices that preserve the contract and introduce no workaround need no further approval.
+Implement exactly what the user requested. Before editing, check how the affected feature works today. Preserve existing behavior outside the requested change, including undocumented behavior, defaults, errors, side effects, timing guarantees and save compatibility.
 
-Never add an unrequested fallback, retry, bypass, compatibility shim, substituted result or temporary fix, even behind a flag. Never weaken a test, change a specification or suppress an error to conceal a discrepancy. If your edits introduce a regression, remove the unintended change from your own work and recheck the baseline. Raise any unresolved conflict.
+Stop if you find a possible bug, a conflict with existing functionality, an ambiguity that affects the result, or a need to change the request or add a workaround. This also applies if your own edits caused the problem.
 
-**Example.** A requested optimization cannot handle a supported script. Keep the existing path intact and ask “This optimization would exclude scripts that suspend. Should I keep investigating full support or limit the optimization to scripts that cannot suspend?” Do not silently skip scripts or add a fallback.
+1. Tell the user what you found, how you know and what it affects. If you already made changes, say what changed.
+2. Explain the available options and their consequences. Ask one clear question about what the user wants to do.
+3. Leave the work as it is. Do not apply a fix, undo edits, add a workaround or change tests or documentation while waiting. Never hide a problem by suppressing errors or weakening checks.
+4. Wait for an explicit answer. Silence is never approval. Record the decision in the task and do only what the user authorized.
+
+Report the issue directly to the user. A task entry alone is insufficient. While waiting, only update the task record to mark it blocked and record the open question.
+
+## Communication
+
+Use plain, direct language in questions, progress updates and final replies. Lead with the main point. Keep sentences short. Skip filler, praise, jargon and invented terms. Explain necessary technical terms in everyday words. Say what you verified and what remains uncertain.
+
+**Example**
+
+> The new version skips scripts that pause. The current version runs them. I’ve stopped editing. Should I investigate how to keep those scripts working or leave the current version in place?
 
 Stay within the requested scope. Treat proposals as context until their implementation is requested.
 
