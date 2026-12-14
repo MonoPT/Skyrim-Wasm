@@ -1,8 +1,8 @@
 # Skyrim-Wasm research
 
-**Phase E is in progress.** Windows Wasmtime executed two functions translated from Skyrim PEX under Wine. The next step is to build unchanged OpenPapyrus and run a baseline in Skyrim. All three upstream presets currently fail the compiler check. No game performance, mod compatibility or save compatibility claim has been verified.
+**Phase F standalone tools are available. Phase E game validation is blocked.** Windows Wasmtime executed two functions translated from Skyrim PEX under Wine. The next step is to build unchanged OpenPapyrus and run a baseline in Skyrim. All three upstream presets currently fail the compiler check. No game performance, mod compatibility or save compatibility claim has been verified.
 
-[Main proposal](../proposals/README.md) · [Phase E results and blockers](phase-e/README.md) · [Distribution review](phase-d/distribution.md)
+[Developer setup](../development/setup.md) · [Phase F results](phase-f/README.md) · [Main proposal](../proposals/README.md) · [Phase E results and blockers](phase-e/README.md) · [Distribution review](phase-d/distribution.md)
 
 ## Initial investigations
 
@@ -64,3 +64,14 @@
 | G09–G12 · Timing, plugins, versions and stress | Each clean run checked 14,000 outputs and 1,000 deferred completions using Windows DLLs. | Frame-time distributions, two SKSE plugins, exact runtime pairs and sustained game load. |
 
 For the first game session, use the [baseline procedure and twelve acceptance checks](phase-e/README.md#first-in-game-baseline). Record any discrepancy before changing behavior.
+
+## [Phase F · Development tools and compatibility](phase-f/README.md)
+
+Xmake builds a standalone runner. The just recipes cover dependency setup, inspection, compilation, tests and benchmarks. Packaging and MO2 deployment remain blocked until a real plugin exists.
+
+| Topic | Main finding |
+| --- | --- |
+| R22 · Differential testing | 2,326 reference cases matched on Linux and Windows under Wine. A live VM trace is still required. |
+| R23 · Opcode matrix | All [36 formats](../compatibility/opcodes.md) are recognized for inspection. Eight operations are eligible within restricted functions. |
+| R24 · Values and lifetime | Preserve case-insensitive comparison, nonempty handle identity, array aliasing and owner-managed references. |
+| R25 · Dispatch | The VM searches ancestors in the requested state before retrying the empty state. New fixtures exercise parent and virtual calls, a named state and property writes. |

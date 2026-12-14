@@ -2,3 +2,5 @@
 /dist/
 /.xmake/
 /.tools/
+__pycache__/
+.ruff_cache/

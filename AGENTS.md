@@ -82,6 +82,8 @@ Use all applicable skills. Never compress, minify or obfuscate code, including t
 
 ## Developer commands
 
+Keep the standalone suite usable without Skyrim. Compare generated code with the reference interpreter and label synthetic traces. Only claim VM equivalence after checking an actual trace from the recorded runtime. Maintain the [opcode matrix](docs/compatibility/opcodes.md), [setup guide](docs/development/setup.md) and CI jobs when coverage or prerequisites change.
+
 Keep all recipe behavior in `scripts/recipes.ps1` under PowerShell 7. Limit the Windows and Linux launchers to locating or installing PowerShell and forwarding the recipe and exit status. Keep the download version and SHA-256 hashes in sync with Microsoft's release assets. Test first use, cached use, installed PowerShell and error handling on both systems when available. Report untested platforms. Never commit the tool cache.
 
 Use Xmake for Skyrim-Wasm. Define targets, tests and mod installation rules in `xmake.lua`. Keep upstream OpenPapyrus build instructions separate. Its own CMake presets apply only to that checkout.
@@ -89,8 +91,8 @@ Use Xmake for Skyrim-Wasm. Define targets, tests and mod installation rules in `
 Keep [justfile](justfile) and the [README](README.md) in sync without waiting for a reminder. Review them on every change to tools, dependencies, source languages, tests, build targets or packaged files. Update the recipes, prerequisites, examples and current limitations in the same change.
 
 - `just build` compiles the project. Keep generated files under the ignored build directory.
-- `just dist` builds first and stages all required mod files under the ignored dist directory. Maintain the install rules for binaries, scripts, assets and required dependencies. Verify the contents against a clean staging directory. Never commit generated packages.
+- Once a real plugin exists, `just dist` builds first and stages all required mod files under the ignored dist directory. Maintain the install rules for binaries, scripts, assets and required dependencies. Verify the contents against a clean staging directory. Never commit generated packages.
 - `just check` runs non-editing checks. Include compilation, tests and relevant linters as they become available. Report missing coverage.
 - `just fmt` runs the formatters for maintained source files. Add matching formatting checks to `just check`. Preserve the original uploaded proposal.
 
-Run the affected recipes before finishing. Verify that errors propagate and document anything that could not run. Remove the README warning about missing targets when the first working build and package are verified.
+Run the affected recipes before finishing. Verify that errors propagate and document anything that could not run. Keep the README explicit about which artifacts are runnable. The standalone runner is a developer tool. The user blocked mod packaging and MO2 deployment until a real plugin exists. Never stage a test mod, runner or placeholder as a release.

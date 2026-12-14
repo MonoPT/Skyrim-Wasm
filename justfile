@@ -5,18 +5,66 @@ set windows-shell := ["powershell.exe", "-NoProfile", "-NonInteractive", "-File"
 default:
     @list
 
-# Compile the release build.
+# Report required and optional tools.
+doctor:
+    @doctor
+
+# Install verified dependencies locally.
+setup:
+    @setup
+
+# Build the standalone runner.
 build:
     @build
 
-# Build and stage the mod in dist/.
+# Cross-build the Windows runner with Zig on Linux.
+cross:
+    @cross
+
+# Reserved for the future mod package.
 dist:
     @dist
 
-# Check formatting, tracked changes and available targets.
+# Check formatting, static analysis, build and tests.
 check:
     @check
 
-# Format the project's justfile.
+# Format maintained developer tools and tests.
 fmt:
     @fmt
+
+# Run the complete standalone suite.
+test:
+    @test
+
+# Check the PEX decoder, interpreter, translator and policies.
+test-papyrus:
+    @test-papyrus
+
+# Run native smoke and Wasmtime isolation checks.
+test-wasm:
+    @test-wasm
+
+# Compare translated PEX with the reference interpreter.
+test-compatibility:
+    @test-compatibility
+
+# Compare a captured VM trace with both standalone paths.
+compare-trace file:
+    @compare-trace {{ file }}
+
+# Compile the self-authored scripts with Caprica.
+compile-papyrus:
+    @compile-papyrus
+
+# Measure guest calls including Python entry overhead.
+benchmark:
+    @benchmark
+
+# Show Skyrim PEX functions, values, operations and eligibility.
+inspect-pex file:
+    @inspect-pex {{ file }}
+
+# Show WebAssembly sections and instructions.
+inspect-wasm file:
+    @inspect-wasm {{ file }}
