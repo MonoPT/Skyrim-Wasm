@@ -2,6 +2,8 @@
 
 ## User control over behavior
 
+**The user may explicitly override any rule in this file.** An override applies only to the rule and work the user identifies, even if the rule is phrased as an absolute prohibition. Record the decision in the task and keep all other rules in effect. Do not infer an override from silence or a general request to continue. This clause does not override higher-priority instructions or tool access controls.
+
 **Before the first public release, breaking changes are allowed within the requested work.** You may change or remove unreleased APIs, configuration options and data formats without separate approval. Update affected callers, tests and documentation. Explain what breaks and what users need to update. Do not add compatibility layers or workarounds unless requested.
 
 After the first public release, ask before breaking compatibility unless the user explicitly requested that change.
