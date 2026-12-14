@@ -1,41 +1,22 @@
-# Show the available commands.
+set shell := ["sh", "scripts/pwsh.sh"]
+set windows-shell := ["powershell.exe", "-NoProfile", "-NonInteractive", "-File", "scripts/pwsh.ps1"]
+
+# List developer commands.
 default:
-    @just --list
+    @list
 
-# Compile the project in release mode.
+# Compile the release build.
 build:
-    #!/bin/sh
-    set -eu
+    @build
 
-    if [ ! -f xmake.lua ]; then
-        echo "No xmake.lua yet. This checkout has no build targets." >&2
-        exit 1
-    fi
+# Build and stage the mod in dist/.
+dist:
+    @dist
 
-    xmake config -m release -o build
-    xmake build
-
-# Stage the complete mod using the project's install rules.
-dist: build
-    #!/bin/sh
-    set -eu
-    xmake install -o "$PWD/dist"
-    test -d dist
-    test -n "$(find dist -type f -print -quit)"
-
-# Check formatting and tracked edits, then compile and test available targets.
+# Check formatting, tracked changes and available targets.
 check:
-    #!/bin/sh
-    set -eu
-    just --unstable --fmt --check
-    git diff --check
-    git diff --cached --check
-
-    if [ -f xmake.lua ]; then
-        just build
-        xmake test
-    fi
+    @check
 
 # Format the project's justfile.
 fmt:
-    just --unstable --fmt
+    @fmt

@@ -82,6 +82,8 @@ Use all applicable skills. Never compress, minify or obfuscate code, including t
 
 ## Developer commands
 
+Keep all recipe behavior in `scripts/recipes.ps1` under PowerShell 7. Limit the Windows and Linux launchers to locating or installing PowerShell and forwarding the recipe and exit status. Keep the download version and SHA-256 hashes in sync with Microsoft's release assets. Test first use, cached use, installed PowerShell and error handling on both systems when available. Report untested platforms. Never commit the tool cache.
+
 Use Xmake for Skyrim-Wasm. Define targets, tests and mod installation rules in `xmake.lua`. Keep upstream OpenPapyrus build instructions separate. Its own CMake presets apply only to that checkout.
 
 Keep [justfile](justfile) and the [README](README.md) in sync without waiting for a reminder. Review them on every change to tools, dependencies, source languages, tests, build targets or packaged files. Update the recipes, prerequisites, examples and current limitations in the same change.
