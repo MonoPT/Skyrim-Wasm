@@ -1,0 +1,17 @@
+{
+    "namespace": "probe_v1",
+    "imports": {
+        "read": ["handle"],
+        "sum_range": ["first", "count"],
+        "defer": ["handle"],
+        "subscribe": ["event"]
+    },
+    "exports": {
+        "scalar": 1,
+        "batch": 1,
+        "begin": 1,
+        "listen": 1,
+        "resume": 2,
+        "fault": 0
+    }
+}
