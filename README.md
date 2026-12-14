@@ -19,3 +19,7 @@ The recipes use PowerShell 7 from PATH. If it is missing, the first run download
 | `just fmt` | Format the justfile. |
 
 Build and distribution require [Xmake](https://xmake.io/), a compiler and project build targets. This checkout has no targets or mod files yet, so both commands currently exit with an error.
+
+## License
+
+Skyrim-Wasm uses the [GNU General Public License, version 3](LICENSE).

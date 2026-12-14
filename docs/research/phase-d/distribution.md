@@ -2,7 +2,7 @@
 
 14 December 2026 · [Phase D](README.md) · [Upstream pins](../upstream/README.md)
 
-**Resolve the project license and corresponding source plan before distributing a plugin.** The checkout reviewed here has no project-level license file. These are engineering findings for release review. They do not establish legal clearance.
+**Verify the corresponding source plan before distributing a plugin.** The project now uses the [same GPL version 3 license text as OpenPapyrus](../../../LICENSE). These are engineering findings for release review. They do not establish legal clearance.
 
 ## Source and binary inventory
 
@@ -19,7 +19,7 @@
 
 ## Release decision
 
-A GPLv3-compatible project license is the practical starting point for the tightly integrated design. The user must decide the license. A separate DLL alone does not determine whether an extension and VM are one combined work. Review distribution of the actual linked combination, especially the scope of each exception, before publishing it.
+The project adopted OpenPapyrus’s GPL version 3 text. This decision covers the project’s own work. A separate DLL alone does not determine whether an extension and VM are one combined work. Review distribution of the actual linked combination, especially the scope of each exception, before publishing it.
 
 For each release candidate, record exact revisions, build flags, modifications and hashes. Inventory static code as well as shipped files. Include commonlib-shared, [HDE64](https://github.com/alandtse/CommonLibSSE-NG/blob/ea5d53a6422ac604d8dbfaf245c09775ea8a9445/licenses/LICENSE-hde64.txt), enabled CommonLib features, Rust crates, runtime libraries and any generated bindings. The complete transitive review depends on an actual Windows link and staging manifest.
 

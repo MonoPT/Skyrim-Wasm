@@ -1,0 +1,4 @@
+2026-12-14 phase-e. Apply the OpenPapyrus license, run standalone Phase E checks where possible and summarize research. Preserve production behavior. Next verify sources and test results.
+Upstream clang-cl 19 rejected -fwrapv. Windows WASM stress and callback checks passed under Wine. Verify process restart and failure paths next.
+2026-12-14. Both clean Windows tests under Wine passed with fresh PEX, 14,000 output checks, 1,000 queue completions, trap recovery, cross-process restore and schema rejection per run. See docs/research/phase-e/README.md. No game validation yet.
+Blocked on G01. Informed the user of the clang-cl flag failure and missing Windows SDK and CRT. No changes to the upstream preset. Resume with the unchanged game baseline after resolving i0-runtime. G02–G12 require a licensed Skyrim installation and matching SKSE.

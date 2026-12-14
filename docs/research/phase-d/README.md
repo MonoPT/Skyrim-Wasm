@@ -59,7 +59,7 @@ The comparison covers integer reads and traps. Deferred callbacks deliberately f
 
 ## R19 · Licensing and redistribution
 
-See the [distribution review](distribution.md). The pinned alandtse fork has different terms from the older MIT fork. Its exceptions do not automatically apply to OpenPapyrus. No project license was selected and no binaries are distributed here.
+See the [distribution review](distribution.md). The pinned alandtse fork has different terms from the older MIT fork. Its exceptions do not automatically apply to OpenPapyrus. The project subsequently adopted [OpenPapyrus’s license](../../../LICENSE). No binaries are distributed here.
 
 ## R20 · What to reuse
 

@@ -1,0 +1,95 @@
+# Phase E · Windows execution and Skyrim validation
+
+14 December 2026 · [Research index](../README.md) · [Initial VM source map](../upstream/README.md) · [Build research](../phase-d/README.md)
+
+**In-game validation is blocked at G01.** The cloud machine ran the Windows Wasmtime DLL under Wine with WebAssembly generated from fresh Skyrim PEX files. It has no installed Skyrim executable or SKSE loader. No OpenPapyrus DLL was built or loaded. The tests below establish a repeatable comparison for the first game session.
+
+## G01 · Unmodified OpenPapyrus build
+
+Used an archive of [OpenPapyrus 15511129](https://github.com/Nightfallstorm/OpenPapyrus/tree/15511129e1ee5c9f5b69fd88bc7057d2b25ba6e2), [alandtse CommonLibSSE-NG ea5d53a6](https://github.com/alandtse/CommonLibSSE-NG/tree/ea5d53a6422ac604d8dbfaf245c09775ea8a9445) and the [vcpkg baseline](https://github.com/microsoft/vcpkg/tree/ee12231b20c95013c6638d845d04c91559a1d1ff) declared in the OpenPapyrus manifest. No upstream flags or source files changed. The local settings file came from the template. The SDK and LLVM MinGW paths were unpopulated.
+
+The previous [configuration attempt](../experiments/openpapyrus-cross-build.md) lacked vcpkg and clang-cl. For this attempt the vcpkg toolchain loaded and chainloaded the upstream compiler settings. CMake 4.5.1 and Ninja 1.13.2 ran with Debian LLVM 19.1.7, including the clang-cl driver, lld-link, llvm-rc and llvm-mt. The earlier WASI SDK clang installation advertised only wasm32 and wasm64. Its driver cannot serve as the Windows compiler.
+
+All three presets failed the C++ compiler test before compiling VM code. The [shared flags](https://github.com/Nightfallstorm/OpenPapyrus/blob/15511129e1ee5c9f5b69fd88bc7057d2b25ba6e2/CMakePresets.json#L100) include -fwrapv and /WX. The diagnostic was identical in SE debug, flatrim and VR.
+
+```text
+clang-cl: error: unknown argument ignored in clang-cl: '-fwrapv' [-Werror,-Wunknown-argument]
+```
+
+To reproduce this diagnostic, use an isolated upstream checkout with local-env.cmake and the compiler tools on PATH. Set VCPKG_ROOT in both the environment and local settings. The command intentionally disables manifest installation to isolate compiler detection. It does not resolve or validate the complete dependency graph.
+
+```sh
+export VCPKG_ROOT=/absolute/path/to/vcpkg
+
+for preset in build-debug-linux-se build-relwithdebinfo-linux-flatrim build-relwithdebinfo-linux-vr
+do
+    cmake --preset "$preset" -B "build/$preset" \
+        -DCMAKE_MAKE_PROGRAM="$(command -v ninja)" \
+        -DVCPKG_MANIFEST_INSTALL=OFF
+done
+```
+
+Do not infer that the compiler flag is the only blocker. The Windows SDK, CRT, LLVM MinGW and installed dependency graph remain outstanding. Verify signed overflow behavior before considering any flag change. Preserve the upstream baseline for comparison.
+
+## Windows test results
+
+[Runner](check.sh) · [PEX checks](prepare.py) · [Windows program](replay.c) · [Callback DLL source](../phase-c/extension.cpp)
+
+Each of two independent runs compiled three self-authored scripts into a fresh directory. The six decoded functions from [Probe.psc](../phase-b/Probe.psc) matched the Phase B fixture. The input file metadata can vary. The comparison uses decoded instructions and signatures. The existing translator produced Sum and Affine modules and rejected Divide and Indirect.
+
+The executable linked the Windows Wasmtime import library and the callback DLL import library. The PE import table listed wasmtime.dll and extension.dll. The test ran against the full Windows C API 48.0.11. Python generated WASM and independent expected results using the Phase B interpreter. The Windows code executed that WASM.
+
+| Check per run | Result |
+| --- | --- |
+| Two worker threads, one engine, separate stores | Each worker ran seven inputs 1,000 times. All 14,000 results matched, including signed integer boundaries and Sum(4096) = 8,386,560. |
+| Fuel exhaustion | Sum(4096) trapped on one fuel unit. The output sentinel stayed 123. A replenished store subsequently returned correct results. |
+| Deferred calls across the DLL | The host queued 1,000 calls to Sum(10) and received 45 once each. While occupied, the slot refused a second request. Stale generations, duplicates, cancellation and requests after detach were rejected. |
+| Process restart | A process queued Affine(16), saved the schema, operation and input, detached and exited. A new process rebuilt the guest and returned 41. The C program modeled the caller’s final addition and reported 42. A schema 2 record failed with exit 1. |
+
+The workers share the engine but never use each other's stores. The main thread tests deferred work after they join. This does not exercise concurrent detach, VM locks or real latent functions. The queue is a single host-owned slot. Its −1 rejection value is ambiguous for general integer functions. The fixture uses positive completion results only. Keep status and payload separate in a real interface.
+
+The restart record is a narrow text fixture for a pure computation. The runner compares a separate module checksum across the restart. There is no game save, authenticated record, persisted VM frame or protection against replaying an external side effect. Never reissue a mutation based on this evidence.
+
+### Reproduce the cloud run
+
+Use Linux x86-64, Zig 0.14.1, Python with wasmtime 48.0.0, GNU coreutils, Wine 10 with working x64 dependencies and the [Phase D Windows C API archive](../phase-d/artifacts.sha256). The [Caprica 0.3.0 compiler](https://github.com/Orvid/Caprica/releases/tag/v0.3.0) tested here had SHA-256 `389fef19a803c36342fa7f733c96b6e27ef10fcd0b171af10427e29cbe153ec6`. Run from this directory. The output directory must be new.
+
+```sh
+export WIN_ROOT=/absolute/path/to/wasmtime-v48.0.11-x86_64-windows-c-api
+export CAPRICA=/absolute/path/to/Caprica.exe
+export WINE=/absolute/path/to/wine
+
+sh check.sh /tmp/skyrim-phase-e-1
+sh check.sh /tmp/skyrim-phase-e-2
+```
+
+The last message, “unexpected checkpoint”, is the deliberate rejection. The runner checks its error text and status. Only a successful runner exit counts as a pass. Keep these experimental DLLs out of the game directory.
+
+## First in-game baseline
+
+The [caller](PhaseECaller.psc) and [control](PhaseEControl.psc) compile without game assets. The tests verified both zero-argument callees return 7 in the PEX and that both callers assign, increment and return the result. The following values are predictions until observed in Skyrim.
+
+| Call | Unmodified VM | Later targeted test |
+| --- | ---: | ---: |
+| PhaseECaller.Baseline() | 8 | 42 if only PhaseECaller.Original() returns 41 |
+| PhaseECaller.Control() | 8 | 8 because PhaseEControl.Original() is a different function |
+| PhaseECaller.Nested(16) | 42 | 42 with the same argument and return semantics |
+
+Use a disposable game profile. Invoke from a known Papyrus caller and capture script, function, stack ID, input, return slot, next instruction, frame depth and completion count. The compiled functions do not invoke themselves. Verify one completion and restored frame depth on every call. Capture unmodified results before enabling any interception. Stop on a mismatch and retain the failing log.
+
+## Validation still required
+
+| ID | Game test and acceptance evidence |
+| --- | --- |
+| G01 | Record the exact executable, storefront, SKSE, Address Library and plugin versions. Capture a clean launch with unmodified OpenPapyrus. |
+| G02 | Compare all three calls above before and after selecting only the intended function. Verify control flow and errors. |
+| G03 | Load Wasmtime in the actual game process, resolve the intended runtime and run one pure guest. Verify shutdown. |
+| G04 | Compare a native read and a real latent call with the original VM. Record owner thread, return slot and exactly one completion. |
+| G05 | Exercise cancellation during VM updates and load transitions. Capture stalled threads and lock ownership on timeout. |
+| G06 | Save before submission, while waiting and after completion. Reload each save twice. Check for lost work, duplicate effects and stale completions. |
+| G07 | Execute the same fixture PEX through OpenPapyrus and compare with the generated guest. Preserve unsupported calls and errors. |
+| G08 | Test an unchanged mod, a name collision and an overridden script in isolated load orders. Record the winning PEX hash and behavior. |
+| G09 | Repeat a fixed scene and workload with and without acceleration. Report sample counts, median, p95 and p99 frame times, stalls and queue depth. |
+| G10 | Test two real SKSE plugins with a missing, incompatible and compatible provider. Verify registration, cancellation and teardown. |
+| G11 | Confirm each runtime pair separately. The [pinned headers](../upstream/README.md#first-build-candidate) identify SE 1.5.97 with SKSE 2.0.20 and 1.7.104 with SKSE 2.3.1. Neither pairing was launched. |
+| G12 | Increase concurrent stacks, guest memory and event rates. Track peak and post-drain memory, dropped requests, frame times and recovery after a trap. |
