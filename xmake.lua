@@ -41,6 +41,22 @@ target("windows-replay")
         os.cp(sdk .. "/lib/wasmtime.dll", "build/windows")
     end)
 
+target("translator-tests")
+    set_kind("binary")
+    set_targetdir("build/bin")
+    add_files("tests/translator.cpp", "src/runtime/pex_translator.cpp", "src/runtime/guest_call.cpp")
+    add_includedirs("src/runtime")
+    add_sysincludedirs(".tools/wasmtime-$(plat)/include")
+    add_linkdirs(".tools/wasmtime-$(plat)/lib")
+    add_tests("translator")
+
+    if is_plat("windows") then
+        add_links("wasmtime.dll")
+    else
+        add_links("wasmtime")
+        add_rpathdirs(path.absolute(".tools/wasmtime-linux/lib"))
+    end
+
 target("selection-tests")
     set_kind("binary")
     set_targetdir("build/bin")
@@ -53,8 +69,20 @@ if is_plat("windows") then
         set_basename("Skyrim-Wasm")
         set_targetdir("build/bin")
         set_default(false)
-        add_files("src/plugin/skse_entry.cpp")
-        add_syslinks("kernel32")
+        add_files("src/plugin/skse_entry.cpp", "src/runtime/guest_call.cpp", "src/runtime/pex_translator.cpp")
+        add_includedirs("src/runtime")
+        add_sysincludedirs(".tools/wasmtime-windows/include")
+        add_linkdirs(".tools/wasmtime-windows/lib")
+        add_links("wasmtime.dll", "delayimp")
+        add_shflags("/DELAYLOAD:wasmtime.dll", {force = true})
+        add_syslinks("kernel32", "bcrypt", "shell32", "ole32")
+
+        on_install(function (target)
+            local plugins_dir = path.join(target:installdir(), "SKSE", "Plugins")
+            os.mkdir(plugins_dir)
+            os.cp(target:targetfile(), plugins_dir)
+            os.cp(".tools/wasmtime-windows/lib/wasmtime.dll", plugins_dir)
+        end)
 end
 
 target("windows-plugin")
@@ -65,7 +93,8 @@ target("windows-plugin")
         os.mkdir("build/windows")
         os.vrunv("zig", {
             "c++", "-target", "x86_64-windows-gnu", "-O2", "-std=c++20",
-            "-shared", "src/plugin/skse_entry.cpp", "-o", "build/windows/Skyrim-Wasm.dll"
+            "-shared", "src/plugin/skse_entry.cpp", "-lbcrypt", "-lshell32", "-lole32",
+            "-o", "build/windows/Skyrim-Wasm.dll"
         })
     end)
 

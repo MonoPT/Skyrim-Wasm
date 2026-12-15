@@ -21,7 +21,7 @@ build:
 cross:
     @cross
 
-# Reserved for the future mod package.
+# Build and stage the SKSE plugin into dist.
 dist:
     @dist
 

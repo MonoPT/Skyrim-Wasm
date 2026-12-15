@@ -1,0 +1,133 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string_view>
+
+#include "selection.h"
+
+namespace skyrim_wasm {
+
+// Shipped OpenPapyrus AE 1.1.0 (third-party/Open Papyrus AE/SKSE/Plugins/OpenPapyrus.dll).
+inline constexpr std::string_view kOpenPapyrusAe110Sha256 =
+    "afa89c52b2208d0269d64aedc708123ad043eb7e55555ecb03ddb40a2176dc62";
+inline constexpr std::uintptr_t kScriptFunctionCallRva = 0x63b90;
+inline constexpr std::uintptr_t kScriptFunctionVtableCallSlotRva = 0x113110;
+
+inline constexpr std::uint64_t kRawTypeInt = 3;
+inline constexpr std::uint16_t kFunctionTypeNormal = 0;
+inline constexpr std::uint32_t kCallResultCompleted = 0;
+inline constexpr std::uint32_t kCallResultSetupForVM = 1;
+inline constexpr std::uint32_t kCallResultFailedAbort = 4;
+
+struct VariableView {
+    std::uint64_t raw_type;
+    std::uint64_t raw_value;
+};
+
+static_assert(sizeof(VariableView) == 0x10);
+static_assert(offsetof(VariableView, raw_type) == 0x00);
+static_assert(offsetof(VariableView, raw_value) == 0x08);
+
+struct StackFrameView {
+    const void *parent;
+    const StackFrameView *previous_frame;
+    std::byte reserved_10[0x28];
+    std::uint32_t size;
+    std::byte reserved_3c[0x04];
+};
+
+static_assert(sizeof(StackFrameView) == 0x40);
+static_assert(offsetof(StackFrameView, previous_frame) == 0x08);
+static_assert(offsetof(StackFrameView, size) == 0x38);
+
+struct StackView {
+    std::byte reserved_00[0x58];
+    std::uint32_t frames;
+    std::uint32_t pad_5c;
+    const StackFrameView *top;
+    std::byte reserved_68[0x08];
+    VariableView return_value;
+    std::uint32_t stack_id;
+};
+
+static_assert(offsetof(StackView, frames) == 0x58);
+static_assert(offsetof(StackView, top) == 0x60);
+static_assert(offsetof(StackView, return_value) == 0x70);
+static_assert(offsetof(StackView, stack_id) == 0x80);
+
+struct DescEntryView {
+    const char *name;
+    std::uint64_t raw_type;
+};
+
+static_assert(sizeof(DescEntryView) == 0x10);
+static_assert(offsetof(DescEntryView, raw_type) == 0x08);
+
+struct ScriptFunctionView {
+    const void *vtable;
+    std::byte reserved_08[0x08];
+    const char *name;
+    const char *object_name;
+    const char *state_name;
+    std::uint64_t return_type;
+    const DescEntryView *desc_entries;
+    std::uint16_t parameter_count;
+    std::uint16_t total_entries;
+    std::byte reserved_3c[0x0c];
+    std::uint32_t num_instruction_bits;
+    std::uint16_t jump_target_bit_count;
+    std::uint8_t local_var_bit_count;
+    std::uint8_t member_var_bit_count;
+    const std::uint64_t *instructions;
+    std::uint16_t function_type;
+    std::uint8_t is_static;
+};
+
+static_assert(offsetof(ScriptFunctionView, name) == 0x10);
+static_assert(offsetof(ScriptFunctionView, object_name) == 0x18);
+static_assert(offsetof(ScriptFunctionView, state_name) == 0x20);
+static_assert(offsetof(ScriptFunctionView, return_type) == 0x28);
+static_assert(offsetof(ScriptFunctionView, desc_entries) == 0x30);
+static_assert(offsetof(ScriptFunctionView, parameter_count) == 0x38);
+static_assert(offsetof(ScriptFunctionView, total_entries) == 0x3a);
+static_assert(offsetof(ScriptFunctionView, num_instruction_bits) == 0x48);
+static_assert(offsetof(ScriptFunctionView, jump_target_bit_count) == 0x4c);
+static_assert(offsetof(ScriptFunctionView, local_var_bit_count) == 0x4e);
+static_assert(offsetof(ScriptFunctionView, member_var_bit_count) == 0x4f);
+static_assert(offsetof(ScriptFunctionView, instructions) == 0x50);
+static_assert(offsetof(ScriptFunctionView, function_type) == 0x58);
+static_assert(offsetof(ScriptFunctionView, is_static) == 0x5a);
+
+constexpr std::string_view FixedStringView(const char *data) noexcept {
+    if (data == nullptr) {
+        return {};
+    }
+
+    return std::string_view{data};
+}
+
+constexpr CallMetadata ExtractCallMetadata(const ScriptFunctionView *function,
+                                           const StackView *stack, bool from_tasklet) noexcept {
+    if (function == nullptr) {
+        return {};
+    }
+
+    const bool has_caller_frame = stack != nullptr && stack->frames >= 2 && stack->top != nullptr &&
+                                  stack->top->previous_frame != nullptr;
+    const bool returns_int =
+        function->function_type == kFunctionTypeNormal && function->return_type == kRawTypeInt;
+
+    return CallMetadata{
+        FixedStringView(function->object_name),
+        FixedStringView(function->state_name),
+        FixedStringView(function->name),
+        function->parameter_count,
+        function->is_static != 0,
+        returns_int,
+        from_tasklet,
+        has_caller_frame,
+    };
+}
+
+} // namespace skyrim_wasm

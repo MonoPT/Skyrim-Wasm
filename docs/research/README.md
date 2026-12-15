@@ -9,6 +9,7 @@
 | Investigation | Main finding |
 | --- | --- |
 | [OpenPapyrus source map](upstream/README.md) | The VM already manages nested frames, immediate returns, latent completion and saves. Compare one nested return before changing dispatch. The pinned alandtse CommonLib fork exposes the required stack methods. |
+| [skyrim-rs reference notes](upstream/skyrim-rs.md) | Read-only reference for SE 1.7.104 VM threading, latent completion and save/load event timing. MPL-2.0 Exhibit B prohibits copying code into GPL-3.0 Skyrim-Wasm. |
 | [Upstream Linux build](experiments/openpapyrus-cross-build.md) | Export VCPKG_ROOT before CMake expands the presets. Keep upstream CMake settings separate from Skyrim-Wasm’s Xmake project. Phase E reached compiler detection. |
 | [Skyrim PEX](experiments/skyrim-pex.md) | Decode typed instructions and branch targets before translation. Check the Skyrim format explicitly and retain the original instruction positions for diagnostics. |
 | [Initial Wasmtime experiment](experiments/wasmtime.md) | A waiting host call and another runnable guest made progress on one thread using separate stores. This motivated the scheduling and memory experiments. |

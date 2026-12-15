@@ -30,7 +30,7 @@ just inspect-wasm build/fixtures/Sum.wasm
 | `just compile-papyrus` | Compile seven standalone Papyrus fixtures with Caprica. |
 | `just inspect-pex FILE` / `just inspect-wasm FILE` | Inspect a Skyrim PEX file or disassemble a WASM module. |
 | `just benchmark` | Measure calls to the sample loop. |
-| `just dist` | Unavailable until a real plugin exists. |
+| `just dist` | Build and stage `dist/SKSE/Plugins/Skyrim-Wasm.dll` on Windows. |
 
 See the [experimental loader build instructions](docs/development/setup.md#experimental-skse-loader) for Windows and Linux.
 

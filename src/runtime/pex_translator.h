@@ -1,0 +1,24 @@
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <vector>
+
+namespace skyrim_wasm::runtime {
+
+struct PackedFunctionView {
+    std::uint32_t num_instruction_bits;
+    std::uint16_t jump_target_bit_count;
+    std::uint8_t local_var_bit_count;
+    std::uint8_t member_var_bit_count;
+    const std::uint64_t *instructions;
+    std::uint16_t param_count;
+    std::span<const std::uint64_t> var_raw_types;
+};
+
+// Translates a restricted global Int(Int) OpenPapyrus PackedInstructionStream into a
+// standalone WASM module exporting `run(i32) -> i32`. Returns std::nullopt if ineligible.
+std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFunctionView &fn);
+
+} // namespace skyrim_wasm::runtime

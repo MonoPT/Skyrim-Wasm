@@ -120,7 +120,7 @@ existing reports and required when supplying the DLL.
 
 ## Distribution
 
-The user deferred mod packaging and MO2 deployment until a real plugin exists. The dist recipe fails before building or copying anything. The standalone runner is never a release package.
+On Windows, `just dist` configures MSVC x64, builds `skyrim-wasm-plugin`, cleans `dist/`, and stages `dist/SKSE/Plugins/Skyrim-Wasm.dll` using Xmake install rules. It does not bundle OpenPapyrus (which must remain installed as its own mod) or deploy to MO2. The standalone runner is never a release package.
 
 ## Experimental SKSE loader
 

@@ -23,4 +23,21 @@ class GuestCall {
     std::unique_ptr<State> state;
 };
 
+// Compiles a module once and creates a fresh store and instance for each invoke() call.
+class PreparedGuest {
+  public:
+    explicit PreparedGuest(std::span<const uint8_t> moduleBytes);
+    ~PreparedGuest();
+
+    PreparedGuest(const PreparedGuest &) = delete;
+    PreparedGuest &operator=(const PreparedGuest &) = delete;
+
+    // Thread-safe for concurrent callers: each call owns an isolated store and instance.
+    int32_t invoke(int32_t input) const;
+
+  private:
+    struct State;
+    std::unique_ptr<State> state;
+};
+
 } // namespace skyrim_wasm::runtime

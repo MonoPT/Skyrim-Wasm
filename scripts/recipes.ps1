@@ -1,4 +1,4 @@
-#requires -Version 7.0
+﻿#requires -Version 7.0
 param([string]$Recipe)
 
 $ErrorActionPreference = 'Stop'
@@ -15,12 +15,20 @@ $stamp = "$venv/dependencies.stamp"
 $nativeSources = @(
     'tools/replay.cpp'
     'src/runtime/guest_call.cpp'
+    'src/runtime/pex_translator.cpp'
     'src/plugin/skse_entry.cpp'
     'tests/selection.cpp'
     'tests/skse_loader.cpp'
+    'tests/translator.cpp'
 )
 $portableNativeSources = $nativeSources | Where-Object { $_ -notin @('src/plugin/skse_entry.cpp', 'tests/skse_loader.cpp') }
-$nativeHeaders = @('src/runtime/guest_call.h', 'src/plugin/selection.h', 'src/plugin/skse_abi.h')
+$nativeHeaders = @(
+    'src/runtime/guest_call.h'
+    'src/runtime/pex_translator.h'
+    'src/plugin/openpapyrus_abi.h'
+    'src/plugin/selection.h'
+    'src/plugin/skse_abi.h'
+)
 $env:PYTHONDONTWRITEBYTECODE = '1'
 $env:RUFF_CACHE_DIR = Join-Path $PWD 'build/ruff'
 
@@ -112,7 +120,7 @@ function Test-Formatting {
     Invoke-ProjectTool "$bin/ruff" @('check', 'tools', 'tests')
     Invoke-ProjectTool "$bin/clang-format" (@('--dry-run', '--Werror') + $nativeSources + $nativeHeaders)
     Invoke-ProjectTool "$bin/clang-tidy" ($portableNativeSources + @(
-        '--header-filter=(guest_call|selection)\.h$', '--', '-std=c++20', '-Isrc/runtime',
+        '--header-filter=(guest_call|pex_translator|selection)\.h$', '--', '-std=c++20', '-Isrc/runtime',
         '-isystem', ".tools/wasmtime-$platform/include"
     ))
 }
@@ -198,9 +206,6 @@ switch ($command) {
         Show-Environment
         return
     }
-    'dist' {
-        throw 'Mod packaging and MO2 deployment are blocked until a real plugin exists.'
-    }
 }
 
 Initialize-Dependencies
@@ -212,6 +217,34 @@ switch ($command) {
     }
     'build' {
         Build-Project
+    }
+    'dist' {
+        if (!$IsWindows) {
+            throw 'Use just dist on Windows to build and stage the MSVC SKSE plugin.'
+        }
+
+        $config = @('config', '-m', 'release', '-o', 'build', '--plat=windows', '--arch=x64', '--toolchain=msvc')
+        Invoke-ProjectTool xmake $config
+        Invoke-ProjectTool xmake @('build', 'skyrim-wasm-plugin')
+
+        if (Test-Path -LiteralPath 'dist') {
+            Remove-Item -LiteralPath 'dist' -Recurse -Force
+        }
+
+        Invoke-ProjectTool xmake @('install', '-o', 'dist', 'skyrim-wasm-plugin')
+
+        Invoke-ProjectTool $python @(
+            '-c',
+            "import pathlib, wasmtime; pathlib.Path('dist/SKSE/Plugins/skyrim-wasm-guest.wasm').write_bytes(wasmtime.wat2wasm(pathlib.Path('tests/fixtures/fixed_return.wat').read_text()))"
+        )
+
+        foreach ($required in @('dist/SKSE/Plugins/Skyrim-Wasm.dll', 'dist/SKSE/Plugins/wasmtime.dll', 'dist/SKSE/Plugins/skyrim-wasm-guest.wasm')) {
+            if (!(Test-Path -LiteralPath $required -PathType Leaf)) {
+                throw "Expected staged file $required was not created."
+            }
+        }
+
+        Write-Host 'Staged mod files in dist/SKSE/Plugins/'
     }
     'cross' {
         if (!$IsLinux) {

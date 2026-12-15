@@ -92,7 +92,7 @@ Use a disposable game profile. Invoke from a known Papyrus caller and capture sc
 | G03 | Load Wasmtime in the actual game process, resolve the intended runtime and run one pure guest. Verify shutdown. |
 | G04 | Compare a native read and a real latent call with the original VM. Record owner thread, return slot and exactly one completion. |
 | G05 | Exercise cancellation during VM updates and load transitions. Capture stalled threads and lock ownership on timeout. |
-| G06 | Save before submission, while waiting and after completion. Reload each save twice. Check for lost work, duplicate effects and stale completions. |
+| G06 | Save before submission, while waiting and after completion. Reload each save twice. Check for lost work, duplicate effects and stale completions. See [skyrim-rs save/load ordering notes](../upstream/skyrim-rs.md#save-and-load-ordering). |
 | G07 | Execute the same fixture PEX through OpenPapyrus and compare with the generated guest. Preserve unsupported calls and errors. |
 | G08 | Test an unchanged mod, a name collision and an overridden script in isolated load orders. Record the winning PEX hash and behavior. |
 | G09 | Repeat a fixed scene and workload with and without acceleration. Report sample counts, median, p95 and p99 frame times, stalls and queue depth. |

@@ -55,7 +55,7 @@ bool Check(bool condition, const char *failure) {
     return condition;
 }
 
-bool TestLoader(HMODULE module) {
+bool TestLoader(HMODULE module, char **argv) {
     const auto *version = reinterpret_cast<const SKSEPluginVersionData *>(
         GetProcAddress(module, "SKSEPlugin_Version"));
     const auto load = reinterpret_cast<LoadPlugin>(GetProcAddress(module, "SKSEPlugin_Load"));
@@ -111,6 +111,22 @@ bool TestLoader(HMODULE module) {
     SKSEMessagingInterface::Message message{"SKSE", 0, 0, nullptr};
     listener(&message);
 
+    // Also exercise the SHA-256 mismatch path using a temporary OpenPapyrus.dll copy.
+    char temp_dir[MAX_PATH]{};
+    const DWORD dir_len = GetTempPathA(MAX_PATH, temp_dir);
+    if (dir_len > 0 && dir_len < MAX_PATH) {
+        char dummy_path[MAX_PATH]{};
+        std::snprintf(dummy_path, sizeof(dummy_path), "%sOpenPapyrus.dll", temp_dir);
+        if (CopyFileA(argv[1], dummy_path, FALSE) != 0) {
+            const HMODULE dummy = LoadLibraryA(dummy_path);
+            if (dummy != nullptr) {
+                listener(&message);
+                FreeLibrary(dummy);
+            }
+            DeleteFileA(dummy_path);
+        }
+    }
+
     return true;
 }
 
@@ -128,7 +144,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    const bool passed = TestLoader(module);
+    const bool passed = TestLoader(module, argv);
     FreeLibrary(module);
 
     if (passed) {
