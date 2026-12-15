@@ -2,7 +2,7 @@
 
 14 December 2026 · [R22–R25 findings](../research/phase-f/README.md) · [Inspector](../../tools/pex_info.py) · [Translator](../research/phase-b/compiler.py)
 
-The inspector recognizes all 36 Skyrim opcode layouts. The translator accepts nine within a restricted function. Each row gives the number of fixed operands. Calls also have a tagged argument count and argument values. Reading an instruction does not prove execution matches Skyrim.
+The inspector recognizes all 36 Skyrim opcode layouts. The translator accepts twelve within a restricted function. Each row gives the number of fixed operands. Calls also have a tagged argument count and argument values. Reading an instruction does not prove execution matches Skyrim.
 
 | ID | Opcode | Fixed | Translation boundary |
 | ---: | --- | ---: | --- |
@@ -23,9 +23,9 @@ The inspector recognizes all 36 Skyrim opcode layouts. The translator accepts ni
 | 14 | CAST | 2 | Excluded, VM conversion |
 | 15 | CMP_EQ | 3 | Excluded, type-specific comparison |
 | 16 | CMP_LT | 3 | Sign of wrapping integer difference |
-| 17 | CMP_LTE | 3 | Excluded |
-| 18 | CMP_GT | 3 | Excluded |
-| 19 | CMP_GTE | 3 | Excluded |
+| 17 | CMP_LTE | 3 | Wrapping integer difference ≤ 0 |
+| 18 | CMP_GT | 3 | Wrapping integer difference > 0 |
+| 19 | CMP_GTE | 3 | Wrapping integer difference ≥ 0 |
 | 20 | JMP | 1 | One validated loop back edge |
 | 21 | JMPT | 2 | Excluded |
 | 22 | JMPF | 2 | Matching loop exit |
@@ -53,3 +53,9 @@ translator emits i32 subtraction from zero. The interpreter and the Caprica
 fixture agree at both signed boundaries, including -2147483648 mapping to
 itself. Skyrim VM equivalence still requires an in-game trace.
 [Handler](https://github.com/Nightfallstorm/OpenPapyrus/blob/d924221484483ff0c2b70174f8f067041fedc48a/src/engine/BSScript/Internal/CodeTasklet.cpp#L831-L852) · [Preset](https://github.com/Nightfallstorm/OpenPapyrus/blob/d924221484483ff0c2b70174f8f067041fedc48a/CMakePresets.json#L100)
+
+For the integer comparison instructions, OpenPapyrus 1.1.0 compares the
+signed interpretation of an unsigned subtraction against zero. The
+CompareInt fixture verifies equality and wraparound across the signed boundary
+within the existing structured loop restriction.
+[Integer comparison helper](https://github.com/Nightfallstorm/OpenPapyrus/blob/d924221484483ff0c2b70174f8f067041fedc48a/src/engine/BSScript/Internal/CodeTasklet.cpp#L30-L46) · [Handlers](https://github.com/Nightfallstorm/OpenPapyrus/blob/d924221484483ff0c2b70174f8f067041fedc48a/src/engine/BSScript/Internal/CodeTasklet.cpp#L992-L1103)

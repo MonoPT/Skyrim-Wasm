@@ -169,7 +169,7 @@ function Compile-Fixtures {
     Push-Location $output
 
     try {
-        foreach ($script in @('Probe', 'Negate', 'ValueBase', 'ValueChild', 'PhaseEControl', 'PhaseECaller')) {
+        foreach ($script in @('Probe', 'Negate', 'CompareInt', 'ValueBase', 'ValueChild', 'PhaseEControl', 'PhaseECaller')) {
             $options = @('-g', 'skyrim', '-f', 'Probe.flg', '--enable-debug-info=0', "$script.psc")
 
             if ($IsWindows) {
@@ -184,7 +184,7 @@ function Compile-Fixtures {
         Pop-Location
     }
 
-    Invoke-ProjectTool $python @('-B', 'docs/research/phase-b/verify.py', "$output/Probe.pex", "$output/Negate.pex")
+    Invoke-ProjectTool $python @('-B', 'docs/research/phase-b/verify.py', "$output/Probe.pex", "$output/Negate.pex", "$output/CompareInt.pex")
     Invoke-ProjectTool $python @('-B', 'tools/verify_fixtures.py', $output)
     Write-Host "Compiled fixtures in $output"
 }

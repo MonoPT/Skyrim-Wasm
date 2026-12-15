@@ -51,11 +51,11 @@ The benchmark writes build/fixtures/timing.csv. It excludes compilation, discard
 
 Run `just cross` with Zig 0.14.1 on Linux to produce build/windows/replay.exe and wasmtime.dll. Keep them together. This builds the test runner with the GNU Windows ABI. It cannot replace the MSVC toolchain needed to validate a real plugin.
 
-For `just compile-papyrus`, set CAPRICA to the absolute path of [Caprica 0.3.0](https://github.com/Orvid/Caprica/releases/tag/v0.3.0/). Use Wine on Linux, optionally setting WINE to a launcher path. See the [tested binary digest and Wine requirements](../research/phase-e/README.md#reproduce-the-cloud-run). Each run writes six files to a fresh `build/caprica/` subdirectory: `Probe.pex`, `Negate.pex`, `ValueBase.pex`, `ValueChild.pex`, `PhaseEControl.pex` and `PhaseECaller.pex`. The recipe checks the instructions in all six files, including the Phase E call targets and how the callers use their results. The recipe prints the output directory so you can inspect `PhaseECaller.pex` with `just inspect-pex`. No files are installed in Skyrim.
+For `just compile-papyrus`, set CAPRICA to the absolute path of [Caprica 0.3.0](https://github.com/Orvid/Caprica/releases/tag/v0.3.0/). Use Wine on Linux, optionally setting WINE to a launcher path. See the [tested binary digest and Wine requirements](../research/phase-e/README.md#reproduce-the-cloud-run). Each run writes seven files to a fresh `build/caprica/` subdirectory: `Probe.pex`, `Negate.pex`, `CompareInt.pex`, `ValueBase.pex`, `ValueChild.pex`, `PhaseEControl.pex` and `PhaseECaller.pex`. The recipe checks the instructions in all seven files, including the Phase E call targets and how the callers use their results. The recipe prints the output directory so you can inspect `PhaseECaller.pex` with `just inspect-pex`. No files are installed in Skyrim.
 
 ## Comparing an actual VM trace
 
-Run `just test-compatibility` to create build/fixtures/trace-input.json. Use the calls from that file when recording an unchanged OpenPapyrus execution. Capture the effective Probe.pex alongside the JSON report. Recompute pex_sha256 from that file, which may have different compiler metadata. The decoded functions must match the pinned fixture. Record the actual runtime and source revision and preserve every observed error, effect and completion. No game-side recorder exists yet.
+Run `just test-compatibility` to create build/fixtures/trace-input.json. Use the calls from that file when recording an unchanged OpenPapyrus execution. Capture the effective Probe.pex alongside the JSON report. Recompute pex_sha256 from that file, which may have different compiler metadata. The decoded functions must match the pinned fixture. Record the actual runtime and source revision and preserve every observed error, effect and completion. The capture checklist below generates a game-side caller log.
 
 This shortened example shows the schema. A complete report requires every input exactly once.
 
@@ -87,17 +87,36 @@ existing reports and required when supplying the DLL.
 
 ### R22 capture checklist
 
-1. Generate `build/fixtures/trace-input.json` with `just test-compatibility`.
-   Use its Sum and Affine cases for the existing R22 comparison.
-2. On the game machine, record the Skyrim and SKSE versions, OpenPapyrus AE
-   1.1.0 build identity, and SHA-256 of the effective OpenPapyrus DLL. Capture the
-   winning Probe.pex from the same profile and hash that copy.
-3. Record each input, integer result, observed errors and effects, and VM
-   completion count. Keep the report with Probe.pex. Record a deferred request
-   separately from an actual execution if capturing native calls later.
-4. Compare the report and supplied DLL using the command above. Keep the raw
-   capture outside the generated fixtures directory. The separate Negate
-   fixture has standalone coverage and can be observed independently in game.
+1. Prepare the manifest against the same compiled Probe.pex that will run in the
+   disposable game profile. Keep the generated driver, manifest, and effective
+   PEX together. Use the project virtual environment.
+
+   ```sh
+   python tools/lab.py prepare path/to/Probe.pex
+   python tools/record_trace.py generate build/fixtures/trace-input.json path/to/R22Capture.psc
+   ```
+
+2. Compile R22Capture.psc for Skyrim alongside the Probe source, with the
+   game's Debug script available to the compiler for the Trace signature.
+   Use the compiled R22Capture.pex and the exact Probe.pex hashed in step 1.
+   Enable Papyrus logging and tracing in the disposable profile.
+3. Call `R22Capture.RunBatch` with the zero-based batch number and a unique
+   capture ID such as `r22-01`. The current manifest has batches 0 through
+   36. Run each once using the same ID. Preserve the Papyrus log and record the
+   runtime, OpenPapyrus revision, and the effective DLL. The console entry point
+   and logging still need a live Skyrim check.
+4. Extract the caller-observed returns into a report next to the effective
+   Probe.pex. The tool rejects missing or duplicate ordinals and mismatched PEX
+   digests.
+
+   ```sh
+   python tools/record_trace.py extract build/fixtures/trace-input.json Papyrus.0.log capture/trace.json --capture-id r22-01 --pex capture/Probe.pex --dll path/to/OpenPapyrus.dll --runtime "Skyrim 1.6.1170 / SKSE 2.2.6 / OpenPapyrus AE 1.1.0" --revision d924221484483ff0c2b70174f8f067041fedc48a
+   ```
+
+5. Fill the three null fields on each case using separately observed VM
+   evidence for errors, effects, and completion count. The caller log supplies
+   integer returns. The comparator rejects unknown evidence. Compare the
+   finished report against the same DLL using the command above.
 
 ## Distribution
 

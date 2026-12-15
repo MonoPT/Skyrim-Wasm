@@ -142,6 +142,35 @@ def verify_negation(engine, compiled_path):
     rejects(lambda: lower(replace(function, code=(("neg", "field", "value"), return_))))
 
 
+def verify_integer_comparisons(engine, compiled_path):
+    fixture_path = Path(__file__).with_name("CompareInt.hex")
+    owner, functions = Reader(bytes.fromhex(fixture_path.read_text())).read()
+
+    if compiled_path is not None:
+        assert Reader(compiled_path.read_bytes()).read() == (owner, functions)
+
+    minimum = -(2**31)
+    maximum = 2**31 - 1
+    cases = [minimum, minimum + 1, -1, 0, 1, 2, maximum]
+    expected = {
+        "LessOrEqual": ("le", {minimum + 1, -1, 0, 1}),
+        "Greater": ("gt", {minimum, 2, maximum}),
+        "GreaterOrEqual": ("ge", {minimum, 1, 2, maximum}),
+    }
+
+    assert owner == "CompareInt"
+    assert {function.name for function in functions if function.flags == 1} == set(
+        expected
+    )
+
+    for function in functions:
+        if function.name in expected:
+            operation, matches = expected[function.name]
+            assert any(row[0] == operation for row in function.code)
+            module = wasm.Module(engine, lower(function))
+            compare(engine, function, module, cases, lambda x: int(x in matches))
+
+
 def main():
     data = fixture()
     owner, functions = Reader(data).read()
@@ -160,6 +189,7 @@ def main():
     config.consume_fuel = True
     engine = wasm.Engine(config)
     verify_negation(engine, Path(sys.argv[2]) if len(sys.argv) > 2 else None)
+    verify_integer_comparisons(engine, Path(sys.argv[3]) if len(sys.argv) > 3 else None)
     cache = ModuleCache(engine)
     allowed = {function.name.casefold() for function in functions}
     eligible = {}

@@ -3,6 +3,9 @@
 import wasmtime as wasm
 
 
+INTEGER_COMPARISONS = {"lt", "le", "gt", "ge"}
+
+
 class Ineligible(ValueError):
     pass
 
@@ -96,11 +99,14 @@ def lower(function):
             read(args[0])
             continue
 
-        if op not in ("assign", "add", "sub", "mul", "lt", "neg"):
+        if (
+            op not in ("assign", "add", "sub", "mul", "neg")
+            and op not in INTEGER_COMPARISONS
+        ):
             raise Ineligible(f"excluded operation {op}")
 
         destination = args[0]
-        kind = "Bool" if op == "lt" else "Int"
+        kind = "Bool" if op in INTEGER_COMPARISONS else "Int"
 
         if destination not in slots or types[destination.casefold()] != kind:
             raise Ineligible("nonlocal or mistyped write")
@@ -115,9 +121,9 @@ def lower(function):
         if op not in ("assign", "neg"):
             read(args[2])
 
-            if op == "lt":
+            if op in INTEGER_COMPARISONS:
                 # OpenPapyrus tests the sign of a wrapping difference.
-                lines.extend(["    i32.sub", "    i32.const 0", "    i32.lt_s"])
+                lines.extend(["    i32.sub", "    i32.const 0", f"    i32.{op}_s"])
             else:
                 lines.append(f"    i32.{op}")
 

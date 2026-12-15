@@ -1,6 +1,15 @@
 """Small instruction interpreter for comparing results with the generated module."""
 
 import ctypes
+import operator
+
+
+COMPARISONS = {
+    "lt": operator.lt,
+    "le": operator.le,
+    "gt": operator.gt,
+    "ge": operator.ge,
+}
 
 
 def interpret(function, argument):
@@ -42,8 +51,8 @@ def interpret(function, argument):
                 result = left - right
             elif operation == "mul":
                 result = left * right
-            elif operation == "lt":
-                result = ctypes.c_int32(left - right).value < 0
+            elif operation in COMPARISONS:
+                result = COMPARISONS[operation](ctypes.c_int32(left - right).value, 0)
             else:
                 raise ValueError(operation)
 

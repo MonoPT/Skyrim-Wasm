@@ -214,6 +214,8 @@ def main():
 
     if options.command == "trace":
         data = options.path.with_name("Probe.pex").read_bytes()
+    elif options.command == "prepare" and options.path is not None:
+        data = options.path.read_bytes()
 
     expected = prepare(data)
 
