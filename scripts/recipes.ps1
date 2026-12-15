@@ -12,8 +12,15 @@ $bin = if ($IsWindows) { "$venv/Scripts" } else { "$venv/bin" }
 $python = if ($IsWindows) { "$bin/python.exe" } else { "$bin/python" }
 $requirements = 'tools/requirements.txt'
 $stamp = "$venv/dependencies.stamp"
-$nativeSources = @('tools/replay.cpp', 'src/runtime/guest_call.cpp')
-$nativeHeaders = @('src/runtime/guest_call.h')
+$nativeSources = @(
+    'tools/replay.cpp'
+    'src/runtime/guest_call.cpp'
+    'src/plugin/skse_entry.cpp'
+    'tests/selection.cpp'
+    'tests/skse_loader.cpp'
+)
+$portableNativeSources = $nativeSources | Where-Object { $_ -notin @('src/plugin/skse_entry.cpp', 'tests/skse_loader.cpp') }
+$nativeHeaders = @('src/runtime/guest_call.h', 'src/plugin/selection.h', 'src/plugin/skse_abi.h')
 $env:PYTHONDONTWRITEBYTECODE = '1'
 $env:RUFF_CACHE_DIR = Join-Path $PWD 'build/ruff'
 
@@ -104,8 +111,8 @@ function Test-Formatting {
     Invoke-ProjectTool "$bin/ruff" @('format', '--check', 'tools', 'tests')
     Invoke-ProjectTool "$bin/ruff" @('check', 'tools', 'tests')
     Invoke-ProjectTool "$bin/clang-format" (@('--dry-run', '--Werror') + $nativeSources + $nativeHeaders)
-    Invoke-ProjectTool "$bin/clang-tidy" ($nativeSources + @(
-        '--header-filter=guest_call\.h$', '--', '-std=c++20', '-Isrc/runtime',
+    Invoke-ProjectTool "$bin/clang-tidy" ($portableNativeSources + @(
+        '--header-filter=(guest_call|selection)\.h$', '--', '-std=c++20', '-Isrc/runtime',
         '-isystem', ".tools/wasmtime-$platform/include"
     ))
 }

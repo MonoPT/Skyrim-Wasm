@@ -79,6 +79,34 @@ This shortened example shows the schema. A complete report requires every input 
 
 Run `just compare-trace path/to/trace.json`. The comparator checks the report against the Phase B interpreter and executes the same vectors through the C API. A digest mismatch, missing case, duplicate, wrong output, unexpected error or effect, or invalid completion count fails the run. The tool cannot authenticate a trace's origin. Mark simulated inputs explicitly. Keep original failing reports outside build/fixtures, which is regenerated.
 
+To compare a recorded DLL hash with the deployed binary, record the lowercase SHA-256
+in `openpapyrus_sha256` and add `--openpapyrus-dll path/to/OpenPapyrus.dll` to
+`python tools/lab.py trace path/to/trace.json`. Use the project virtual
+environment and build the replay runner first. This check is optional for
+existing reports and required when supplying the DLL.
+
 ## Distribution
 
 The user deferred mod packaging and MO2 deployment until a real plugin exists. The dist recipe fails before building or copying anything. The standalone runner is never a release package.
+
+## Experimental SKSE loader
+
+On Linux with Zig on PATH, run `xmake build windows-plugin`. The output is
+`build/windows/Skyrim-Wasm.dll`. On Windows, run `just build` to configure the
+project for MSVC x64, then run `xmake build skyrim-wasm-plugin`. The output is
+`build/bin/Skyrim-Wasm.dll`.
+
+The loader targets Steam Skyrim 1.6.1170 and SKSE 2.2.6. At SKSE PostLoad it
+reports OpenPapyrus.dll presence through Windows debugger output. Presence
+alone does not verify the binary. D10 requires the shipped OpenPapyrus AE
+1.1.0 DLL and its matching PDB to derive and verify the hook target. The
+selector tests use supplied metadata and run through `xmake test`.
+
+The loader and metadata checks use the
+[SKSE 2.2.6 plugin interface](https://github.com/ianpatt/skse64/blob/9398d04592a7eb9d754f2997701116df1022f1b4/skse64/PluginAPI.h).
+
+On Linux, build the mock SKSE harness with `xmake build windows-loader-test`.
+Run `wine build/windows/skse-loader-test.exe build/windows/Skyrim-Wasm.dll`.
+On Windows, build `xmake build skse-loader-test` and pass the built DLL path
+to `build/bin/skse-loader-test.exe`. The harness loads the actual DLL, checks
+the exports and calls the loader and PostLoad callback with a mock SKSE interface.

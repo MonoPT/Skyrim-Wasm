@@ -12,4 +12,4 @@ A fork would require reproducing and maintaining a separate VM build. The user c
 
 ## Consequences
 
-Check the loaded module against the D06 SHA-256 before activation. If absent, unknown or incompatible, report the reason and leave the hook inactive. Revalidate each new binary. Skyrim-Wasm owns its hook and guest resources. OpenPapyrus retains VM ownership and handles all unselected calls.
+On 2026-12-15 the user selected OpenPapyrus AE 1.1.0 and accepted normal mod operation as an assumption. D06 identifies the historical 1.0.2.0 build only. During D10, establish the original 1.1.0 DLL SHA-256 and match the loaded module to it before activation. If absent, unknown or incompatible, report the reason and leave the hook inactive. Revalidate each new binary. Skyrim-Wasm owns its hook and guest resources. OpenPapyrus retains VM ownership and handles all unselected calls.

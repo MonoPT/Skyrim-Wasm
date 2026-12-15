@@ -2,11 +2,13 @@
 
 14 December 2026 · [Research index](../README.md) · [Initial VM source map](../upstream/README.md) · [Build research](../phase-d/README.md)
 
-**In-game validation is blocked at G01.** The cloud machine ran the Windows Wasmtime DLL under Wine with WebAssembly generated from fresh Skyrim PEX files. It has no installed Skyrim executable or SKSE loader. No OpenPapyrus DLL was built or loaded. The tests below establish a repeatable comparison for the first game session.
+**OpenPapyrus AE 1.1.0 is the working baseline.** The user accepts G01 by assumption. G02 starts with observation of the Skyrim-Wasm hook.
+
+For 1.0.2.0, the [I0 closeout](../../../.agents/tasks/completed/i0-runtime.md) records local startup, exit and user-confirmed save, reload and menu checks. [D09](../../../.agents/tasks/completed/D09-baseline-calls.md) records six caller-observed passes of 8, 8 and 42. Frame ownership and VM completion counts remain unverified. G02 is next.
 
 ## G01 · Original OpenPapyrus launch
 
-Follow the [current integration plan](../../proposals/integration.md). Verify the installed original mod and capture startup without Skyrim-Wasm. The earlier build failures below no longer block G01.
+Follow the [integration plan](../../proposals/integration.md) for D10 authorization and observation. No separate mod-only run is required.
 
 ### Historical build attempts
 
@@ -79,13 +81,13 @@ The [caller](PhaseECaller.psc) and [control](PhaseEControl.psc) compile without 
 | PhaseECaller.Control() | 8 | 8 because PhaseEControl.Original() is a different function |
 | PhaseECaller.Nested(16) | 42 | 42 with the same argument and return semantics |
 
-Use a disposable game profile. Invoke from a known Papyrus caller and capture script, function, stack ID, input, return slot, next instruction, frame depth and completion count. The compiled functions do not invoke themselves. Verify one completion and restored frame depth on every call. Capture unmodified results before enabling any interception. Stop on a mismatch and retain the failing log.
+Use a disposable game profile. Invoke from a known Papyrus caller and capture script, function, stack ID, input, return slot, next instruction, frame depth and completion count. The compiled functions do not invoke themselves. Verify one completion and restored frame depth on every call. Record the three unchanged results during observation in D10. Stop on a mismatch and retain the failing log.
 
-## Validation still required
+## Validation status
 
 | ID | Game test and acceptance evidence |
 | --- | --- |
-| G01 | Record the exact executable, storefront, SKSE, Address Library and plugin versions. Capture a clean launch with unmodified OpenPapyrus. |
+| G01 | Accepted by assumption for AE 1.1.0. No new launch test required. |
 | G02 | Compare all three calls above before and after selecting only the intended function. Verify control flow and errors. |
 | G03 | Load Wasmtime in the actual game process, resolve the intended runtime and run one pure guest. Verify shutdown. |
 | G04 | Compare a native read and a real latent call with the original VM. Record owner thread, return slot and exactly one completion. |

@@ -40,3 +40,53 @@ target("windows-replay")
 
         os.cp(sdk .. "/lib/wasmtime.dll", "build/windows")
     end)
+
+target("selection-tests")
+    set_kind("binary")
+    set_targetdir("build/bin")
+    add_files("tests/selection.cpp")
+    add_tests("selector")
+
+if is_plat("windows") then
+    target("skyrim-wasm-plugin")
+        set_kind("shared")
+        set_basename("Skyrim-Wasm")
+        set_targetdir("build/bin")
+        set_default(false)
+        add_files("src/plugin/skse_entry.cpp")
+        add_syslinks("kernel32")
+end
+
+target("windows-plugin")
+    set_kind("phony")
+    set_default(false)
+
+    on_build(function ()
+        os.mkdir("build/windows")
+        os.vrunv("zig", {
+            "c++", "-target", "x86_64-windows-gnu", "-O2", "-std=c++20",
+            "-shared", "src/plugin/skse_entry.cpp", "-o", "build/windows/Skyrim-Wasm.dll"
+        })
+    end)
+
+if is_plat("windows") then
+    target("skse-loader-test")
+        set_kind("binary")
+        set_targetdir("build/bin")
+        set_default(false)
+        add_files("tests/skse_loader.cpp")
+        add_deps("skyrim-wasm-plugin")
+        add_syslinks("kernel32")
+end
+
+target("windows-loader-test")
+    set_kind("phony")
+    set_default(false)
+    add_deps("windows-plugin")
+
+    on_build(function ()
+        os.vrunv("zig", {
+            "c++", "-target", "x86_64-windows-gnu", "-O2", "-std=c++20",
+            "tests/skse_loader.cpp", "-o", "build/windows/skse-loader-test.exe"
+        })
+    end)

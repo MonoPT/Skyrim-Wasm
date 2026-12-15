@@ -108,7 +108,7 @@ def compare_native(name, cases):
     subprocess.run([EXECUTABLE, module, cases], check=True, timeout=30)
 
 
-def compare_trace(path, expected):
+def compare_trace(path, expected, openpapyrus_dll=None):
     trace = json.loads(path.read_text(encoding="utf-8-sig"))
     digest = hashlib.sha256((OUTPUT / "Probe.pex").read_bytes()).hexdigest()
 
@@ -118,6 +118,12 @@ def compare_trace(path, expected):
         isinstance(item, str) and item.strip() for item in identity
     ):
         raise ValueError("Missing VM identity or mismatched PEX digest")
+
+    if openpapyrus_dll is not None:
+        dll_digest = hashlib.file_digest(openpapyrus_dll, "sha256").hexdigest()
+
+        if trace.get("openpapyrus_sha256") != dll_digest:
+            raise ValueError("Missing or mismatched OpenPapyrus DLL digest")
 
     seen = set()
     rows = {"Sum": [], "Affine": []}
@@ -189,7 +195,13 @@ def main():
         "command", choices=["inspect-pex", "prepare", "compare", "benchmark", "trace"]
     )
     parser.add_argument("path", nargs="?", type=Path)
+    parser.add_argument(
+        "--openpapyrus-dll", type=Path, help="Verify trace identity against this DLL"
+    )
     options = parser.parse_args()
+
+    if options.openpapyrus_dll is not None and options.command != "trace":
+        parser.error("--openpapyrus-dll requires the trace command")
 
     if options.command in ("inspect-pex", "trace") and not options.path:
         parser.error("Supply an input file")
@@ -211,7 +223,11 @@ def main():
     elif options.command == "benchmark":
         benchmark()
     elif options.command == "trace":
-        compare_trace(options.path, expected)
+        if options.openpapyrus_dll is None:
+            compare_trace(options.path, expected)
+        else:
+            with options.openpapyrus_dll.open("rb") as dll:
+                compare_trace(options.path, expected, openpapyrus_dll=dll)
 
 
 if __name__ == "__main__":

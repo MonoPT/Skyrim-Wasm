@@ -306,6 +306,25 @@ class ReplayTests(unittest.TestCase):
             path.write_text(json.dumps(trace))
             lab.compare_trace(path, expected)
 
+            dll = self.folder / "OpenPapyrus.dll"
+            dll.write_bytes(b"synthetic-dll")
+            dll_digest = hashlib.sha256(dll.read_bytes()).hexdigest()
+
+            for digest in (None, "wrong", dll_digest):
+                report = trace.copy()
+
+                if digest is not None:
+                    report["openpapyrus_sha256"] = digest
+
+                path.write_text(json.dumps(report))
+
+                with dll.open("rb") as binary:
+                    if digest == dll_digest:
+                        lab.compare_trace(path, expected, openpapyrus_dll=binary)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "OpenPapyrus DLL digest"):
+                            lab.compare_trace(path, expected, openpapyrus_dll=binary)
+
             for change in [
                 {"calls": calls[:-1]},
                 {"calls": calls + [calls[0]]},

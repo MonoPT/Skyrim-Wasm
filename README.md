@@ -1,6 +1,6 @@
 # Skyrim-Wasm
 
-Build and test standalone Papyrus-to-WebAssembly experiments on x64 Linux or Windows. There is no playable Skyrim plugin yet.
+Build and test standalone Papyrus-to-WebAssembly experiments on x64 Linux or Windows. An experimental Windows SKSE loader reports OpenPapyrus module presence.
 
 ## Quick start
 
@@ -20,7 +20,7 @@ just inspect-wasm build/fixtures/Sum.wasm
 | --- | --- |
 | `just` | List recipes. |
 | `just doctor` / `just setup` | Check prerequisites and install dependencies, including the uv virtual environment. |
-| `just build` | Build the standalone runner in build/bin. |
+| `just build` | Build the standalone runner and selector checks in build/bin. |
 | `just cross` | Build the Windows runner from Linux with Zig. |
 | `just check` / `just fmt` | Check formatting, static analysis and tests, or apply formatting. |
 | `just test` | Run all standalone tests. |
@@ -31,6 +31,8 @@ just inspect-wasm build/fixtures/Sum.wasm
 | `just inspect-pex FILE` / `just inspect-wasm FILE` | Inspect a Skyrim PEX file or disassemble a WASM module. |
 | `just benchmark` | Measure calls to the sample loop. |
 | `just dist` | Unavailable until a real plugin exists. |
+
+See the [experimental loader build instructions](docs/development/setup.md#experimental-skse-loader) for Windows and Linux.
 
 [Setup and troubleshooting](docs/development/setup.md) · [Compatibility](docs/compatibility/opcodes.md) · [Research](docs/research/README.md)
 

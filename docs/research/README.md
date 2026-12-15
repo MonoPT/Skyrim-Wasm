@@ -58,7 +58,7 @@
 
 | Topics | Cloud evidence | Still needed |
 | --- | --- | --- |
-| G01–G02 · Startup and dispatch | clang-cl 19 rejected the upstream -fwrapv flag. Compiled a nested caller and a same-name control on a different script. | Launch an unchanged VM. Observe both baseline calls returning 8 before testing targeted interception. |
+| G01–G02 · Startup and dispatch | Compiled a nested caller and same-name control. The user accepts OpenPapyrus AE 1.1.0 as working. | Start G02 with D10 observation. Check results of 8, 8 and 42 and preserve control flow. |
 | G03–G05 · Runtime, calls and threads | Windows Wasmtime ran generated code under Wine. Separate stores ran on two workers. A host-owned queue handled cancellation and duplicates. | Real game-thread calls, latent waits, VM locking and teardown. |
 | G06–G08 · Saves, PEX and compatibility | A fresh process reissued a pure calculation and rejected an unsupported schema. Two functions from freshly compiled PEX ran in WASM. | Real save timelines, VM comparisons, mod conflicts and load orders. |
 | G09–G12 · Timing, plugins, versions and stress | Each clean run checked 14,000 outputs and 1,000 deferred completions using Windows DLLs. | Frame-time distributions, two SKSE plugins, exact runtime pairs and sustained game load. |

@@ -13,7 +13,7 @@ doctor:
 setup:
     @setup
 
-# Build the standalone runner.
+# Build the standalone runner and selector checks.
 build:
     @build
 

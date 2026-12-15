@@ -4,7 +4,27 @@
 
 **Start with a nested call to one self-authored Papyrus function.** The source already has a path for a function to complete immediately and return a value to the original caller. Test that path before introducing WebAssembly. The proposed interception point below is a hypothesis. No plugin was built, installed or run.
 
-## Revisions examined
+## OpenPapyrus 1.1.0
+
+**Current baseline.** The user accepts the original AE 1.1.0 mod as working. On 15 December 2026 we compared [1.0.3 with upstream main at d924221](https://github.com/Nightfallstorm/OpenPapyrus/compare/bb07e5edb11b14f80747507031795a79e7e019ae...d924221484483ff0c2b70174f8f067041fedc48a). The build declares 1.1.0. This review covers source only. The I0 map below describes the tested 1.0.2.0 baseline.
+
+### Nested script calls
+
+The [dispatch code](https://github.com/Nightfallstorm/OpenPapyrus/blob/d924221484483ff0c2b70174f8f067041fedc48a/src/engine/BSScript/Internal/VirtualMachine.cpp#L2469-L2529) changed around the call site. The new [CompatibilityHelper](https://github.com/Nightfallstorm/OpenPapyrus/blob/d924221484483ff0c2b70174f8f067041fedc48a/src/engine/Compatibility/CompatibilityHelper.cpp) excludes non-native functions. ScriptFunction.cpp and CodeTasklet.cpp are unchanged since 1.0.2. The VM still validates the signature, pushes the frame and handles an immediate `kCompleted` through `AttemptFunctionReturn`. The normal nested tasklet path returns `kSetupForVM`.
+
+`PhaseECaller.Original()` returns the literal 7 without native calls. Keep the existing D10–D12 expectations. This fixture cannot establish timing compatibility for scripts that call the engine.
+
+### Native calls and timing
+
+[ServeUpdateRequests](https://github.com/Nightfallstorm/OpenPapyrus/blob/d924221484483ff0c2b70174f8f067041fedc48a/src/engine/BSScript/Internal/VirtualMachine.cpp#L3358-L3390) can now return `kFailedRetry` before invoking a native. Examples include menu polling and `Debug.SendAnimationEvent`. For listed Actor operations, the helper tracks object handles within an update. A second sensitive request for the same actor can be deferred. For example, an immediate AddSpell could otherwise run before a queued RemoveSpell takes effect.
+
+The worker pops the frame, releases the lock and suspends the stack for retry. Future native integration should let OpenPapyrus schedule the call. Record the update, object identity, attempted dispatch, actual native execution and final effect separately. A retry alone does not establish duplicate execution or authorize replaying a guest.
+
+### Binary and cleanup checks
+
+[VirtualMachine.h](https://github.com/Nightfallstorm/OpenPapyrus/blob/d924221484483ff0c2b70174f8f067041fedc48a/src/engine/BSScript/Internal/VirtualMachine.h#L390-L400) adds a helper member. Verify any layout assumptions and the compiled call target against the matching binary and symbols. [Script release](https://github.com/Nightfallstorm/OpenPapyrus/blob/d924221484483ff0c2b70174f8f067041fedc48a/src/engine/BSScript/Internal/VirtualMachine.cpp#L260-L299) holds a copy while releasing properties and looks up the live entry again. [Object and array cleanup](https://github.com/Nightfallstorm/OpenPapyrus/blob/d924221484483ff0c2b70174f8f067041fedc48a/src/engine/BSScript/Internal/VirtualMachine.cpp#L1980-L2025) holds references while clearing values. Keep object lifetimes under VM control and test Skyrim-Wasm persistence separately in G06.
+
+## Historical revisions examined
 
 - [Nightfallstorm/OpenPapyrus (engine)](https://github.com/Nightfallstorm/OpenPapyrus/tree/15511129e1ee5c9f5b69fd88bc7057d2b25ba6e2) `15511129e1ee5c9f5b69fd88bc7057d2b25ba6e2`
 - [alandtse/CommonLibSSE-NG (ng)](https://github.com/alandtse/CommonLibSSE-NG/tree/ea5d53a6422ac604d8dbfaf245c09775ea8a9445) `ea5d53a6422ac604d8dbfaf245c09775ea8a9445`
@@ -64,6 +84,6 @@ Record the stack ID, frame depth, thread, call result, return slot and caller de
 
 ## Evidence still needed
 
-Finish I0 with an unmodified launch on a disposable profile. Record executable version, SKSE version, matching Address Library data, original mod version, loaded DLL hash and plugin log. Look for both DLL initialization and “VM replacement set!” and run the baseline caller. Test save, reload and return to menu before introducing the probe.
+Proceed to D10 on the original AE 1.1.0 DLL. Verify the hook against matching symbols and record the loaded hash during observation. The earlier I0 results remain historical.
 
-Only then run I1 above. Separately test Wasmtime loading and cancellation in process (I3). Neither a successful scalar return nor a standalone WASM benchmark establishes latent calls, persistence, PEX equivalence or speedup. Defer a permanent backend interface until those paths have evidence.
+Separately test Wasmtime loading and cancellation in process (I3). Neither a successful scalar return nor a standalone WASM benchmark establishes latent calls, persistence, PEX equivalence or speedup. Defer a permanent backend interface until those paths have evidence.
