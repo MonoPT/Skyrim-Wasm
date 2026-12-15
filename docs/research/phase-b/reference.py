@@ -31,6 +31,8 @@ def interpret(function, argument):
 
         if operation == "assign":
             result = left
+        elif operation == "neg":
+            result = -left
         else:
             right = value(args[2])
 

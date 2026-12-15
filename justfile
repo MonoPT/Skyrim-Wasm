@@ -53,7 +53,7 @@ test-compatibility:
 compare-trace file:
     @compare-trace {{ file }}
 
-# Compile five standalone Papyrus fixtures with Caprica.
+# Compile six standalone Papyrus fixtures with Caprica.
 compile-papyrus:
     @compile-papyrus
 

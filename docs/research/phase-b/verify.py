@@ -113,6 +113,35 @@ def compare(engine, function, module, cases, expected):
     print(function.name, len(cases), "matches")
 
 
+def verify_negation(engine, compiled_path):
+    fixture_path = Path(__file__).with_name("Negate.hex")
+    owner, functions = Reader(bytes.fromhex(fixture_path.read_text())).read()
+
+    if compiled_path is not None:
+        assert Reader(compiled_path.read_bytes()).read() == (owner, functions)
+
+    assert owner == "Negate"
+    (function,) = (entry for entry in functions if entry.name == "NegateInt")
+    (negation, return_) = function.code
+    assert negation == ("neg", return_[1], "value")
+    assert return_[0] == "return"
+
+    minimum = -(2**31)
+    maximum = 2**31 - 1
+    module = wasm.Module(engine, lower(function))
+    cases = [minimum, minimum + 1, -7, -1, 0, 1, 7, maximum]
+    compare(engine, function, module, cases, lambda x: minimum if x == minimum else -x)
+
+    destination = negation[1]
+    rejects(
+        lambda: lower(
+            replace(function, code=(("neg", destination, destination), return_))
+        )
+    )
+    rejects(lambda: lower(replace(function, locals=((destination, "Bool"),))))
+    rejects(lambda: lower(replace(function, code=(("neg", "field", "value"), return_))))
+
+
 def main():
     data = fixture()
     owner, functions = Reader(data).read()
@@ -130,6 +159,7 @@ def main():
     config = wasm.Config()
     config.consume_fuel = True
     engine = wasm.Engine(config)
+    verify_negation(engine, Path(sys.argv[2]) if len(sys.argv) > 2 else None)
     cache = ModuleCache(engine)
     allowed = {function.name.casefold() for function in functions}
     eligible = {}

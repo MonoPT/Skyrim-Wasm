@@ -2,7 +2,7 @@
 
 14 December 2026 · [R22–R25 findings](../research/phase-f/README.md) · [Inspector](../../tools/pex_info.py) · [Translator](../research/phase-b/compiler.py)
 
-The inspector recognizes all 36 Skyrim opcode layouts. The translator accepts eight within a restricted function. Each row gives the number of fixed operands. Calls also have a tagged argument count and argument values. Reading an instruction does not prove execution matches Skyrim.
+The inspector recognizes all 36 Skyrim opcode layouts. The translator accepts nine within a restricted function. Each row gives the number of fixed operands. Calls also have a tagged argument count and argument values. Reading an instruction does not prove execution matches Skyrim.
 
 | ID | Opcode | Fixed | Translation boundary |
 | ---: | --- | ---: | --- |
@@ -17,7 +17,7 @@ The inspector recognizes all 36 Skyrim opcode layouts. The translator accepts ei
 | 8 | FDIV | 3 | Excluded, float division |
 | 9 | IMOD | 3 | Excluded, remainder edge cases |
 | 10 | NOT | 2 | Excluded, truth conversion |
-| 11 | INEG | 2 | Excluded, minimum integer |
+| 11 | INEG | 2 | Checked local i32 negation with wraparound |
 | 12 | FNEG | 2 | Excluded, float |
 | 13 | ASSIGN | 2 | Checked local assignment |
 | 14 | CAST | 2 | Excluded, VM conversion |
@@ -46,3 +46,10 @@ The inspector recognizes all 36 Skyrim opcode layouts. The translator accepts ei
 The [opcode order](https://github.com/Orvid/Caprica/blob/e4dee0860914d75e770d3f9ab374f7aba474b701/Caprica/pex/PexInstruction.h#L14-L53) and [operands](https://github.com/Orvid/Caprica/blob/e4dee0860914d75e770d3f9ab374f7aba474b701/Caprica/pex/PexFunctionBuilder.h#L30-L83) come from Caprica. Compare with the [OpenPapyrus dispatch switch](https://github.com/Nightfallstorm/OpenPapyrus/blob/15511129e1ee5c9f5b69fd88bc7057d2b25ba6e2/src/engine/BSScript/Internal/CodeTasklet.cpp#L264-L427). The source PEX indices are distinct from the VM's packed instruction positions.
 
 Only self-authored Sum and Affine are replayed. The compiler requires one global integer argument and result, supported locals, initialized reads and a validated control-flow shape. Adding a reader entry never enables translation. In-game parity for all rows remains unverified.
+
+The INEG model follows OpenPapyrus 1.1.0, whose handler multiplies an
+integer by -1 and whose build preset enables signed wraparound. The standalone
+translator emits i32 subtraction from zero. The interpreter and the Caprica
+fixture agree at both signed boundaries, including -2147483648 mapping to
+itself. Skyrim VM equivalence still requires an in-game trace.
+[Handler](https://github.com/Nightfallstorm/OpenPapyrus/blob/d924221484483ff0c2b70174f8f067041fedc48a/src/engine/BSScript/Internal/CodeTasklet.cpp#L831-L852) · [Preset](https://github.com/Nightfallstorm/OpenPapyrus/blob/d924221484483ff0c2b70174f8f067041fedc48a/CMakePresets.json#L100)

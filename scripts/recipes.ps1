@@ -163,13 +163,13 @@ function Compile-Fixtures {
 
     $output = Join-Path $PWD "build/caprica/$([guid]::NewGuid())"
     New-Item -ItemType Directory -Path $output | Out-Null
-    Copy-Item docs/research/phase-b/Probe.psc, docs/research/phase-b/Probe.flg, tests/*.psc $output
+    Copy-Item docs/research/phase-b/*.psc, docs/research/phase-b/Probe.flg, tests/*.psc $output
     Copy-Item docs/research/phase-e/PhaseEControl.psc, docs/research/phase-e/PhaseECaller.psc $output
 
     Push-Location $output
 
     try {
-        foreach ($script in @('Probe', 'ValueBase', 'ValueChild', 'PhaseEControl', 'PhaseECaller')) {
+        foreach ($script in @('Probe', 'Negate', 'ValueBase', 'ValueChild', 'PhaseEControl', 'PhaseECaller')) {
             $options = @('-g', 'skyrim', '-f', 'Probe.flg', '--enable-debug-info=0', "$script.psc")
 
             if ($IsWindows) {
@@ -184,7 +184,7 @@ function Compile-Fixtures {
         Pop-Location
     }
 
-    Invoke-ProjectTool $python @('-B', 'docs/research/phase-b/verify.py', "$output/Probe.pex")
+    Invoke-ProjectTool $python @('-B', 'docs/research/phase-b/verify.py', "$output/Probe.pex", "$output/Negate.pex")
     Invoke-ProjectTool $python @('-B', 'tools/verify_fixtures.py', $output)
     Write-Host "Compiled fixtures in $output"
 }

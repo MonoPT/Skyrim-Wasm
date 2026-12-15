@@ -58,7 +58,7 @@ def lower(function):
 
     header = check_loop(code)
     initialized = {function.parameters[0][0]}
-    lines = ['(module', '  (func (export "run") (param i32) (result i32)']
+    lines = ["(module", '  (func (export "run") (param i32) (result i32)']
 
     for _ in function.locals:
         lines.append("    (local i32)")
@@ -96,7 +96,7 @@ def lower(function):
             read(args[0])
             continue
 
-        if op not in ("assign", "add", "sub", "mul", "lt"):
+        if op not in ("assign", "add", "sub", "mul", "lt", "neg"):
             raise Ineligible(f"excluded operation {op}")
 
         destination = args[0]
@@ -105,9 +105,14 @@ def lower(function):
         if destination not in slots or types[destination.casefold()] != kind:
             raise Ineligible("nonlocal or mistyped write")
 
-        read(args[1])
+        if op == "neg":
+            lines.append("    i32.const 0")
+            read(args[1])
+            lines.append("    i32.sub")
+        else:
+            read(args[1])
 
-        if op != "assign":
+        if op not in ("assign", "neg"):
             read(args[2])
 
             if op == "lt":
