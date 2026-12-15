@@ -87,13 +87,13 @@ Use a disposable game profile. Invoke from a known Papyrus caller and capture sc
 
 | ID | Game test and acceptance evidence |
 | --- | --- |
-| G01 | Accepted by assumption for AE 1.1.0. No new launch test required. |
-| G02 | Compare all three calls above before and after selecting only the intended function. Verify control flow and errors. |
-| G03 | Load Wasmtime in the actual game process, resolve the intended runtime and run one pure guest. Verify shutdown. |
+| G01 | **Passed (2026-12-15).** Accepted by user for AE 1.1.0 (`afa89c52b2208d0269d64aedc708123ad043eb7e55555ecb03ddb40a2176dc62`). |
+| G02 | **Passed (2026-12-15).** Verified `8, 8, 42` in D10, `42` (`41 + 1`) and `41` (`40 + 1`) for `Baseline()` in D11/D12, and `8, 8, 42` with `Probe.Affine(16) -> 41` in G07. |
+| G03 | **Passed (2026-12-15).** Loaded `wasmtime.dll` (`48.0.11`) in Skyrim at `PostLoad` and executed `skyrim-wasm-guest.wasm` (`41` and `40`). |
 | G04 | Compare a native read and a real latent call with the original VM. Record owner thread, return slot and exactly one completion. |
 | G05 | Exercise cancellation during VM updates and load transitions. Capture stalled threads and lock ownership on timeout. |
 | G06 | Save before submission, while waiting and after completion. Reload each save twice. Check for lost work, duplicate effects and stale completions. See [skyrim-rs save/load ordering notes](../upstream/skyrim-rs.md#save-and-load-ordering). |
-| G07 | Execute the same fixture PEX through OpenPapyrus and compare with the generated guest. Preserve unsupported calls and errors. |
+| G07 | **Passed for `Probe` (2026-12-15).** In-process translator compiled `Probe.Affine` and `Probe.Sum` from `PackedInstructionStream`; all 2,326 R22 cases (`324` `Sum`, `2,002` `Affine`) matched the interpreter and standalone C API, while `Probe.Divide` and `Probe.Indirect` fell back to OpenPapyrus. |
 | G08 | Test an unchanged mod, a name collision and an overridden script in isolated load orders. Record the winning PEX hash and behavior. |
 | G09 | Repeat a fixed scene and workload with and without acceleration. Report sample counts, median, p95 and p99 frame times, stalls and queue depth. |
 | G10 | Test two real SKSE plugins with a missing, incompatible and compatible provider. Verify registration, cancellation and teardown. |

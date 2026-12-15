@@ -120,7 +120,7 @@ existing reports and required when supplying the DLL.
 
 ## Distribution
 
-On Windows, `just dist` configures MSVC x64, builds `skyrim-wasm-plugin`, cleans `dist/`, and stages `dist/SKSE/Plugins/Skyrim-Wasm.dll` using Xmake install rules. It does not bundle OpenPapyrus (which must remain installed as its own mod) or deploy to MO2. The standalone runner is never a release package.
+On Windows, `just dist` configures MSVC x64, builds `skyrim-wasm-plugin`, cleans `dist/`, and stages `dist/SKSE/Plugins/` (`Skyrim-Wasm.dll`, `wasmtime.dll`, and `skyrim-wasm-guest.wasm`) using Xmake install rules. `just deploy` builds `dist/` and copies `dist/SKSE/Plugins/*` into `$env:SKYRIM_WASM_MO2_MOD\SKSE\Plugins\`. Neither command bundles OpenPapyrus, which must remain installed as its own mod. The standalone runner is never a release package.
 
 ## Experimental SKSE loader
 

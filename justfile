@@ -25,6 +25,10 @@ cross:
 dist:
     @dist
 
+# Build, stage, and copy dist files into SKYRIM_WASM_MO2_MOD.
+deploy:
+    @deploy
+
 # Check formatting, static analysis, build and tests.
 check:
     @check

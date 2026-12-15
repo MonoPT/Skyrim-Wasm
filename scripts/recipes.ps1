@@ -246,6 +246,33 @@ switch ($command) {
 
         Write-Host 'Staged mod files in dist/SKSE/Plugins/'
     }
+    'deploy' {
+        if (!$IsWindows) {
+            throw 'Use just deploy on Windows to deploy to Mod Organizer 2.'
+        }
+        if (!$env:SKYRIM_WASM_MO2_MOD) {
+            throw 'Set SKYRIM_WASM_MO2_MOD to your MO2 mod folder (for example C:\Modding\MO2\mods\Skyrim WASM).'
+        }
+
+        $config = @('config', '-m', 'release', '-o', 'build', '--plat=windows', '--arch=x64', '--toolchain=msvc')
+        Invoke-ProjectTool xmake $config
+        Invoke-ProjectTool xmake @('build', 'skyrim-wasm-plugin')
+
+        if (Test-Path -LiteralPath 'dist') {
+            Remove-Item -LiteralPath 'dist' -Recurse -Force
+        }
+
+        Invoke-ProjectTool xmake @('install', '-o', 'dist', 'skyrim-wasm-plugin')
+        Invoke-ProjectTool $python @(
+            '-c',
+            "import pathlib, wasmtime; pathlib.Path('dist/SKSE/Plugins/skyrim-wasm-guest.wasm').write_bytes(wasmtime.wat2wasm(pathlib.Path('tests/fixtures/fixed_return.wat').read_text()))"
+        )
+
+        $targetPlugins = Join-Path $env:SKYRIM_WASM_MO2_MOD 'SKSE\Plugins'
+        New-Item -ItemType Directory -Path $targetPlugins -Force | Out-Null
+        Copy-Item -Path 'dist\SKSE\Plugins\*' -Destination $targetPlugins -Force
+        Write-Host "Deployed SKSE/Plugins/* to $targetPlugins"
+    }
     'cross' {
         if (!$IsLinux) {
             throw 'Use just build on Windows. The cross recipe targets Windows from Linux.'

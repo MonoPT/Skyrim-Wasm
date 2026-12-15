@@ -31,6 +31,7 @@ just inspect-wasm build/fixtures/Sum.wasm
 | `just inspect-pex FILE` / `just inspect-wasm FILE` | Inspect a Skyrim PEX file or disassemble a WASM module. |
 | `just benchmark` | Measure calls to the sample loop. |
 | `just dist` | Build and stage `dist/SKSE/Plugins/Skyrim-Wasm.dll` on Windows. |
+| `just deploy` | Build, stage, and copy `dist/SKSE/Plugins/*` to `SKYRIM_WASM_MO2_MOD` on Windows. |
 
 See the [experimental loader build instructions](docs/development/setup.md#experimental-skse-loader) for Windows and Linux.
 
