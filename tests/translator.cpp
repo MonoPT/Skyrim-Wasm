@@ -153,7 +153,7 @@ bool TestSumLoop() {
     bw.write_opcode(26); // RETURN acc
     bw.write_local(2, 1);
 
-    const std::array<std::uint64_t, 4> types{3, 3, 3, 3};
+    const std::array<std::uint64_t, 4> types{3, 3, 3, 5}; // Bool (5) for ::temp0 condition
     PackedFunctionView view{bw.position(), 10, 2, 0, bw.data(), 1, types};
     const auto wasm = TranslatePackedFunction(view);
     if (!Check(wasm.has_value(), "Sum should translate")) {
@@ -216,6 +216,21 @@ bool TestRejections() {
     if (!Check(!TranslatePackedFunction({valid_ret.position(), 8, 1, 0, valid_ret.data(), 2, types})
                     .has_value(),
                "param_count != 1 should be rejected")) {
+        return false;
+    }
+
+    BitWriter bool_ret;
+    bool_ret.write_opcode(16); // CMP_LT local1 (Bool), local0, 1
+    bool_ret.write_local(1, 1);
+    bool_ret.write_local(1, 0);
+    bool_ret.write_int(1);
+    bool_ret.write_opcode(26); // RETURN local1 (Bool) -> must be rejected
+    bool_ret.write_local(1, 1);
+    const std::array<std::uint64_t, 2> bool_types{3, 5};
+    if (!Check(
+            !TranslatePackedFunction({bool_ret.position(), 8, 1, 0, bool_ret.data(), 1, bool_types})
+                 .has_value(),
+            "Returning Bool local should be rejected")) {
         return false;
     }
 

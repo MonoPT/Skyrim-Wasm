@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace skyrim_wasm::runtime {
@@ -19,6 +20,7 @@ struct PackedFunctionView {
 
 // Translates a restricted global Int(Int) OpenPapyrus PackedInstructionStream into a
 // standalone WASM module exporting `run(i32) -> i32`. Returns std::nullopt if ineligible.
-std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFunctionView &fn);
+std::optional<std::vector<std::uint8_t>>
+TranslatePackedFunction(const PackedFunctionView &fn, std::string *reject_reason = nullptr);
 
 } // namespace skyrim_wasm::runtime

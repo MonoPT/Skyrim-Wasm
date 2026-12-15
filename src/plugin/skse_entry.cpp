@@ -302,15 +302,19 @@ GetOrTranslateProbeFunction(const skyrim_wasm::ScriptFunctionView *self) {
         raw_types,
     };
 
-    const auto wasm = skyrim_wasm::runtime::TranslatePackedFunction(packed);
+    std::string reject_reason;
+    const auto wasm = skyrim_wasm::runtime::TranslatePackedFunction(packed, &reject_reason);
     if (!wasm.has_value()) {
         std::lock_guard<std::mutex> lock(g_cache_mutex);
         g_translated_cache[self] = TranslatedEntry{true, nullptr};
-        char msg[256]{};
+        char msg[384]{};
         std::snprintf(msg, sizeof(msg),
-                      "Skyrim-Wasm: G07 skipped ineligible %s.%s (forwarding to VM).\n",
+                      "Skyrim-Wasm: G07 skipped ineligible %s.%s (%s; bits=%u jbits=%u lbits=%u "
+                      "vars=%u).\n",
                       self->object_name != nullptr ? self->object_name : "?",
-                      self->name != nullptr ? self->name : "?");
+                      self->name != nullptr ? self->name : "?", reject_reason.c_str(),
+                      self->num_instruction_bits, self->jump_target_bit_count,
+                      self->local_var_bit_count, self->total_entries);
         WriteLog(msg);
         return nullptr;
     }
