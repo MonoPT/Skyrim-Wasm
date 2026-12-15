@@ -322,7 +322,9 @@ class ReplayTests(unittest.TestCase):
                     if digest == dll_digest:
                         lab.compare_trace(path, expected, openpapyrus_dll=binary)
                     else:
-                        with self.assertRaisesRegex(ValueError, "OpenPapyrus DLL digest"):
+                        with self.assertRaisesRegex(
+                            ValueError, "OpenPapyrus DLL digest"
+                        ):
                             lab.compare_trace(path, expected, openpapyrus_dll=binary)
 
             for change in [
