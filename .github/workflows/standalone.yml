@@ -40,6 +40,22 @@ jobs:
       - run: just setup
       - run: just check
 
+      - name: Build Rust guest example
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo build --manifest-path guests/rust-example/Cargo.toml --release --target wasm32-unknown-unknown
+
+      - name: Cross-build Windows targets on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo snap install zig --classic --beta
+          just cross
+
+      - name: Stage Windows distribution
+        if: runner.os == 'Windows'
+        run: just dist
+
       - name: Exercise SKSE loader with a mock interface
         if: runner.os == 'Windows'
         run: |

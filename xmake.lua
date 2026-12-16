@@ -3,6 +3,10 @@ set_project("skyrim-wasm")
 set_languages("c++20")
 add_rules("mode.release", "mode.debug")
 
+if is_plat("windows") then
+    add_requires("commonlibsse-ng")
+end
+
 target("replay")
     set_kind("binary")
     set_targetdir("build/bin")
@@ -69,6 +73,9 @@ if is_plat("windows") then
         set_basename("Skyrim-Wasm")
         set_targetdir("build/bin")
         set_default(false)
+        set_languages("c++23")
+        add_defines("SKYRIM_WASM_USE_COMMONLIB", "NOMINMAX")
+        add_packages("commonlibsse-ng")
         add_files("src/plugin/skse_entry.cpp", "src/runtime/guest_call.cpp", "src/runtime/pex_translator.cpp")
         add_includedirs("src/runtime")
         add_sysincludedirs(".tools/wasmtime-windows/include")
@@ -90,15 +97,28 @@ target("windows-plugin")
     set_default(false)
 
     on_build(function ()
+        local sdk = ".tools/wasmtime-windows"
         os.mkdir("build/windows")
         os.vrunv("zig", {
             "c++", "-target", "x86_64-windows-gnu", "-O2", "-std=c++20",
-            "-shared", "src/plugin/skse_entry.cpp", "-lbcrypt", "-lshell32", "-lole32",
+            "-I" .. sdk .. "/include", "-Isrc/runtime",
+            "-shared", "src/plugin/skse_entry.cpp", "src/runtime/guest_call.cpp",
+            "src/runtime/pex_translator.cpp", sdk .. "/lib/wasmtime.dll.lib",
+            "-lbcrypt", "-lshell32", "-lole32",
             "-o", "build/windows/Skyrim-Wasm.dll"
         })
+        os.cp(sdk .. "/lib/wasmtime.dll", "build/windows")
     end)
 
 if is_plat("windows") then
+    target("g10-consumer-plugin")
+        set_kind("shared")
+        set_basename("Skyrim-Wasm-G10-Consumer")
+        set_targetdir("build/bin")
+        set_default(false)
+        add_files("tests/g10_consumer_plugin.cpp")
+        add_syslinks("shell32", "ole32")
+
     target("skse-loader-test")
         set_kind("binary")
         set_targetdir("build/bin")

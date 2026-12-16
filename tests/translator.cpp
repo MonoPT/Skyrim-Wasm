@@ -758,6 +758,68 @@ bool TestLatentLowering() {
     return Check(acc == 48 && final_val == 55, "S6 stage1(16)==48 and stage2(48)==55");
 }
 
+bool TestIntComparisonsWraparound() {
+    auto compile_op = [](std::uint8_t opcode) -> std::optional<std::vector<std::uint8_t>> {
+        BitWriter bw;
+        bw.write_opcode(opcode); // CMP_* out(2), a(0), b(1)
+        bw.write_local(2, 2);
+        bw.write_local(2, 0);
+        bw.write_local(2, 1);
+        bw.write_opcode(26); // RETURN out(2)
+        bw.write_local(2, 2);
+
+        const std::array<std::uint64_t, 3> types{kTypeInt, kTypeInt, kTypeBool};
+        std::string reason;
+        return TranslatePackedFunction({bw.position(), 8, 2, 0, bw.data(), 2, types, kTypeBool},
+                                       &reason);
+    };
+
+    const auto wasm_lt = compile_op(16);
+    const auto wasm_lte = compile_op(17);
+    const auto wasm_gt = compile_op(18);
+    const auto wasm_gte = compile_op(19);
+    if (!Check(wasm_lt.has_value() && wasm_lte.has_value() && wasm_gt.has_value() &&
+                   wasm_gte.has_value(),
+               "Integer comparison ops should translate")) {
+        return false;
+    }
+
+    const std::int32_t max_i32 = std::numeric_limits<std::int32_t>::max();
+    const std::int32_t min_i32 = std::numeric_limits<std::int32_t>::min();
+
+    struct Case {
+        std::int32_t a;
+        std::int32_t b;
+    };
+
+    const Case cases[] = {
+        {5, 10},       {10, 5},       {0, 0},       {max_i32, max_i32}, {min_i32, min_i32},
+        {max_i32, -1}, {-1, max_i32}, {min_i32, 1}, {1, min_i32},
+    };
+
+    for (const auto &c : cases) {
+        const std::array<wasmtime_val_t, 2> args{I32Val(c.a), I32Val(c.b)};
+        const auto diff = static_cast<std::int32_t>(static_cast<std::uint32_t>(c.a) -
+                                                    static_cast<std::uint32_t>(c.b));
+        const std::int32_t expected_lt = diff < 0 ? 1 : 0;
+        const std::int32_t expected_lte = diff <= 0 ? 1 : 0;
+        const std::int32_t expected_gt = diff > 0 ? 1 : 0;
+        const std::int32_t expected_gte = diff >= 0 ? 1 : 0;
+
+        if (!Check(InvokeWasm(*wasm_lt, args).of.i32 == expected_lt,
+                   "CMP_LT wraparound mismatch") ||
+            !Check(InvokeWasm(*wasm_lte, args).of.i32 == expected_lte,
+                   "CMP_LTE wraparound mismatch") ||
+            !Check(InvokeWasm(*wasm_gt, args).of.i32 == expected_gt,
+                   "CMP_GT wraparound mismatch") ||
+            !Check(InvokeWasm(*wasm_gte, args).of.i32 == expected_gte,
+                   "CMP_GTE wraparound mismatch")) {
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -765,7 +827,7 @@ int main() {
         if (!TestAffine() || !TestSumLoop() || !TestNegateAndLargeInt() || !TestIntDivAndMod() ||
             !TestFloatArithmeticAndMultiArg() || !TestNotAndCmpEq() ||
             !TestForwardBranchesIfElseAndLoop() || !TestRejections() || !TestHostCallbacks() ||
-            !TestLatentLowering()) {
+            !TestLatentLowering() || !TestIntComparisonsWraparound()) {
             return 1;
         }
         std::puts("Translator checks passed.");

@@ -1,3 +1,8 @@
+#if defined(SKYRIM_WASM_USE_COMMONLIB)
+#include <RE/Skyrim.h>
+#include <SKSE/SKSE.h>
+#endif
+
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
@@ -27,6 +32,7 @@
 #include "openpapyrus_abi.h"
 #include "pex_translator.h"
 #include "skse_abi.h"
+#include "skyrim_wasm_api.h"
 
 namespace {
 
@@ -61,6 +67,9 @@ std::atomic<bool> g_observation_enabled{true};
 std::atomic<bool> g_d12_enabled{false};
 std::atomic<std::uint64_t> g_world_epoch{1};
 const SKSETaskInterface *g_task_interface = nullptr;
+const SKSEMessagingInterface *g_messaging = nullptr;
+std::uint32_t g_plugin_handle = 0;
+std::atomic<bool> g_runtime_ready{false};
 DWORD g_main_thread_id = 0;
 std::unique_ptr<skyrim_wasm::runtime::PreparedGuest> g_guest;
 std::unique_ptr<skyrim_wasm::runtime::PreparedGuest> g_g04_guest;
@@ -293,6 +302,7 @@ bool GetPluginDirectory(std::wstring &out_dir) {
     return true;
 }
 
+#if !defined(SKYRIM_WASM_USE_COMMONLIB)
 void InitializeAddressLibrary() {
     const HMODULE exe = GetModuleHandleW(nullptr);
     if (exe == nullptr) {
@@ -328,12 +338,26 @@ void InitializeAddressLibrary() {
                   static_cast<unsigned long long>(rva));
     WriteLog(msg);
 }
+#endif
 
 bool InitializeGuestRuntime() {
     std::wstring plugin_dir;
     if (!GetPluginDirectory(plugin_dir)) {
         WriteLog("Skyrim-Wasm: failed to resolve plugin directory for Wasmtime.\n");
         return false;
+    }
+
+    const std::wstring ini_path = plugin_dir + L"\\Skyrim-Wasm.ini";
+    std::vector<std::uint8_t> ini_bytes;
+    if (ReadFileBytes(ini_path.c_str(), ini_bytes)) {
+        g_selection_config = skyrim_wasm::ParseSelectionConfig(
+            std::string_view(reinterpret_cast<const char *>(ini_bytes.data()), ini_bytes.size()));
+        char msg[160]{};
+        std::snprintf(msg, sizeof(msg),
+                      "Skyrim-Wasm: loaded Skyrim-Wasm.ini (enabled=%d, allow=%zu, deny=%zu).\n",
+                      g_selection_config.enabled ? 1 : 0, g_selection_config.allow.size(),
+                      g_selection_config.deny.size());
+        WriteLog(msg);
     }
 
     if (g_wasmtime_dll == nullptr) {
@@ -384,19 +408,6 @@ bool InitializeGuestRuntime() {
     } catch (...) {
         WriteLog("Skyrim-Wasm: Wasmtime initialization failed with unknown error.\n");
         return false;
-    }
-
-    const std::wstring ini_path = plugin_dir + L"\\Skyrim-Wasm.ini";
-    std::vector<std::uint8_t> ini_bytes;
-    if (ReadFileBytes(ini_path.c_str(), ini_bytes)) {
-        g_selection_config = skyrim_wasm::ParseSelectionConfig(
-            std::string_view(reinterpret_cast<const char *>(ini_bytes.data()), ini_bytes.size()));
-        char msg[160]{};
-        std::snprintf(msg, sizeof(msg),
-                      "Skyrim-Wasm: loaded Skyrim-Wasm.ini (enabled=%d, allow=%zu, deny=%zu).\n",
-                      g_selection_config.enabled ? 1 : 0, g_selection_config.allow.size(),
-                      g_selection_config.deny.size());
-        WriteLog(msg);
     }
 
     return true;
@@ -734,8 +745,110 @@ void HookedDropAllRunningData(void *vm) {
     }
 }
 
+struct ExternalGuestRoute {
+    std::string mod_id;
+    std::string script_name;
+    std::string function_name;
+    std::shared_ptr<const skyrim_wasm::runtime::PreparedGuest> guest;
+};
+
+std::mutex g_external_guests_mutex;
+std::vector<ExternalGuestRoute> g_external_guests;
+
+void WriteApiError(char *buf, std::size_t buf_len, const char *msg) {
+    if (buf != nullptr && buf_len > 0) {
+        std::snprintf(buf, buf_len, "%s", msg != nullptr ? msg : "unknown error");
+    }
+}
+
+bool ApiRegisterGuest(const char *mod_id, const std::uint8_t *wasm_bytes, std::size_t wasm_len,
+                      const char *script_name, const char *function_name, char *error_buf,
+                      std::size_t error_buf_len) {
+    if (!g_runtime_ready.load(std::memory_order_acquire) || g_wasmtime_dll == nullptr) {
+        WriteApiError(error_buf, error_buf_len, "Skyrim-Wasm runtime not initialized");
+        return false;
+    }
+    if (mod_id == nullptr || mod_id[0] == '\0' || script_name == nullptr ||
+        script_name[0] == '\0' || function_name == nullptr || function_name[0] == '\0' ||
+        wasm_bytes == nullptr || wasm_len == 0) {
+        WriteApiError(error_buf, error_buf_len, "invalid registration argument");
+        return false;
+    }
+
+    std::shared_ptr<const skyrim_wasm::runtime::PreparedGuest> compiled;
+    try {
+        compiled = std::make_shared<const skyrim_wasm::runtime::PreparedGuest>(
+            std::span<const std::uint8_t>(wasm_bytes, wasm_len));
+    } catch (const std::exception &err) {
+        WriteApiError(error_buf, error_buf_len, err.what());
+        return false;
+    } catch (...) {
+        WriteApiError(error_buf, error_buf_len, "failed to compile guest module");
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(g_external_guests_mutex);
+    for (auto &route : g_external_guests) {
+        const bool same_target =
+            skyrim_wasm::EqualsIgnoreAsciiCase(route.script_name, script_name) &&
+            skyrim_wasm::EqualsIgnoreAsciiCase(route.function_name, function_name);
+        if (!same_target) {
+            continue;
+        }
+        if (route.mod_id != mod_id) {
+            WriteApiError(error_buf, error_buf_len, "route already registered by another mod");
+            return false;
+        }
+        route.guest = std::move(compiled);
+        return true;
+    }
+
+    g_external_guests.push_back(ExternalGuestRoute{mod_id, script_name, function_name, compiled});
+    char msg[256]{};
+    std::snprintf(msg, sizeof(msg),
+                  "Skyrim-Wasm: G10 registered external guest mod='%s' -> %s.%s.\n", mod_id,
+                  script_name, function_name);
+    WriteLog(msg);
+    return true;
+}
+
+bool ApiUnregisterGuest(const char *mod_id) {
+    if (mod_id == nullptr || mod_id[0] == '\0') {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_external_guests_mutex);
+    const auto removed = std::erase_if(
+        g_external_guests, [&](const ExternalGuestRoute &r) { return r.mod_id == mod_id; });
+    return removed > 0;
+}
+
+std::uint32_t ApiRegisteredGuestCount() {
+    std::lock_guard<std::mutex> lock(g_external_guests_mutex);
+    return static_cast<std::uint32_t>(g_external_guests.size());
+}
+
+std::shared_ptr<const skyrim_wasm::runtime::PreparedGuest>
+FindExternalGuest(std::string_view script_name, std::string_view function_name,
+                  std::string &out_mod_id) {
+    std::lock_guard<std::mutex> lock(g_external_guests_mutex);
+    for (const auto &route : g_external_guests) {
+        if (skyrim_wasm::EqualsIgnoreAsciiCase(route.script_name, script_name) &&
+            skyrim_wasm::EqualsIgnoreAsciiCase(route.function_name, function_name)) {
+            out_mod_id = route.mod_id;
+            return route.guest;
+        }
+    }
+    return nullptr;
+}
+
+const SkyrimWasmApiV1 g_skyrim_wasm_api_v1{kSkyrimWasmApiVersion, sizeof(SkyrimWasmApiV1),
+                                           &ApiRegisterGuest, &ApiUnregisterGuest,
+                                           &ApiRegisteredGuestCount};
+
 struct G04InvocationContext {
+    std::shared_ptr<const skyrim_wasm::runtime::PreparedGuest> owned_guest;
     const skyrim_wasm::runtime::PreparedGuest *guest{nullptr};
+    std::string owned_label;
     const char *label{"G04"};
     void *vm{nullptr};
     skyrim_wasm::StackView *stack{nullptr};
@@ -888,20 +1001,29 @@ class G04ReadGlobalTask final : public SKSETaskInterface::TaskDelegate {
     }
 
     void Run() override {
-        const auto lookup = g_lookup_form_by_id.load(std::memory_order_acquire);
         const bool epoch_ok = (epoch_ == g_world_epoch.load(std::memory_order_acquire));
         std::int32_t val = 0;
         bool ok = false;
-        if (epoch_ok && lookup != nullptr) {
-            const auto *form = static_cast<const std::byte *>(lookup(form_id_));
-            if (form != nullptr &&
-                static_cast<std::uint8_t>(form[skyrim_wasm::kTesFormTypeOffset]) ==
-                    skyrim_wasm::kFormTypeGlobal) {
-                float fval = 0.0f;
-                std::memcpy(&fval, form + skyrim_wasm::kTesGlobalValueOffset, sizeof(fval));
-                val = static_cast<std::int32_t>(fval);
+        if (epoch_ok) {
+#if defined(SKYRIM_WASM_USE_COMMONLIB)
+            if (auto *global = RE::TESForm::LookupByID<RE::TESGlobal>(form_id_)) {
+                val = static_cast<std::int32_t>(global->value);
                 ok = true;
             }
+#else
+            const auto lookup = g_lookup_form_by_id.load(std::memory_order_acquire);
+            if (lookup != nullptr) {
+                const auto *form = static_cast<const std::byte *>(lookup(form_id_));
+                if (form != nullptr &&
+                    static_cast<std::uint8_t>(form[skyrim_wasm::kTesFormTypeOffset]) ==
+                        skyrim_wasm::kFormTypeGlobal) {
+                    float fval = 0.0f;
+                    std::memcpy(&fval, form + skyrim_wasm::kTesGlobalValueOffset, sizeof(fval));
+                    val = static_cast<std::int32_t>(fval);
+                    ok = true;
+                }
+            }
+#endif
         }
         {
             std::lock_guard<std::mutex> lock(mtx_);
@@ -944,9 +1066,14 @@ void G04LogCallback(void *, const char *msg, std::size_t len) {
 bool G04ReadGlobalI32Callback(void *user_data, std::uint32_t form_id, std::int32_t *out_value) {
     const auto *ctx = static_cast<const G04InvocationContext *>(user_data);
     if (ctx == nullptr || g_task_interface == nullptr || g_task_interface->AddTask == nullptr ||
-        out_value == nullptr || g_lookup_form_by_id.load(std::memory_order_acquire) == nullptr) {
+        out_value == nullptr) {
         return false;
     }
+#if !defined(SKYRIM_WASM_USE_COMMONLIB)
+    if (g_lookup_form_by_id.load(std::memory_order_acquire) == nullptr) {
+        return false;
+    }
+#endif
     if (ctx->epoch != g_world_epoch.load(std::memory_order_acquire)) {
         return false;
     }
@@ -1192,32 +1319,50 @@ std::uint32_t HookedScriptFunctionCall(skyrim_wasm::ScriptFunctionView *self,
         }
     }
 
-    // G04 / G05 / S8: non-blocking native read + latent wait for
-    // Probe.{LatentRead,LatentCancel,RustGuest}.
+    // G04 / G05 / S8 / G10: non-blocking native read + latent wait for
+    // Probe.{LatentRead,LatentCancel,RustGuest} and external G10 registered routes.
     if (verified && enabled && metadata.from_tasklet && metadata.has_caller_frame &&
-        skyrim_wasm::EqualsIgnoreAsciiCase(metadata.script, "Probe") && metadata.state.empty() &&
-        metadata.global && metadata.parameter_count == 1 && metadata.returns_int &&
-        g_wasmtime_dll != nullptr && g_task_interface != nullptr &&
+        metadata.state.empty() && metadata.global && metadata.parameter_count == 1 &&
+        metadata.returns_int && g_wasmtime_dll != nullptr && g_task_interface != nullptr &&
         g_attempt_function_return != nullptr && stack->top->size >= 1) {
         const skyrim_wasm::runtime::PreparedGuest *async_guest = nullptr;
+        std::shared_ptr<const skyrim_wasm::runtime::PreparedGuest> external_guest;
+        std::string external_label;
         const char *label = nullptr;
-        if (skyrim_wasm::EqualsIgnoreAsciiCase(metadata.function, "LatentRead")) {
-            async_guest = g_g04_guest.get();
-            label = "G04 Probe.LatentRead";
-        } else if (skyrim_wasm::EqualsIgnoreAsciiCase(metadata.function, "LatentCancel")) {
-            async_guest = g_g05_cancel_guest.get();
-            label = "G05 Probe.LatentCancel";
-        } else if (skyrim_wasm::EqualsIgnoreAsciiCase(metadata.function, "RustGuest")) {
-            async_guest = g_rust_guest.get();
-            label = "S8 Probe.RustGuest";
+        if (skyrim_wasm::EqualsIgnoreAsciiCase(metadata.script, "Probe")) {
+            if (skyrim_wasm::EqualsIgnoreAsciiCase(metadata.function, "LatentRead")) {
+                async_guest = g_g04_guest.get();
+                label = "G04 Probe.LatentRead";
+            } else if (skyrim_wasm::EqualsIgnoreAsciiCase(metadata.function, "LatentCancel")) {
+                async_guest = g_g05_cancel_guest.get();
+                label = "G05 Probe.LatentCancel";
+            } else if (skyrim_wasm::EqualsIgnoreAsciiCase(metadata.function, "RustGuest")) {
+                async_guest = g_rust_guest.get();
+                label = "S8 Probe.RustGuest";
+            }
+        }
+        if (async_guest == nullptr) {
+            std::string mod_id;
+            external_guest = FindExternalGuest(metadata.script, metadata.function, mod_id);
+            if (external_guest != nullptr) {
+                async_guest = external_guest.get();
+                external_label = "G10 " + mod_id;
+                label = external_label.c_str();
+            }
         }
 
         const auto *frame_vars = reinterpret_cast<const skyrim_wasm::VariableView *>(
             reinterpret_cast<const std::byte *>(stack->top) + sizeof(skyrim_wasm::StackFrameView));
         if (async_guest != nullptr && frame_vars[0].raw_type == skyrim_wasm::kRawTypeInt) {
             auto ctx = std::make_shared<G04InvocationContext>();
+            ctx->owned_guest = std::move(external_guest);
             ctx->guest = async_guest;
-            ctx->label = label;
+            if (!external_label.empty()) {
+                ctx->owned_label = std::move(external_label);
+                ctx->label = ctx->owned_label.c_str();
+            } else {
+                ctx->label = label;
+            }
             ctx->vm = vm;
             ctx->stack = stack;
             ctx->stack_id = stack->stack_id;
@@ -1443,6 +1588,16 @@ void OnSkseMessage(SKSEMessagingInterface::Message *message) {
         }
     }
 
+    if (message->type == 1) {
+        if (g_runtime_ready.load(std::memory_order_acquire) && g_messaging != nullptr &&
+            g_messaging->Dispatch != nullptr) {
+            g_messaging->Dispatch(g_plugin_handle, kSkyrimWasmApiMessageType,
+                                  const_cast<SkyrimWasmApiV1 *>(&g_skyrim_wasm_api_v1),
+                                  sizeof(g_skyrim_wasm_api_v1), nullptr);
+        }
+        return;
+    }
+
     if (message->type != post_load) {
         return;
     }
@@ -1483,8 +1638,14 @@ void OnSkseMessage(SKSEMessagingInterface::Message *message) {
         return;
     }
 
+#if !defined(SKYRIM_WASM_USE_COMMONLIB)
     InitializeAddressLibrary();
-    InitializeGuestRuntime();
+#endif
+    if (!InitializeGuestRuntime()) {
+        WriteLog("Skyrim-Wasm: guest runtime initialization failed; hooks not installed.\n");
+        return;
+    }
+    g_runtime_ready.store(true, std::memory_order_release);
 
     g_observation_enabled.store(IsObservationEnabled(), std::memory_order_release);
     g_d12_enabled.store(IsD12Enabled(), std::memory_order_release);
@@ -1540,41 +1701,69 @@ void OnSkseMessage(SKSEMessagingInterface::Message *message) {
 
 extern "C" {
 
+#if defined(SKYRIM_WASM_USE_COMMONLIB)
+} // extern "C"
+
+SKSEPluginInfo(.Version = {0, 1, 0, 0}, .Name = "Skyrim-Wasm", .Author = "Skyrim-Wasm",
+               .RuntimeCompatibility = SKSE::VersionIndependence::AddressLibrary)
+
+    extern "C" {
+#else
 __declspec(dllexport) constinit SKSEPluginVersionData SKSEPlugin_Version{
     1, 1, "Skyrim-Wasm", "", "", 1, 0, {steam_runtime}, skse_226};
+#endif
 
-__declspec(dllexport) bool SKSEPlugin_Load(const SKSEInterface *skse) {
-    if (skse == nullptr || skse->isEditor || skse->runtimeVersion != steam_runtime ||
-        skse->skseVersion != skse_226 || skse->QueryInterface == nullptr ||
-        skse->GetPluginHandle == nullptr) {
-        return false;
+    __declspec(dllexport) const SkyrimWasmApiV1 *SkyrimWasm_GetApiV1() {
+        if (!g_runtime_ready.load(std::memory_order_acquire)) {
+            return nullptr;
+        }
+        return &g_skyrim_wasm_api_v1;
     }
 
-    g_main_thread_id = GetCurrentThreadId();
-    g_task_interface = static_cast<const SKSETaskInterface *>(skse->QueryInterface(task_interface));
-
-    const auto *messaging =
-        static_cast<const SKSEMessagingInterface *>(skse->QueryInterface(messaging_interface));
-
-    if (messaging == nullptr || messaging->interfaceVersion < 2 ||
-        messaging->RegisterListener == nullptr) {
-        return false;
+    __declspec(dllexport) bool SKSEPlugin_Load(const SKSEInterface *skse) {
+        if (skse == nullptr || skse->isEditor || skse->QueryInterface == nullptr ||
+            skse->GetPluginHandle == nullptr) {
+            return false;
+        }
+#if !defined(SKYRIM_WASM_USE_COMMONLIB)
+        if (skse->runtimeVersion != steam_runtime || skse->skseVersion != skse_226) {
+            return false;
+        }
+#else
+    if (GetModuleHandleW(L"SkyrimSE.exe") != nullptr ||
+        GetModuleHandleW(L"SkyrimVR.exe") != nullptr) {
+        SKSE::Init(reinterpret_cast<const SKSE::LoadInterface *>(skse));
     }
+#endif
 
-    const auto *serialization = static_cast<const SKSESerializationInterface *>(
-        skse->QueryInterface(serialization_interface));
-    if (serialization != nullptr && serialization->SetUniqueID != nullptr) {
-        const auto handle = skse->GetPluginHandle();
-        serialization->SetUniqueID(handle, g06_plugin_uid);
-        serialization->SetRevertCallback(handle, OnSkseRevert);
-        serialization->SetSaveCallback(handle, OnSkseSave);
-        serialization->SetLoadCallback(handle, OnSkseLoad);
+        g_main_thread_id = GetCurrentThreadId();
+        g_plugin_handle = skse->GetPluginHandle();
+        g_task_interface =
+            static_cast<const SKSETaskInterface *>(skse->QueryInterface(task_interface));
+
+        const auto *messaging =
+            static_cast<const SKSEMessagingInterface *>(skse->QueryInterface(messaging_interface));
+
+        if (messaging == nullptr || messaging->interfaceVersion < 2 ||
+            messaging->RegisterListener == nullptr) {
+            return false;
+        }
+        g_messaging = messaging;
+
+        const auto *serialization = static_cast<const SKSESerializationInterface *>(
+            skse->QueryInterface(serialization_interface));
+        if (serialization != nullptr && serialization->SetUniqueID != nullptr) {
+            const auto handle = skse->GetPluginHandle();
+            serialization->SetUniqueID(handle, g06_plugin_uid);
+            serialization->SetRevertCallback(handle, OnSkseRevert);
+            serialization->SetSaveCallback(handle, OnSkseSave);
+            serialization->SetLoadCallback(handle, OnSkseLoad);
+        }
+
+        OpenLogFile();
+        WriteLog("Skyrim-Wasm: SKSEPlugin_Load registered PostLoad listener.\n");
+
+        return messaging->RegisterListener(skse->GetPluginHandle(), "SKSE", OnSkseMessage);
     }
-
-    OpenLogFile();
-    WriteLog("Skyrim-Wasm: SKSEPlugin_Load registered PostLoad listener.\n");
-
-    return messaging->RegisterListener(skse->GetPluginHandle(), "SKSE", OnSkseMessage);
-}
 
 } // extern "C"

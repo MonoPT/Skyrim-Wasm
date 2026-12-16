@@ -707,18 +707,22 @@ bool EmitInstruction(std::vector<std::uint8_t> &body, const Instruction &ins,
                 return false;
             }
         } else {
+            // OpenPapyrus compares the signed 32-bit wrapping difference against 0.
+            body.push_back(0x6B); // i32.sub
+            body.push_back(0x41); // i32.const
+            body.push_back(0x00); // 0
             switch (ins.opcode) {
             case Opcode::kCmpLt:
-                body.push_back(0x48);
+                body.push_back(0x48); // i32.lt_s
                 break;
             case Opcode::kCmpLte:
-                body.push_back(0x4C);
+                body.push_back(0x4C); // i32.le_s
                 break;
             case Opcode::kCmpGt:
-                body.push_back(0x4A);
+                body.push_back(0x4A); // i32.gt_s
                 break;
             case Opcode::kCmpGte:
-                body.push_back(0x4E);
+                body.push_back(0x4E); // i32.ge_s
                 break;
             default:
                 return false;

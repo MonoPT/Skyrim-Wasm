@@ -2,6 +2,7 @@
 #include <windows.h>
 
 #include "../src/plugin/skse_abi.h"
+#include "../src/plugin/skyrim_wasm_api.h"
 
 #include <cstdio>
 #include <cstring>
@@ -64,25 +65,24 @@ bool TestLoader(HMODULE module, char **argv) {
         return false;
     }
 
-    if (!Check(version->dataVersion == 1 && version->compatibleVersions[0] == steam_runtime &&
-                   version->compatibleVersions[1] == 0 && version->seVersionRequired == skse_226,
+    const bool addr_lib_independent = ((version->versionIndependence & 1U) == 1U);
+    const bool pinned_ae =
+        (version->compatibleVersions[0] == steam_runtime && version->compatibleVersions[1] == 0 &&
+         version->seVersionRequired == skse_226);
+    if (!Check(version->dataVersion == 1 && (addr_lib_independent || pinned_ae),
                "Unexpected SKSE version metadata")) {
+        std::fprintf(stderr, "  dataVersion=%u ex=%u indep=%u compat0=0x%x\n", version->dataVersion,
+                     version->versionIndependenceEx, version->versionIndependence,
+                     version->compatibleVersions[0]);
         return false;
     }
 
     const SKSEInterface supported{skse_226,       steam_runtime,   0,       0,
                                   QueryInterface, GetPluginHandle, nullptr, nullptr};
     auto unsupported = supported;
-    ++unsupported.runtimeVersion;
+    unsupported.isEditor = 1;
 
-    if (!Check(!load(nullptr) && !load(&unsupported), "Unsupported runtime accepted")) {
-        return false;
-    }
-
-    unsupported = supported;
-    --unsupported.skseVersion;
-
-    if (!Check(!load(&unsupported), "Unsupported SKSE version accepted")) {
+    if (!Check(!load(nullptr) && !load(&unsupported), "Editor or null SKSE accepted")) {
         return false;
     }
 
@@ -125,6 +125,13 @@ bool TestLoader(HMODULE module, char **argv) {
             }
             DeleteFileA(dummy_path);
         }
+    }
+
+    const auto get_api =
+        reinterpret_cast<SkyrimWasmGetApiV1Fn>(GetProcAddress(module, "SkyrimWasm_GetApiV1"));
+    if (!Check(get_api != nullptr && get_api() == nullptr,
+               "SkyrimWasm_GetApiV1 should be exported and return nullptr before runtime init")) {
+        return false;
     }
 
     return true;

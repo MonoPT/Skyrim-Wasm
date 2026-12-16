@@ -19,15 +19,19 @@ $nativeSources = @(
     'src/plugin/skse_entry.cpp'
     'tests/selection.cpp'
     'tests/skse_loader.cpp'
+    'tests/g10_consumer_plugin.cpp'
     'tests/translator.cpp'
 )
-$portableNativeSources = $nativeSources | Where-Object { $_ -notin @('src/plugin/skse_entry.cpp', 'tests/skse_loader.cpp') }
+$portableNativeSources = $nativeSources | Where-Object {
+    $_ -notin @('src/plugin/skse_entry.cpp', 'tests/skse_loader.cpp', 'tests/g10_consumer_plugin.cpp')
+}
 $nativeHeaders = @(
     'src/runtime/guest_call.h'
     'src/runtime/pex_translator.h'
     'src/plugin/openpapyrus_abi.h'
     'src/plugin/selection.h'
     'src/plugin/skse_abi.h'
+    'src/plugin/skyrim_wasm_api.h'
 )
 $env:PYTHONDONTWRITEBYTECODE = '1'
 $env:RUFF_CACHE_DIR = Join-Path $PWD 'build/ruff'
@@ -67,7 +71,7 @@ function Initialize-Dependencies {
 }
 
 function Build-Project {
-    $options = @('config', '-m', 'release', '-o', 'build')
+    $options = @('config', '-y', '-m', 'release', '-o', 'build')
 
     if ($IsWindows) {
         $options += @('--plat=windows', '--arch=x64', '--toolchain=msvc')
@@ -107,7 +111,11 @@ function Format-Rust([switch]$Check) {
         $options += '--check'
     }
 
-    $options += @('docs/research/phase-a/bridge.rs', 'docs/research/phase-c/guests/probe.rs')
+    $options += @(
+        'docs/research/phase-a/bridge.rs',
+        'docs/research/phase-c/guests/probe.rs',
+        'guests/rust-example/src/lib.rs'
+    )
     Invoke-ProjectTool rustfmt $options
 }
 
@@ -223,7 +231,7 @@ switch ($command) {
             throw 'Use just dist on Windows to build and stage the MSVC SKSE plugin.'
         }
 
-        $config = @('config', '-m', 'release', '-o', 'build', '--plat=windows', '--arch=x64', '--toolchain=msvc')
+        $config = @('config', '-y', '-m', 'release', '-o', 'build', '--plat=windows', '--arch=x64', '--toolchain=msvc')
         Invoke-ProjectTool xmake $config
         Invoke-ProjectTool xmake @('build', 'skyrim-wasm-plugin')
 
@@ -254,7 +262,7 @@ switch ($command) {
             throw 'Set SKYRIM_WASM_MO2_MOD to your MO2 mod folder (for example C:\Modding\MO2\mods\Skyrim WASM).'
         }
 
-        $config = @('config', '-m', 'release', '-o', 'build', '--plat=windows', '--arch=x64', '--toolchain=msvc')
+        $config = @('config', '-y', '-m', 'release', '-o', 'build', '--plat=windows', '--arch=x64', '--toolchain=msvc')
         Invoke-ProjectTool xmake $config
         Invoke-ProjectTool xmake @('build', 'skyrim-wasm-plugin')
 
@@ -280,6 +288,8 @@ switch ($command) {
 
         Invoke-ProjectTool $python @('-B', 'tools/dependencies.py', 'windows', '--cross')
         Invoke-ProjectTool xmake @('build', 'windows-replay')
+        Invoke-ProjectTool xmake @('build', 'windows-plugin')
+        Invoke-ProjectTool xmake @('build', 'windows-loader-test')
     }
     'check' {
         Test-Formatting

@@ -58,10 +58,5 @@ fixture agree at both signed boundaries, including -2147483648 mapping to
 itself. Skyrim VM equivalence still requires an in-game trace.
 [Handler](https://github.com/Nightfallstorm/OpenPapyrus/blob/d924221484483ff0c2b70174f8f067041fedc48a/src/engine/BSScript/Internal/CodeTasklet.cpp#L831-L852) · [Preset](https://github.com/Nightfallstorm/OpenPapyrus/blob/d924221484483ff0c2b70174f8f067041fedc48a/CMakePresets.json#L100)
 
-**Known discrepancy for integer ordering (IDs 16–19).** The C++ translator emits direct signed comparisons. The [Phase B compiler](../research/phase-b/compiler.py) compares a wrapped difference with zero. See the [audit examples](../development/alignment-audit.md) before relying on extreme values.
-
-For the integer comparison instructions, OpenPapyrus 1.1.0 compares the
-signed interpretation of an unsigned subtraction against zero. The
-CompareInt fixture verifies equality and wraparound across the signed boundary
-within the existing structured loop restriction.
+For the integer comparison instructions (IDs 16–19), both OpenPapyrus 1.1.0 and the C++ translator compare the signed 32-bit wrapping difference against zero (`i32.sub`, `i32.const 0`, `i32.{lt,le,gt,ge}_s`). The CompareInt fixture and `TestIntComparisonsWraparound` verify equality and wraparound across the signed boundary.
 [Integer comparison helper](https://github.com/Nightfallstorm/OpenPapyrus/blob/d924221484483ff0c2b70174f8f067041fedc48a/src/engine/BSScript/Internal/CodeTasklet.cpp#L30-L46) · [Handlers](https://github.com/Nightfallstorm/OpenPapyrus/blob/d924221484483ff0c2b70174f8f067041fedc48a/src/engine/BSScript/Internal/CodeTasklet.cpp#L992-L1103)
