@@ -1,17 +1,17 @@
 # Phase E & M0–M3 Queue Tracker
 
-**Current status (2026-12-15)** — Unblocked and active in `pending/`. **G01, G02, G03, and G07 (Probe)** passed in Skyrim 1.6.1170 / SKSE 2.2.6 / OpenPapyrus AE 1.1.0. **G04–G06** and **G08–G12** remain open and are tracked in the prioritized pending tasks below.
+**Current status (2026-12-16)** — Unblocked and active in `pending/`. **G01, G02, G03, G07 (Probe), and G09** passed in Skyrim 1.6.1170 / SKSE 2.2.6 / OpenPapyrus AE 1.1.0. **G04–G06**, **G08**, and **G10–G12** remain open.
 
 ## Prioritized Queue & Parallelism
 
 | Priority | Task | Closes | Can run simultaneously with | Serializes with |
 | --- | --- | --- | --- | --- |
-| **P1** | [G09-in-game-benchmark.md](G09-in-game-benchmark.md) | I5 / S5 timing, G09 | `S3-G04-G05` Phase 1 (PDB/source audit), `S9-G08` compiler/tests, `doc-status-cleanup`; can batch `S4-G06` callback-order logging probe | `src/plugin/skse_entry.cpp` & MO2 runs |
-| **P2** | [S3-G04-G05-native-latent-roundtrip.md](S3-G04-G05-native-latent-roundtrip.md) | M0, S3, I2, G04, G05 | Phase 1: P1, P4, `doc-status-cleanup`; Phase 2: P4 compiler/tests, `doc-status-cleanup` | Phase 2 plugin hooks & MO2 runs; unblocks P3 & P5 |
+| **P1 (Done)** | [G09-in-game-benchmark.md](../completed/G09-in-game-benchmark.md) | I5 / S5 timing, G09 | **Completed 2026-12-16** | — |
+| **P2 (Ongoing, Phase 1 done)** | [S3-G04-G05-native-latent-roundtrip.md](../ongoing/S3-G04-G05-native-latent-roundtrip.md) | M0, S3, I2, G04, G05 | Phase 2: P4 compiler/tests | Phase 2 plugin hooks & MO2 runs; unblocks P3 & P5 |
 | **P3** | [S4-G06-durable-save-reload.md](S4-G06-durable-save-reload.md) | I4, S4, G06 | Callback-order probe batched in P1/P2; full impl runs with P4 compiler/tests & P5 Rust scaffolding | Blocked on P2 for continuation; plugin/MO2 runs |
 | **P4** | [S9-G08-general-pex-selection.md](S9-G08-general-pex-selection.md) | S9, G08 | Compiler, config & unit tests run alongside P1, P2, P3, P5, `doc-status-cleanup` | Final `skse_entry.cpp` hook & MO2 G08 run |
 | **P5** | [S8-author-sdk-rust-guest.md](S8-author-sdk-rust-guest.md) | S8 (Pillar 1) | Guest crate & standalone C API test run alongside P3 & P4 | End-to-end Skyrim run waits for P2 & P3 |
-| **Cleanup** | [doc-status-cleanup.md](doc-status-cleanup.md) | Docs sync | Anything (zero code/MO2 overlap) | — |
+| **Cleanup (Done)** | [doc-status-cleanup.md](../completed/doc-status-cleanup.md) | Docs sync | **Completed 2026-12-15** | — |
 
 ### What can run simultaneously
 

@@ -1,5 +1,6 @@
 #include "guest_call.h"
 
+#include <chrono>
 #include <stdexcept>
 #include <string>
 
@@ -141,6 +142,12 @@ PreparedGuest::PreparedGuest(std::span<const uint8_t> moduleBytes)
 PreparedGuest::~PreparedGuest() = default;
 
 int32_t PreparedGuest::invoke(int32_t input) const {
+    return invokeTimed(input).value;
+}
+
+PreparedGuest::TimedResult PreparedGuest::invokeTimed(int32_t input) const {
+    const auto t0 = std::chrono::steady_clock::now();
+
     std::unique_ptr<wasmtime_store_t, decltype(&wasmtime_store_delete)> store{
         wasmtime_store_new(state->engine.get(), nullptr, nullptr), wasmtime_store_delete};
     auto *context = wasmtime_store_context(store.get());
@@ -165,7 +172,15 @@ int32_t PreparedGuest::invoke(int32_t input) const {
     const wasmtime_func_t function = entry.of.func;
     wasmtime_extern_delete(&entry);
 
-    return invokeInContext(context, function, input);
+    const auto t1 = std::chrono::steady_clock::now();
+    const int32_t value = invokeInContext(context, function, input);
+    const auto t2 = std::chrono::steady_clock::now();
+
+    const auto store_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+    const auto exec_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count());
+    return TimedResult{value, store_ns, exec_ns};
 }
 
 } // namespace skyrim_wasm::runtime

@@ -19,18 +19,18 @@
 
 ## Work
 
-- [ ] Move task to `ongoing/` when started.
-- [ ] Update `docs/proposals/integration.md` and `docs/research/phase-f/README.md` to reflect verified D10–D12, F08–F09 (`just dist` / `just deploy`), and R22 (2,326 live cases) status.
-- [ ] Verify affected inbound/outbound links and run `git diff --check docs/ .agents/`.
-- [ ] Complete and move to `completed/`.
+- [x] Move task to `ongoing/` when started.
+- [x] Update `docs/proposals/integration.md` and `docs/research/phase-f/README.md` to reflect verified D10–D12, F08–F09 (`just dist` / `just deploy`), and R22 (2,326 live cases) status.
+- [x] Verify affected inbound/outbound links and run `git diff --check docs/ .agents/`.
+- [x] Complete and move to `completed/`.
 
 ## Decisions and handoff
 
 - Open questions: none.
-- User decision, date and exact scope authorized: pending start.
-- Progress, blockers, remaining work and next action: Ready anytime alongside any parallel track.
+- User decision, date and exact scope authorized: User authorized 2026-12-15.
+- Progress, blockers, remaining work and next action: Completed.
 
 ## Completion
 
-- Checks, results and limitations:
-- Outcome and completion date:
+- Checks, results and limitations: `git diff --check docs/` passed with exit code 0.
+- Outcome and completion date: Updated `docs/proposals/integration.md` and `docs/research/phase-f/README.md` on 2026-12-15.

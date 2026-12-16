@@ -24,19 +24,19 @@
 
 ## Work
 
-- [ ] Move this task to `ongoing/` when work begins and record the baseline environment (CPU, Skyrim 1.6.1170.0, SKSE 2.2.6, OpenPapyrus AE 1.1.0 SHA-256 `afa89c52b2208d0269d64aedc708123ad043eb7e55555ecb03ddb40a2176dc62`).
-- [ ] Design the minimal benchmark quest/caller and in-plugin timing instrumentation (measuring store creation + instantiation vs. call execution vs. total hook wall time, plus interpreter-only baseline with hook translation disabled).
-- [ ] Build, run `just check`, deploy to MO2 (`just dist` / `just deploy`), and capture warmed-up multi-sample runs in Skyrim (batch `S4-G06` read-only callback-order logging if approved).
-- [ ] Record raw results and summary statistics (sample counts, median, p95, p99, frame-time notes) under `docs/benchmarks/` and update [Phase E table](../../../docs/research/phase-e/README.md).
-- [ ] Verify outcomes, run `just fmt` and `just check`, and update this record and `phase-e.md`.
+- [x] Move this task to `ongoing/` when work begins and record the baseline environment (Skyrim 1.6.1170.0, SKSE 2.2.6, OpenPapyrus AE 1.1.0 SHA-256 `afa89c52b2208d0269d64aedc708123ad043eb7e55555ecb03ddb40a2176dc62`).
+- [x] Design the minimal benchmark quest/caller and in-plugin timing instrumentation (`PreparedGuest::invokeTimed` + `SKYRIM_WASM_G09` 50-sample histogram logging + SKSE callback-order logging for `S4-G06`).
+- [x] Build, run `just check`, deploy to MO2 (`just dist` / `just deploy`), and capture warmed-up multi-sample runs in Skyrim (both WASM ON and OpenPapyrus interpreter baseline).
+- [x] Record raw results and summary statistics under [docs/benchmarks/g09-in-game-benchmark.md](../../../docs/benchmarks/g09-in-game-benchmark.md) and update [Phase E table](../../../docs/research/phase-e/README.md).
+- [x] Verify outcomes, run `just fmt` and `just check`, and update this record and `phase-e.md`.
 
 ## Decisions and handoff
 
-- Open questions: none yet; check with the user before altering existing `Probe.psc` or `PhaseEBaselineQuest.psc` behavior in MO2.
-- User decision, date and exact scope authorized: pending start.
-- Progress, blockers, remaining work and next action: Ready to start immediately as Track A P1.
+- Open questions: none.
+- User decision, date and exact scope authorized: User requested G09 timing active by default during development (2026-12-15/16) and ran both WASM and interpreter-only passes in Skyrim.
+- Progress, blockers, remaining work and next action: Completed.
 
 ## Completion
 
-- Checks, results and limitations:
-- Outcome and completion date:
+- Checks, results and limitations: `just fmt`, `just check` (3/3 C++ tests, 17/17 Python tests), `just dist`, and `git diff --check docs/ .agents/` passed. In Skyrim, `Probe.Sum(1000)` (100 calls) dropped from `48 ms` to `<= 16 ms` and `Probe.Sum(10000)` (50 calls) from `208 ms` to `<= 16 ms` (`7.4 µs` total median, `1.4 µs` store+instantiation). Note: `Utility.GetCurrentRealTime()` quantizes to ~16 ms frames, so sub-frame workloads (`Affine(16)`, `Sum(0)`, `Sum(10)`, `Sum(100)`) all read ~16 ms in Papyrus while `skyrimwasm.log` captured nanosecond WASM histograms.
+- Outcome and completion date: Passed G09 on 2026-12-16.

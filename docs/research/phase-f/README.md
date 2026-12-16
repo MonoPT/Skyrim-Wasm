@@ -15,7 +15,7 @@
 | F05 | The default suite includes the Phase A isolation tests, Phase B verification and cache tests, native smoke and replay, and developer tool regressions. |
 | F06 | Both jobs passed doctor, setup and check on commit df83a67. The Windows job built the native runner with the Visual Studio toolchain. |
 | F07 | Ruff, clang-format, clang-tidy and rustfmt run alongside the existing justfile checks. |
-| F08–F09 | The user deferred mod staging and MO2 deployment until a real plugin exists. No test binaries are installed. |
+| F08–F09 | `just dist` stages `SKSE/Plugins/{Skyrim-Wasm.dll, wasmtime.dll, skyrim-wasm-guest.wasm}` under `dist/`, and `just deploy` copies them to `SKYRIM_WASM_MO2_MOD`. |
 
 ## R22 · Differential testing
 
@@ -28,7 +28,7 @@ The [runner](../../../tools/lab.py) uses the Phase B Python instruction interpre
 
 A second, synthetic trace computed outputs by formula and passed the full comparator. Regression tests reject missing or duplicate inputs, changed PEX digests, wrong results, unexpected errors, side effects and duplicate completions. The [trace guide](../../development/setup.md#comparing-an-actual-vm-trace) describes the input and recording requirements.
 
-**Still open.** No result came from a live Papyrus VM. Run the exact input manifest on the pinned VM and record errors and side effects even when output values match. Keep the first mismatch and original PEX for investigation. Never substitute the Python results for a game capture.
+**Verified for `Probe` (2026-12-15).** All 2,326 R22 cases (`324` `Sum`, `2,002` `Affine`) ran in Skyrim 1.6.1170 / SKSE 2.2.6 / OpenPapyrus AE 1.1.0 (`OpenPapyrus.dll` `afa89c52b2208d0269d64aedc708123ad043eb7e55555ecb03ddb40a2176dc62`) with 0 Papyrus errors, matching both the Phase B interpreter and the standalone Wasmtime C API. General non-`Probe` scripts remain open (`G08`). Never substitute Python results for a game capture.
 
 ## R23 · Instruction coverage
 

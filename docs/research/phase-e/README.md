@@ -95,7 +95,7 @@ Use a disposable game profile. Invoke from a known Papyrus caller and capture sc
 | G06 | Save before submission, while waiting and after completion. Reload each save twice. Check for lost work, duplicate effects and stale completions. See [skyrim-rs save/load ordering notes](../upstream/skyrim-rs.md#save-and-load-ordering). |
 | G07 | **Passed for `Probe` (2026-12-15).** In-process translator compiled `Probe.Affine` and `Probe.Sum` from `PackedInstructionStream`; all 2,326 R22 cases (`324` `Sum`, `2,002` `Affine`) matched the interpreter and standalone C API, while `Probe.Divide` and `Probe.Indirect` fell back to OpenPapyrus. |
 | G08 | Test an unchanged mod, a name collision and an overridden script in isolated load orders. Record the winning PEX hash and behavior. |
-| G09 | Repeat a fixed scene and workload with and without acceleration. Report sample counts, median, p95 and p99 frame times, stalls and queue depth. |
+| G09 | **Passed (2026-12-16).** Benchmarked `Probe.Affine(16)` and `Probe.Sum(0..10000)` in Skyrim (`500`–`50` calls). `Sum(1000)` dropped from `48 ms` to `<= 16 ms` and `Sum(10000)` from `208 ms` to `<= 16 ms` (`7.4 µs` total median, `1.4 µs` store+instantiation). See [G09 benchmark](../../benchmarks/g09-in-game-benchmark.md). |
 | G10 | Test two real SKSE plugins with a missing, incompatible and compatible provider. Verify registration, cancellation and teardown. |
 | G11 | Confirm each runtime pair separately. The [pinned headers](../upstream/README.md#first-build-candidate) identify SE 1.5.97 with SKSE 2.0.20 and 1.7.104 with SKSE 2.3.1. Neither pairing was launched. |
 | G12 | Increase concurrent stacks, guest memory and event rates. Track peak and post-drain memory, dropped requests, frame times and recovery after a trap. |

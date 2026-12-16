@@ -32,8 +32,15 @@ class PreparedGuest {
     PreparedGuest(const PreparedGuest &) = delete;
     PreparedGuest &operator=(const PreparedGuest &) = delete;
 
+    struct TimedResult {
+        int32_t value{};
+        uint64_t store_ns{};
+        uint64_t exec_ns{};
+    };
+
     // Thread-safe for concurrent callers: each call owns an isolated store and instance.
     int32_t invoke(int32_t input) const;
+    TimedResult invokeTimed(int32_t input) const;
 
   private:
     struct State;

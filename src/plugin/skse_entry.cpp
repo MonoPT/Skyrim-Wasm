@@ -4,8 +4,10 @@
 #include <bcrypt.h>
 #include <shlobj.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -270,6 +272,107 @@ bool IsObservationEnabled() {
     return true;
 }
 
+bool IsG09BenchmarkEnabled() {
+    wchar_t value[8]{};
+    const DWORD len =
+        GetEnvironmentVariableW(L"SKYRIM_WASM_G09", value, static_cast<DWORD>(std::size(value)));
+    if (len == 1 && value[0] == L'0') {
+        return false;
+    }
+    return true;
+}
+
+struct G09Bucket {
+    std::vector<std::uint64_t> store_ns;
+    std::vector<std::uint64_t> exec_ns;
+    std::vector<std::uint64_t> total_ns;
+};
+
+std::mutex g_g09_mutex;
+std::unordered_map<std::string, G09Bucket> g_g09_buckets;
+
+std::uint64_t PercentileNs(std::vector<std::uint64_t> values, double pct) {
+    if (values.empty()) {
+        return 0;
+    }
+    std::sort(values.begin(), values.end());
+    const auto idx = static_cast<std::size_t>(pct * static_cast<double>(values.size() - 1));
+    return values[idx];
+}
+
+void FlushG09BucketLocked(const std::string &key, G09Bucket &bucket) {
+    if (bucket.total_ns.empty()) {
+        return;
+    }
+    const std::size_t n = bucket.total_ns.size();
+    const auto med_store = PercentileNs(bucket.store_ns, 0.50);
+    const auto med_exec = PercentileNs(bucket.exec_ns, 0.50);
+    const auto med_total = PercentileNs(bucket.total_ns, 0.50);
+    const auto p95_total = PercentileNs(bucket.total_ns, 0.95);
+    const auto p99_total = PercentileNs(bucket.total_ns, 0.99);
+
+    char msg[384]{};
+    std::snprintf(
+        msg, sizeof(msg),
+        "Skyrim-Wasm: G09 %s n=%zu med_store_ns=%llu med_exec_ns=%llu "
+        "med_total_ns=%llu p95_total_ns=%llu p99_total_ns=%llu\n",
+        key.c_str(), n, static_cast<unsigned long long>(med_store),
+        static_cast<unsigned long long>(med_exec), static_cast<unsigned long long>(med_total),
+        static_cast<unsigned long long>(p95_total), static_cast<unsigned long long>(p99_total));
+    WriteLog(msg);
+
+    bucket.store_ns.clear();
+    bucket.exec_ns.clear();
+    bucket.total_ns.clear();
+}
+
+void RecordG09Sample(const char *script_name, const char *func_name, std::int32_t arg0,
+                     std::uint64_t store_ns, std::uint64_t exec_ns, std::uint64_t total_ns) {
+    const std::string key = std::string(script_name != nullptr ? script_name : "?") + "." +
+                            (func_name != nullptr ? func_name : "?") + "(" + std::to_string(arg0) +
+                            ")";
+    std::lock_guard<std::mutex> lock(g_g09_mutex);
+    auto &bucket = g_g09_buckets[key];
+    bucket.store_ns.push_back(store_ns);
+    bucket.exec_ns.push_back(exec_ns);
+    bucket.total_ns.push_back(total_ns);
+    if (bucket.total_ns.size() >= 50) {
+        FlushG09BucketLocked(key, bucket);
+    }
+}
+
+void FlushAllG09Buckets() {
+    std::lock_guard<std::mutex> lock(g_g09_mutex);
+    for (auto &[key, bucket] : g_g09_buckets) {
+        FlushG09BucketLocked(key, bucket);
+    }
+}
+
+const char *SkseMessageName(std::uint32_t type) {
+    switch (type) {
+    case 0:
+        return "PostLoad";
+    case 1:
+        return "PostPostLoad";
+    case 2:
+        return "PreLoadGame";
+    case 3:
+        return "PostLoadGame";
+    case 4:
+        return "SaveGame";
+    case 5:
+        return "DeleteGame";
+    case 6:
+        return "InputLoaded";
+    case 7:
+        return "NewGame";
+    case 8:
+        return "DataLoaded";
+    default:
+        return "Unknown";
+    }
+}
+
 std::shared_ptr<const skyrim_wasm::runtime::PreparedGuest>
 GetOrTranslateProbeFunction(const skyrim_wasm::ScriptFunctionView *self) {
     {
@@ -373,19 +476,30 @@ std::uint32_t HookedScriptFunctionCall(skyrim_wasm::ScriptFunctionView *self,
             if (guest != nullptr) {
                 const auto arg0 = static_cast<std::int32_t>(frame_vars[0].raw_value);
                 try {
-                    const std::int32_t guest_result = guest->invoke(arg0);
+                    const auto t_start = std::chrono::steady_clock::now();
+                    const auto timed = guest->invokeTimed(arg0);
+                    const auto t_end = std::chrono::steady_clock::now();
+                    const auto total_ns = static_cast<std::uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t_start)
+                            .count());
+
                     stack->return_value.raw_type = skyrim_wasm::kRawTypeInt;
                     stack->return_value.raw_value =
-                        static_cast<std::uint64_t>(static_cast<std::uint32_t>(guest_result));
+                        static_cast<std::uint64_t>(static_cast<std::uint32_t>(timed.value));
 
-                    char message[256]{};
-                    std::snprintf(message, sizeof(message),
-                                  "Skyrim-Wasm: G07 %s.%s(%d) -> %d (stackID=%u, frames=%u, "
-                                  "thread=%lu).\n",
-                                  self->object_name, self->name, arg0, guest_result,
-                                  stack->stack_id, stack->frames,
-                                  static_cast<unsigned long>(GetCurrentThreadId()));
-                    WriteLog(message);
+                    if (IsG09BenchmarkEnabled()) {
+                        RecordG09Sample(self->object_name, self->name, arg0, timed.store_ns,
+                                        timed.exec_ns, total_ns);
+                    } else {
+                        char message[256]{};
+                        std::snprintf(message, sizeof(message),
+                                      "Skyrim-Wasm: G07 %s.%s(%d) -> %d (stackID=%u, frames=%u, "
+                                      "thread=%lu).\n",
+                                      self->object_name, self->name, arg0, timed.value,
+                                      stack->stack_id, stack->frames,
+                                      static_cast<unsigned long>(GetCurrentThreadId()));
+                        WriteLog(message);
+                    }
                     return skyrim_wasm::kCallResultCompleted;
                 } catch (const std::exception &err) {
                     char message[512]{};
@@ -439,7 +553,23 @@ std::uint32_t HookedScriptFunctionCall(skyrim_wasm::ScriptFunctionView *self,
 }
 
 void OnSkseMessage(SKSEMessagingInterface::Message *message) {
-    if (message == nullptr || message->type != post_load) {
+    if (message == nullptr) {
+        return;
+    }
+
+    {
+        char msg[160]{};
+        std::snprintf(msg, sizeof(msg), "Skyrim-Wasm: SKSE message %s (%u) on thread=%lu.\n",
+                      SkseMessageName(message->type), message->type,
+                      static_cast<unsigned long>(GetCurrentThreadId()));
+        WriteLog(msg);
+    }
+
+    if (message->type == 2 || message->type == 4) {
+        FlushAllG09Buckets();
+    }
+
+    if (message->type != post_load) {
         return;
     }
 

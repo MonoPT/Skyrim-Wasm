@@ -25,7 +25,7 @@
 
 ## Work
 
-- [ ] **Early probe (batch with P1 or P2):** Capture actual SKSE callback ordering (`PreLoadGame`, `PostLoadGame`, `Save`, `Load`, `Revert`) vs. OpenPapyrus `PrepareForSave` / `SaveGame` / `LoadGame` in `skyrimwasm.log` on Skyrim 1.6.1170 / AE 1.1.0.
+- [x] **Early probe (batched with G09 on 2026-12-15/16):** Captured SKSE callback order in `skyrimwasm.log`: `PostLoad (0)` -> `PostPostLoad (1)` -> `InputLoaded (6)` -> `DataLoaded (8)` (thread 15164/17596) -> `PreLoadGame (2)` -> `PostLoadGame (3)` -> `SaveGame (4)` (main thread).
 - [ ] Confirm `S3-G04-G05` (P2) is complete, then move this task to `ongoing/`.
 - [ ] Design bounded co-save record schema (format version, world generation, module SHA-256, logical resume label, typed locals/handle refs, pending operation state) and rejection rules.
 - [ ] Wire SKSE serialization + save-barrier coordination with OpenPapyrus freeze/revert, plus unit tests for schema rejection, duplicate-completion rejection, and round-trip codec checks.
