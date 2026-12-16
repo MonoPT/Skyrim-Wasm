@@ -1,16 +1,16 @@
 # Phase E & M0–M3 Queue Tracker
 
-**Current status (2026-12-16)** — Unblocked and active in `pending/`. **G01, G02, G03, G04, G06, G07 (Probe), G08, and G09** passed in Skyrim 1.6.1170 / SKSE 2.2.6 / OpenPapyrus AE 1.1.0. **G05 (live mid-wait reload test)** and **G10–G12** remain open.
+**Current status (2026-12-16)** — Unblocked and active in `pending/`. **G01–G09 (with G07 verified for `Probe` and generalized in G08)** passed in Skyrim 1.6.1170 / SKSE 2.2.6 / OpenPapyrus AE 1.1.0. Only deferred gates **G10–G12** remain open.
 
 ## Prioritized Queue & Parallelism
 
 | Priority | Task | Closes | Can run simultaneously with | Serializes with |
 | --- | --- | --- | --- | --- |
 | **P1 (Done)** | [G09-in-game-benchmark.md](../completed/G09-in-game-benchmark.md) | I5 / S5 timing, G09 | **Completed 2026-12-16** | — |
-| **P2 (Ongoing, G04 passed)** | [S3-G04-G05-native-latent-roundtrip.md](../ongoing/S3-G04-G05-native-latent-roundtrip.md) | M0, S3, I2, G04, G05 | G04 passed; optional live G05 mid-wait reload test | Unblocks P3 & P5 |
+| **P2 (Done)** | [S3-G04-G05-native-latent-roundtrip.md](../completed/S3-G04-G05-native-latent-roundtrip.md) | M0, S3, I2, G04, G05 | **Completed 2026-12-16** | — |
 | **P3 (Done)** | [S4-G06-durable-save-reload.md](../completed/S4-G06-durable-save-reload.md) | I4, S4, G06 | **Completed 2026-12-16** | — |
 | **P4 (Done)** | [S9-G08-general-pex-selection.md](../completed/S9-G08-general-pex-selection.md) | S9, G08 | **Completed 2026-12-16** | — |
-| **P5 (Ongoing, scaffolded)** | [S8-author-sdk-rust-guest.md](../ongoing/S8-author-sdk-rust-guest.md) | S8 (Pillar 1) | `guests/rust-example/` created; needs `wasm32-unknown-unknown` target | End-to-end Skyrim run |
+| **P5 (Done)** | [S8-author-sdk-rust-guest.md](../completed/S8-author-sdk-rust-guest.md) | S8 (Pillar 1) | **Completed 2026-12-16** | — |
 | **Cleanup (Done)** | [doc-status-cleanup.md](../completed/doc-status-cleanup.md) | Docs sync | **Completed 2026-12-15** | — |
 
 ### What can run simultaneously

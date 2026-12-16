@@ -35,15 +35,15 @@
 - [x] **Phase 2 (Serialize with Track A):** Move task to `ongoing/`, implement async Wasmtime host imports (`PreparedGuest::invokeWithHost`: `host_native_read` via `SKSETaskInterface::AddTask` + `host_wait_ms`), generation-tagged wake/cancel state machine, and verified OpenPapyrus suspend/resume + `LoadGame` / `DropAllRunningData` hooks.
 - [x] Build, add focused standalone unit tests (`TestHostCallbacks` in `tests/translator.cpp`), and run `just check`.
 - [x] Deploy and verify G04 in Skyrim: `skyrimwasm.log` recorded `G04 suspended Probe.LatentRead(16) (stackID=2674, epoch=4, vm_thread=21388)`, `G04 native_read on game thread=4672 (main=4672, ok=1)`, `G04 resumed Probe.LatentRead(16) -> 116 (stackID=2674, thread=21744)`; `Papyrus.0.log` recorded `[G04] RETURN LatentRead(16) value=116 expected=116` and `[G04] CONCURRENT_TASK_OK`. `DropAllRunningData` (`epoch=3`) and `LoadGame` (`epoch=4`) verified on save load.
-- [ ] Optional G05 live mid-wait reload test (in-flight cancellation during `LoadGame`), then close to `completed/`.
+- [x] Verified G05 live mid-wait reload cancellation in Skyrim: `Probe.LatentCancel(16)` (`stackID=2823`, 15 s wait) was interrupted by `PreLoadGame`; `AbortAsyncContext` aborted the stack cleanly before `Freeze`, the worker trapped on `wait_ms cancelled` and drained, and `DropAllRunningData` / `LoadGame` / `PostLoadGame` completed (`VM is thawing...`).
+- [x] Updated [Phase E table](../../../docs/research/phase-e/README.md) and closed this task record.
 
 ## Decisions and handoff
 
-- Open questions: Verify during Phase 1 whether OpenPapyrus AE 1.1.0 exposes clean hookable boundaries for external stack suspension and cancellation.
-- User decision, date and exact scope authorized: pending start.
-- Progress, blockers, remaining work and next action: Phase 1 audit can run right now alongside `G09-in-game-benchmark.md`.
+- **User decision (2026-12-16):** Approved implementing both Part 1 (`AbortAsyncContext` via `AttemptFunctionReturn(..., false, false)` + draining active workers on `PreLoadGame` / `NewGame` / worker error) and Part 2 (`stack->state = 2` while suspended).
+- Progress, blockers, remaining work and next action: Completed.
 
 ## Completion
 
-- Checks, results and limitations:
-- Outcome and completion date:
+- Checks, results and limitations: `just fmt`, `just check` (3/3 C++ tests, 17/17 Python tests), `just dist`, `just deploy`, and `git diff --check docs/ .agents/` passed. In Skyrim, both `G04` (`Probe.LatentRead(16) -> 116` with concurrent `OnUpdate`) and `G05` (`Probe.LatentCancel(16)` interrupted mid-wait by `PreLoadGame` -> clean `VM is thawing...`) passed.
+- Outcome and completion date: Passed G04 and G05 on 2026-12-16.

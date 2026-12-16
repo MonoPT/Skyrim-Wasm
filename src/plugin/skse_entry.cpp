@@ -60,12 +60,23 @@ const SKSETaskInterface *g_task_interface = nullptr;
 DWORD g_main_thread_id = 0;
 std::unique_ptr<skyrim_wasm::runtime::PreparedGuest> g_guest;
 std::unique_ptr<skyrim_wasm::runtime::PreparedGuest> g_g04_guest;
+std::unique_ptr<skyrim_wasm::runtime::PreparedGuest> g_g05_cancel_guest;
+std::unique_ptr<skyrim_wasm::runtime::PreparedGuest> g_rust_guest;
 std::unique_ptr<skyrim_wasm::runtime::PreparedGuest> g_g06_stage1_guest;
 std::unique_ptr<skyrim_wasm::runtime::PreparedGuest> g_g06_stage2_guest;
 HMODULE g_wasmtime_dll = nullptr;
 skyrim_wasm::SelectionConfig g_selection_config;
 skyrim_wasm::DurableTaskStore g_durable_store;
 std::mutex g_cache_mutex;
+
+// Same as kG04LatentWasm, but host_wait_ms(15000) (signed LEB128 0x98 0xf5 0x00) for G05 test.
+constexpr std::array<std::uint8_t, 96> kG05CancelWasm = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0a, 0x02, 0x60, 0x00, 0x01, 0x7f, 0x60,
+    0x01, 0x7f, 0x01, 0x7f, 0x02, 0x2b, 0x02, 0x03, 0x65, 0x6e, 0x76, 0x10, 0x68, 0x6f, 0x73, 0x74,
+    0x5f, 0x6e, 0x61, 0x74, 0x69, 0x76, 0x65, 0x5f, 0x72, 0x65, 0x61, 0x64, 0x00, 0x00, 0x03, 0x65,
+    0x6e, 0x76, 0x0c, 0x68, 0x6f, 0x73, 0x74, 0x5f, 0x77, 0x61, 0x69, 0x74, 0x5f, 0x6d, 0x73, 0x00,
+    0x01, 0x03, 0x02, 0x01, 0x01, 0x07, 0x07, 0x01, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x02, 0x0a, 0x10,
+    0x01, 0x0e, 0x00, 0x10, 0x00, 0x41, 0x98, 0xf5, 0x00, 0x10, 0x01, 0x1a, 0x20, 0x00, 0x6a, 0x0b};
 
 constexpr std::array<std::uint8_t, 40> kG06Stage1Wasm = {
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x06, 0x01, 0x60, 0x01, 0x7f,
@@ -286,8 +297,16 @@ bool InitializeGuestRuntime() {
     try {
         g_guest = std::make_unique<skyrim_wasm::runtime::PreparedGuest>(module_bytes);
         g_g04_guest = std::make_unique<skyrim_wasm::runtime::PreparedGuest>(kG04LatentWasm);
+        g_g05_cancel_guest = std::make_unique<skyrim_wasm::runtime::PreparedGuest>(kG05CancelWasm);
         g_g06_stage1_guest = std::make_unique<skyrim_wasm::runtime::PreparedGuest>(kG06Stage1Wasm);
         g_g06_stage2_guest = std::make_unique<skyrim_wasm::runtime::PreparedGuest>(kG06Stage2Wasm);
+
+        const std::wstring rust_path = plugin_dir + L"\\skyrim-wasm-rust-example.wasm";
+        std::vector<std::uint8_t> rust_bytes;
+        if (ReadFileBytes(rust_path.c_str(), rust_bytes)) {
+            g_rust_guest = std::make_unique<skyrim_wasm::runtime::PreparedGuest>(rust_bytes);
+            WriteLog("Skyrim-Wasm: S8 Rust guest module initialized.\n");
+        }
         WriteLog("Skyrim-Wasm: D12/G04/G06 Wasmtime runtime and guest modules initialized.\n");
     } catch (const std::exception &err) {
         char message[512]{};
@@ -615,12 +634,68 @@ void HookedDropAllRunningData(void *vm) {
 }
 
 struct G04InvocationContext {
+    const skyrim_wasm::runtime::PreparedGuest *guest{nullptr};
+    const char *label{"G04"};
     void *vm{nullptr};
     skyrim_wasm::StackView *stack{nullptr};
     std::uint32_t stack_id{0};
     std::int32_t arg0{0};
     std::uint64_t epoch{0};
+    std::atomic<bool> vm_completed{false};
 };
+
+std::mutex g_async_mutex;
+std::condition_variable g_async_cv;
+std::vector<std::shared_ptr<G04InvocationContext>> g_active_async;
+
+void RegisterActiveAsync(const std::shared_ptr<G04InvocationContext> &ctx) {
+    std::lock_guard<std::mutex> lock(g_async_mutex);
+    g_active_async.push_back(ctx);
+}
+
+void UnregisterActiveAsync(const G04InvocationContext *ctx) {
+    {
+        std::lock_guard<std::mutex> lock(g_async_mutex);
+        std::erase_if(g_active_async, [ctx](const std::shared_ptr<G04InvocationContext> &p) {
+            return p.get() == ctx;
+        });
+    }
+    g_async_cv.notify_all();
+}
+
+void AbortAsyncContext(G04InvocationContext &ctx, const char *reason) {
+    const auto attempt_return = g_attempt_function_return.load(std::memory_order_acquire);
+    if (!ctx.vm_completed.exchange(true, std::memory_order_acq_rel) && attempt_return != nullptr &&
+        ctx.vm != nullptr && ctx.stack != nullptr) {
+        BSSpinLockGuard vm_lock(ctx.vm);
+        ctx.stack->state = 0;
+        StackSmartPtr smart{ctx.stack};
+        attempt_return(ctx.vm, &smart, false, false);
+
+        char msg[256]{};
+        std::snprintf(msg, sizeof(msg),
+                      "Skyrim-Wasm: G05 aborted in-flight %s (stackID=%u, epoch=%llu, %s).\n",
+                      ctx.label, ctx.stack_id, static_cast<unsigned long long>(ctx.epoch), reason);
+        WriteLog(msg);
+    }
+}
+
+void CancelAllInFlightAsync() {
+    std::vector<std::shared_ptr<G04InvocationContext>> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(g_async_mutex);
+        snapshot = g_active_async;
+    }
+
+    for (const auto &ctx : snapshot) {
+        if (ctx != nullptr) {
+            AbortAsyncContext(*ctx, "PreLoadGame");
+        }
+    }
+
+    std::unique_lock<std::mutex> lock(g_async_mutex);
+    g_async_cv.wait(lock, [] { return g_active_async.empty(); });
+}
 
 class G04NativeReadTask final : public SKSETaskInterface::TaskDelegate {
   public:
@@ -706,6 +781,14 @@ bool G04WaitMsCallback(void *user_data, std::int32_t ms) {
 }
 
 void RunG04AsyncWorker(std::shared_ptr<G04InvocationContext> ctx) {
+    struct ScopeGuard {
+        const G04InvocationContext *ctx;
+
+        ~ScopeGuard() {
+            UnregisterActiveAsync(ctx);
+        }
+    } guard{ctx.get()};
+
     skyrim_wasm::runtime::PreparedGuest::HostCallbacks callbacks{};
     callbacks.user_data = ctx.get();
     callbacks.native_read = &G04NativeReadCallback;
@@ -713,16 +796,18 @@ void RunG04AsyncWorker(std::shared_ptr<G04InvocationContext> ctx) {
 
     std::int32_t guest_result = 0;
     try {
-        guest_result = g_g04_guest->invokeWithHost(ctx->arg0, callbacks);
+        guest_result = ctx->guest->invokeWithHost(ctx->arg0, callbacks);
     } catch (const std::exception &err) {
         char msg[256]{};
         std::snprintf(msg, sizeof(msg),
                       "Skyrim-Wasm: G04/G05 worker stopped (stackID=%u, epoch=%llu): %s\n",
                       ctx->stack_id, static_cast<unsigned long long>(ctx->epoch), err.what());
         WriteLog(msg);
+        AbortAsyncContext(*ctx, "worker trap/cancel");
         return;
     } catch (...) {
         WriteLog("Skyrim-Wasm: G04/G05 worker failed with unknown error.\n");
+        AbortAsyncContext(*ctx, "worker unknown error");
         return;
     }
 
@@ -740,16 +825,12 @@ void RunG04AsyncWorker(std::shared_ptr<G04InvocationContext> ctx) {
         return;
     }
 
+    if (ctx->vm_completed.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+
     {
         BSSpinLockGuard vm_lock(ctx->vm);
-        if (ctx->epoch != g_world_epoch.load(std::memory_order_acquire)) {
-            char msg[160]{};
-            std::snprintf(msg, sizeof(msg),
-                          "Skyrim-Wasm: G05 cancelled resume under lock (stackID=%u).\n",
-                          ctx->stack_id);
-            WriteLog(msg);
-            return;
-        }
         ctx->stack->state = 0;
         ctx->stack->return_value.raw_type = skyrim_wasm::kRawTypeInt;
         ctx->stack->return_value.raw_value =
@@ -759,9 +840,8 @@ void RunG04AsyncWorker(std::shared_ptr<G04InvocationContext> ctx) {
     }
 
     char msg[256]{};
-    std::snprintf(msg, sizeof(msg),
-                  "Skyrim-Wasm: G04 resumed Probe.LatentRead(%d) -> %d (stackID=%u, thread=%lu).\n",
-                  ctx->arg0, guest_result, ctx->stack_id,
+    std::snprintf(msg, sizeof(msg), "Skyrim-Wasm: %s resumed(%d) -> %d (stackID=%u, thread=%lu).\n",
+                  ctx->label, ctx->arg0, guest_result, ctx->stack_id,
                   static_cast<unsigned long>(GetCurrentThreadId()));
     WriteLog(msg);
 }
@@ -888,31 +968,47 @@ std::uint32_t HookedScriptFunctionCall(skyrim_wasm::ScriptFunctionView *self,
         }
     }
 
-    // G04: non-blocking native read + latent wait for Probe.LatentRead(Int).
+    // G04 / G05 / S8: non-blocking native read + latent wait for
+    // Probe.{LatentRead,LatentCancel,RustGuest}.
     if (verified && enabled && metadata.from_tasklet && metadata.has_caller_frame &&
-        skyrim_wasm::EqualsIgnoreAsciiCase(metadata.script, "Probe") &&
-        skyrim_wasm::EqualsIgnoreAsciiCase(metadata.function, "LatentRead") &&
-        metadata.state.empty() && metadata.global && metadata.parameter_count == 1 &&
-        metadata.returns_int && g_wasmtime_dll != nullptr && g_g04_guest != nullptr &&
-        g_task_interface != nullptr && g_attempt_function_return != nullptr &&
-        stack->top->size >= 1) {
+        skyrim_wasm::EqualsIgnoreAsciiCase(metadata.script, "Probe") && metadata.state.empty() &&
+        metadata.global && metadata.parameter_count == 1 && metadata.returns_int &&
+        g_wasmtime_dll != nullptr && g_task_interface != nullptr &&
+        g_attempt_function_return != nullptr && stack->top->size >= 1) {
+        const skyrim_wasm::runtime::PreparedGuest *async_guest = nullptr;
+        const char *label = nullptr;
+        if (skyrim_wasm::EqualsIgnoreAsciiCase(metadata.function, "LatentRead")) {
+            async_guest = g_g04_guest.get();
+            label = "G04 Probe.LatentRead";
+        } else if (skyrim_wasm::EqualsIgnoreAsciiCase(metadata.function, "LatentCancel")) {
+            async_guest = g_g05_cancel_guest.get();
+            label = "G05 Probe.LatentCancel";
+        } else if (skyrim_wasm::EqualsIgnoreAsciiCase(metadata.function, "RustGuest")) {
+            async_guest = g_rust_guest.get();
+            label = "S8 Probe.RustGuest";
+        }
+
         const auto *frame_vars = reinterpret_cast<const skyrim_wasm::VariableView *>(
             reinterpret_cast<const std::byte *>(stack->top) + sizeof(skyrim_wasm::StackFrameView));
-        if (frame_vars[0].raw_type == skyrim_wasm::kRawTypeInt) {
+        if (async_guest != nullptr && frame_vars[0].raw_type == skyrim_wasm::kRawTypeInt) {
             auto ctx = std::make_shared<G04InvocationContext>();
+            ctx->guest = async_guest;
+            ctx->label = label;
             ctx->vm = vm;
             ctx->stack = stack;
             ctx->stack_id = stack->stack_id;
             ctx->arg0 = static_cast<std::int32_t>(frame_vars[0].raw_value);
             ctx->epoch = g_world_epoch.load(std::memory_order_acquire);
+            stack->state = 2; // kWaitingOnLatent for Freeze quiescence (Part 2).
+            RegisterActiveAsync(ctx);
 
             char msg[256]{};
-            std::snprintf(
-                msg, sizeof(msg),
-                "Skyrim-Wasm: G04 suspended Probe.LatentRead(%d) (stackID=%u, epoch=%llu, "
-                "vm_thread=%lu).\n",
-                ctx->arg0, ctx->stack_id, static_cast<unsigned long long>(ctx->epoch),
-                static_cast<unsigned long>(GetCurrentThreadId()));
+            std::snprintf(msg, sizeof(msg),
+                          "Skyrim-Wasm: %s(%d) suspended (stackID=%u, epoch=%llu, "
+                          "vm_thread=%lu).\n",
+                          label, ctx->arg0, ctx->stack_id,
+                          static_cast<unsigned long long>(ctx->epoch),
+                          static_cast<unsigned long>(GetCurrentThreadId()));
             WriteLog(msg);
 
             std::thread(&RunG04AsyncWorker, std::move(ctx)).detach();
@@ -1033,6 +1129,7 @@ void OnSkseMessage(SKSEMessagingInterface::Message *message) {
         FlushAllG09Buckets();
         if (message->type == 2 || message->type == 7) {
             g_world_epoch.fetch_add(1, std::memory_order_acq_rel);
+            CancelAllInFlightAsync();
         }
     }
 

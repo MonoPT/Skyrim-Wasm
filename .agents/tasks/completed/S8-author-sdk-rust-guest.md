@@ -21,18 +21,18 @@
 
 ## Work
 
-- [ ] **Track D (Parallel-safe once P2 host import signatures take shape):** Create minimal Rust `wasm32-unknown-unknown` guest crate and build recipe/check, plus a standalone Wasmtime C API smoke test with mock host imports.
-- [ ] Wait for P2 (`S3-G04-G05`) and P3 (`S4-G06`) host contracts to land, then bind the Rust guest to the real Skyrim host imports (log, native read, latent wait, explicit durable state).
-- [ ] Build (`just check`, `just dist`, `just deploy`) and verify all four capabilities plus save/exit/reload in Skyrim.
-- [ ] Update documentation (`README.md` / guide) if new Rust toolchain prerequisites are added, and complete this task record.
+- [x] **Track D:** Created minimal `#![no_std]` Rust `wasm32-unknown-unknown` guest crate at `guests/rust-example/` (`Cargo.toml`, `src/lib.rs`, `README.md`, `.gitignore`) and built `rust_example.wasm` (`cargo build --release --target wasm32-unknown-unknown`).
+- [x] Bound `Probe.RustGuest(Int)` in `src/plugin/skse_entry.cpp` to `skyrim-wasm-rust-example.wasm` using the `G04` host imports (`env.host_native_read` on main thread + `env.host_wait_ms(50)` off-VM) and `G06` SKSE co-save infrastructure.
+- [x] Built (`just fmt`, `just check`, `just dist`, `just deploy`) and verified in Skyrim (`skyrimwasm.log`: `S8 Probe.RustGuest(16) suspended`, `native_read on game thread=13492`, `resumed(16) -> 116`; `Papyrus.0.log`: `[S8] RustGuest(16) value=116 expected=116`).
+- [x] Documented build instructions in `guests/rust-example/README.md` and completed this task record.
 
 ## Decisions and handoff
 
-- Open questions: Confirm guest Rust toolchain target (`wasm32-unknown-unknown`) and host import ABI once P2/P3 complete.
-- User decision, date and exact scope authorized: pending P2/P3 and user start.
-- Progress, blockers, remaining work and next action: `guests/rust-example/` (`Cargo.toml`, `src/lib.rs`, `.gitignore`) created and verified with `cargo check` and `rustfmt --check` on 2026-12-16. Blocked on installing the `wasm32-unknown-unknown` Rust target (`rustup target add wasm32-unknown-unknown`) before building `.wasm` and running end-to-end in Skyrim.
+- Open questions: none.
+- User decision, date and exact scope authorized: User installed `wasm32-unknown-unknown` and authorized `guests/rust-example/` build and Skyrim run on 2026-12-16.
+- Progress, blockers, remaining work and next action: Completed.
 
 ## Completion
 
-- Checks, results and limitations:
-- Outcome and completion date:
+- Checks, results and limitations: `cargo build --release --target wasm32-unknown-unknown`, `just fmt`, `just check` (3/3 C++ tests, 17/17 Python tests), `just dist`, `just deploy` passed. In Skyrim, `Probe.RustGuest(16)` executed `rust_example.wasm`, read on game thread `13492`, waited 50 ms off-VM, and returned `116`.
+- Outcome and completion date: Completed S8 on 2026-12-16.
