@@ -4,6 +4,8 @@
 
 The [decision](../architecture/decisions/0001-original-openpapyrus.md) supersedes the fork, deployment and later extraction steps in the [original proposal](README.md). Keep this boundary through S0, S1, S2 and later milestones, including S7.
 
+See the [OpenPapyrus compatibility proposal](openpapyrus-compatibility.md) for a possible way to support additional builds and distribute verified profiles. The current version scope remains unchanged.
+
 ## Version scope · 2026-12-15
 
 **OpenPapyrus AE 1.1.0 is the baseline** on Steam Skyrim 1.6.1170.0 with SKSE 2.2.6. The user accepts the original mod as working. Proceed to D10 without repeating startup, save, reload, menu or standalone caller checks. Prior game observations belong to 1.0.2.0.
