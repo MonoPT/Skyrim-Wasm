@@ -15,6 +15,7 @@
 namespace skyrim_wasm::runtime {
 namespace {
 
+constexpr std::uint64_t kRawTypeNone = 0;
 constexpr std::uint64_t kRawTypeInt = 3;
 constexpr std::uint64_t kRawTypeFloat = 4;
 constexpr std::uint64_t kRawTypeBool = 5;
@@ -36,6 +37,7 @@ enum class Opcode : std::uint8_t {
     kIneg = 11,
     kFneg = 12,
     kAssign = 13,
+    kCast = 14,
     kCmpEq = 15,
     kCmpLt = 16,
     kCmpLte = 17,
@@ -55,6 +57,7 @@ enum class ArgKind : std::uint8_t {
     kFloat = 4,
     kBool = 5,
     kLocal = 6,
+    kMember = 7,
 };
 
 struct Operand {
@@ -128,7 +131,8 @@ std::uint8_t WasmValType(std::uint64_t raw_type) noexcept {
     return raw_type == kRawTypeFloat ? 0x7D : 0x7F; // f32 or i32
 }
 
-bool ReadOperand(BitReader &reader, std::uint8_t local_bits, Operand &out) noexcept {
+bool ReadOperand(BitReader &reader, std::uint8_t local_bits, std::uint8_t member_bits,
+                 Operand &out) noexcept {
     std::uint64_t type_raw = 0;
     if (!reader.read_bits(3, type_raw)) {
         return false;
@@ -201,6 +205,15 @@ bool ReadOperand(BitReader &reader, std::uint8_t local_bits, Operand &out) noexc
         out.local_index = static_cast<std::uint32_t>(index);
         return true;
     }
+    case 7: { // kMember
+        std::uint64_t index = 0;
+        if (member_bits > 32 || !reader.read_bits(member_bits, index)) {
+            return false;
+        }
+        out.kind = ArgKind::kMember;
+        out.local_index = static_cast<std::uint32_t>(index);
+        return true;
+    }
     default:
         return false;
     }
@@ -250,18 +263,24 @@ bool DecodeInstructions(const PackedFunctionView &fn, std::vector<Instruction> &
         case Opcode::kCmpGte:
             ins.operand_count = 3;
             for (std::uint32_t i = 0; i < 3; ++i) {
-                if (!ReadOperand(reader, fn.local_var_bit_count, ins.operands[i])) {
+                if (!ReadOperand(reader, fn.local_var_bit_count, fn.member_var_bit_count,
+                                 ins.operands[i])) {
                     return fail("bad 3-arg operand");
                 }
             }
+            break;
+        case Opcode::kNop:
+            ins.operand_count = 0;
             break;
         case Opcode::kNot:
         case Opcode::kIneg:
         case Opcode::kFneg:
         case Opcode::kAssign:
+        case Opcode::kCast:
             ins.operand_count = 2;
             for (std::uint32_t i = 0; i < 2; ++i) {
-                if (!ReadOperand(reader, fn.local_var_bit_count, ins.operands[i])) {
+                if (!ReadOperand(reader, fn.local_var_bit_count, fn.member_var_bit_count,
+                                 ins.operands[i])) {
                     return fail("bad 2-arg operand");
                 }
             }
@@ -277,7 +296,8 @@ bool DecodeInstructions(const PackedFunctionView &fn, std::vector<Instruction> &
         case Opcode::kJmpT:
         case Opcode::kJmpF: {
             ins.operand_count = 1;
-            if (!ReadOperand(reader, fn.local_var_bit_count, ins.operands[0])) {
+            if (!ReadOperand(reader, fn.local_var_bit_count, fn.member_var_bit_count,
+                             ins.operands[0])) {
                 return fail("bad conditional jump operand");
             }
             std::uint64_t target = 0;
@@ -294,14 +314,15 @@ bool DecodeInstructions(const PackedFunctionView &fn, std::vector<Instruction> &
             }
             ins.operand_count = 3;
             for (std::uint32_t i = 0; i < 3; ++i) {
-                if (!ReadOperand(reader, fn.local_var_bit_count, ins.operands[i])) {
+                if (!ReadOperand(reader, fn.local_var_bit_count, fn.member_var_bit_count,
+                                 ins.operands[i])) {
                     return fail("bad CALLSTATIC operand");
                 }
             }
             ins.call_argc = static_cast<std::uint32_t>(argc_raw);
             for (std::uint32_t a = 0; a < ins.call_argc; ++a) {
                 Operand arg{};
-                if (!ReadOperand(reader, fn.local_var_bit_count, arg)) {
+                if (!ReadOperand(reader, fn.local_var_bit_count, fn.member_var_bit_count, arg)) {
                     return fail("bad CALLSTATIC arg");
                 }
                 if (a == 0) {
@@ -312,7 +333,8 @@ bool DecodeInstructions(const PackedFunctionView &fn, std::vector<Instruction> &
         }
         case Opcode::kReturn:
             ins.operand_count = 1;
-            if (!ReadOperand(reader, fn.local_var_bit_count, ins.operands[0])) {
+            if (!ReadOperand(reader, fn.local_var_bit_count, fn.member_var_bit_count,
+                             ins.operands[0])) {
                 return fail("bad RETURN operand");
             }
             break;
@@ -759,12 +781,51 @@ bool EmitInstruction(std::vector<std::uint8_t> &body, const Instruction &ins,
         initialized[ins.operands[0].local_index] = true;
         return true;
     }
+    case Opcode::kNop:
+        return true;
+    case Opcode::kCast: {
+        if (ins.operands[0].kind != ArgKind::kLocal || ins.operands[0].local_index >= local_count) {
+            return false;
+        }
+        const std::uint64_t dst_type = var_raw_types[ins.operands[0].local_index];
+        if (!IsSupportedScalarType(dst_type)) {
+            return false;
+        }
+        const auto src_type = GetOperandType(ins.operands[1], var_raw_types, initialized);
+        if (!src_type.has_value()) {
+            return false;
+        }
+        EmitRead(body, ins.operands[1]);
+        if (*src_type != dst_type) {
+            if ((*src_type == kRawTypeInt || *src_type == kRawTypeBool) &&
+                dst_type == kRawTypeFloat) {
+                body.push_back(0xB2); // f32.convert_i32_s
+            } else if (*src_type == kRawTypeFloat && dst_type == kRawTypeInt) {
+                body.push_back(0xFC); // i32.trunc_sat_f32_s
+                body.push_back(0x00);
+            } else if (*src_type == kRawTypeInt && dst_type == kRawTypeBool) {
+                body.push_back(0x41); // i32.const 0
+                body.push_back(0x00);
+                body.push_back(0x47); // i32.ne
+            } else if (*src_type == kRawTypeFloat && dst_type == kRawTypeBool) {
+                AppendF32Const(body, 0U);
+                body.push_back(0x5C); // f32.ne
+            } else if (*src_type != kRawTypeBool || dst_type != kRawTypeInt) {
+                return false;
+            }
+        }
+        body.push_back(0x21); // local.set
+        AppendUleb128(body, ins.operands[0].local_index);
+        initialized[ins.operands[0].local_index] = true;
+        return true;
+    }
     case Opcode::kAssign: {
         if (ins.operands[0].kind != ArgKind::kLocal || ins.operands[0].local_index >= local_count) {
             return false;
         }
         const std::uint64_t dst_type = var_raw_types[ins.operands[0].local_index];
-        if (!CheckTypedRead(ins.operands[1], dst_type, var_raw_types, initialized)) {
+        if (!IsSupportedScalarType(dst_type) ||
+            !CheckTypedRead(ins.operands[1], dst_type, var_raw_types, initialized)) {
             return false;
         }
         EmitRead(body, ins.operands[1]);
@@ -829,13 +890,13 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
     };
 
     if (fn.var_raw_types.size() > 256 || fn.param_count > fn.var_raw_types.size() ||
-        !IsSupportedScalarType(fn.return_raw_type)) {
+        (fn.return_raw_type != kRawTypeNone && !IsSupportedScalarType(fn.return_raw_type))) {
         return fail("unsupported signature or variable count");
     }
 
-    for (std::size_t i = 0; i < fn.var_raw_types.size(); ++i) {
+    for (std::size_t i = 0; i < fn.param_count; ++i) {
         if (!IsSupportedScalarType(fn.var_raw_types[i])) {
-            return fail("unsupported parameter or local type");
+            return fail("unsupported parameter type");
         }
     }
 
@@ -854,9 +915,6 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
 
     for (std::uint32_t idx = 0; idx < insn_count; ++idx) {
         const auto &ins = insns[idx];
-        if (ins.opcode == Opcode::kReturn && idx + 1 != insn_count) {
-            return fail("early RETURN");
-        }
         if ((ins.opcode == Opcode::kJmpT || ins.opcode == Opcode::kJmpF) && ins.jump_index <= idx) {
             return fail("backward conditional jump");
         }
@@ -941,6 +999,26 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
                 initialized = std::move(frame.before_init);
             }
         }
+    };
+
+    auto emit_return_value = [&](const Operand &op, const char *err_msg) -> bool {
+        if (fn.return_raw_type == kRawTypeNone) {
+            if (op.kind == ArgKind::kNone) {
+                return true;
+            }
+            if (op.kind == ArgKind::kLocal && op.local_index < fn.var_raw_types.size() &&
+                fn.var_raw_types[op.local_index] == kRawTypeNone) {
+                return true;
+            }
+            (void)fail(err_msg);
+            return false;
+        }
+        if (!CheckTypedRead(op, fn.return_raw_type, fn.var_raw_types, initialized)) {
+            (void)fail(err_msg);
+            return false;
+        }
+        EmitRead(body, op);
+        return true;
     };
 
     for (std::uint32_t idx = 0; idx + 1 < insn_count; ++idx) {
@@ -1060,6 +1138,14 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
             continue;
         }
 
+        if (ins.opcode == Opcode::kReturn) {
+            if (!emit_return_value(ins.operands[0], "invalid early RETURN operand")) {
+                return std::nullopt;
+            }
+            body.push_back(0x0F); // return
+            continue;
+        }
+
         if (!EmitInstruction(body, ins, fn.var_raw_types, initialized)) {
             return fail("invalid instruction operands");
         }
@@ -1072,10 +1158,9 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
     }
 
     const Operand &ret = insns.back().operands[0];
-    if (!CheckTypedRead(ret, fn.return_raw_type, fn.var_raw_types, initialized)) {
-        return fail("invalid RETURN operand");
+    if (!emit_return_value(ret, "invalid RETURN operand")) {
+        return std::nullopt;
     }
-    EmitRead(body, ret);
     body.push_back(0x0B); // end function
 
     std::vector<std::uint8_t> wasm = {0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00};
@@ -1088,8 +1173,12 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
     for (std::uint16_t i = 0; i < fn.param_count; ++i) {
         type_section.push_back(WasmValType(fn.var_raw_types[i]));
     }
-    AppendUleb128(type_section, 1);
-    type_section.push_back(WasmValType(fn.return_raw_type));
+    if (fn.return_raw_type == kRawTypeNone) {
+        AppendUleb128(type_section, 0);
+    } else {
+        AppendUleb128(type_section, 1);
+        type_section.push_back(WasmValType(fn.return_raw_type));
+    }
     AppendSection(wasm, 1, type_section);
 
     // Function section: 1 func of type 0

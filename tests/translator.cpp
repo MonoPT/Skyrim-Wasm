@@ -590,15 +590,15 @@ bool TestForwardBranchesIfElseAndLoop() {
 
 bool TestRejections() {
     BitWriter bw;
-    bw.write_opcode(14); // CAST (unsupported)
+    bw.write_opcode(14); // CAST local0(Int), "hello"(String) -> non-scalar must be rejected
     bw.write_local(1, 0);
-    bw.write_local(1, 0);
+    bw.write_string("hello");
     bw.write_opcode(26);
     bw.write_local(1, 0);
 
     const std::array<std::uint64_t, 1> types{kTypeInt};
     if (!Check(!TranslatePackedFunction({bw.position(), 8, 1, 0, bw.data(), 1, types}).has_value(),
-               "CAST should be rejected")) {
+               "Non-scalar CAST should be rejected")) {
         return false;
     }
 
@@ -607,9 +607,25 @@ bool TestRejections() {
     valid_ret.write_local(1, 0);
     const std::array<std::uint64_t, 2> bad_types{kTypeInt, kTypeString};
     if (!Check(!TranslatePackedFunction(
-                    {valid_ret.position(), 8, 1, 0, valid_ret.data(), 1, bad_types})
+                    {valid_ret.position(), 8, 1, 0, valid_ret.data(), 2, bad_types})
                     .has_value(),
-               "String local should be rejected")) {
+               "String parameter should be rejected")) {
+        return false;
+    }
+
+    BitWriter member_read;
+    member_read.write_opcode(13); // ASSIGN local0, member(1)
+    member_read.write_local(1, 0);
+    member_read.write_bits(3, 7);
+    member_read.write_bits(3, 2);
+    member_read.write_opcode(26);
+    member_read.write_local(1, 0);
+    std::string member_reason;
+    if (!Check(!TranslatePackedFunction(
+                    {member_read.position(), 8, 1, 3, member_read.data(), 1, types}, &member_reason)
+                       .has_value() &&
+                   member_reason == "invalid instruction operands",
+               "Member variable operand should decode and reject cleanly")) {
         return false;
     }
 
@@ -712,7 +728,65 @@ bool TestHostCallbacks() {
     } catch (const std::exception &) {
         trapped = true;
     }
-    return Check(trapped, "Cancelled wait_ms should trap guest");
+    if (!Check(trapped, "Cancelled wait_ms should trap guest")) {
+        return false;
+    }
+
+    constexpr std::array<std::uint8_t, 198> kEngineGuest = {
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x16, 0x04, 0x60, 0x02, 0x7f, 0x7f,
+        0x01, 0x7d, 0x60, 0x01, 0x7f, 0x01, 0x7d, 0x60, 0x02, 0x7f, 0x7f, 0x00, 0x60, 0x01, 0x7f,
+        0x01, 0x7f, 0x02, 0x47, 0x03, 0x03, 0x65, 0x6e, 0x76, 0x14, 0x68, 0x6f, 0x73, 0x74, 0x5f,
+        0x67, 0x65, 0x74, 0x5f, 0x61, 0x63, 0x74, 0x6f, 0x72, 0x5f, 0x76, 0x61, 0x6c, 0x75, 0x65,
+        0x00, 0x00, 0x03, 0x65, 0x6e, 0x76, 0x12, 0x68, 0x6f, 0x73, 0x74, 0x5f, 0x67, 0x65, 0x74,
+        0x5f, 0x72, 0x65, 0x66, 0x5f, 0x70, 0x6f, 0x73, 0x5f, 0x7a, 0x00, 0x01, 0x03, 0x65, 0x6e,
+        0x76, 0x0b, 0x68, 0x6f, 0x73, 0x74, 0x5f, 0x6e, 0x6f, 0x74, 0x69, 0x66, 0x79, 0x00, 0x02,
+        0x03, 0x02, 0x01, 0x03, 0x05, 0x03, 0x01, 0x00, 0x01, 0x07, 0x10, 0x02, 0x06, 0x6d, 0x65,
+        0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x03, 0x0a, 0x1a, 0x01,
+        0x18, 0x00, 0x41, 0x00, 0x41, 0x02, 0x10, 0x02, 0x41, 0x14, 0x41, 0x18, 0x10, 0x00, 0x41,
+        0x14, 0x10, 0x01, 0x92, 0xfc, 0x00, 0x20, 0x00, 0x6a, 0x0b, 0x0b, 0x08, 0x01, 0x00, 0x41,
+        0x00, 0x0b, 0x02, 0x6f, 0x6b, 0x00, 0x1a, 0x04, 0x6e, 0x61, 0x6d, 0x65, 0x01, 0x13, 0x03,
+        0x00, 0x02, 0x61, 0x76, 0x01, 0x04, 0x70, 0x6f, 0x73, 0x7a, 0x02, 0x06, 0x6e, 0x6f, 0x74,
+        0x69, 0x66, 0x79};
+
+    struct EngineState {
+        std::string notified;
+        bool allow_av{true};
+    } eng_state;
+
+    const PreparedGuest eng_guest(kEngineGuest);
+    PreparedGuest::HostCallbacks eng_cb{};
+    eng_cb.user_data = &eng_state;
+    eng_cb.notify = [](void *ud, const char *msg, size_t len) {
+        static_cast<EngineState *>(ud)->notified.assign(msg, len);
+    };
+    eng_cb.get_actor_value = [](void *ud, uint32_t form_id, uint32_t av_index, float *out) -> bool {
+        if (!static_cast<EngineState *>(ud)->allow_av || form_id != 0x14 || av_index != 24) {
+            return false;
+        }
+        *out = 100.0f;
+        return true;
+    };
+    eng_cb.get_ref_pos_z = [](void *, uint32_t form_id, float *out) -> bool {
+        if (form_id != 0x14) {
+            return false;
+        }
+        *out = -25.0f;
+        return true;
+    };
+
+    if (!Check(eng_guest.invokeWithHost(16, eng_cb) == 91 && eng_state.notified == "ok",
+               "Engine host callbacks (av + pos_z + notify) mismatch")) {
+        return false;
+    }
+
+    eng_state.allow_av = false;
+    bool av_trapped = false;
+    try {
+        (void)eng_guest.invokeWithHost(16, eng_cb);
+    } catch (const std::exception &) {
+        av_trapped = true;
+    }
+    return Check(av_trapped, "Failed get_actor_value should trap guest");
 }
 
 bool TestLatentLowering() {
@@ -820,6 +894,108 @@ bool TestIntComparisonsWraparound() {
     return true;
 }
 
+bool TestCastNopAndEarlyReturn() {
+    // Int param(0), Float param(1), Bool param(2); locals: Float f(3), Int i(4), Bool b(5),
+    // Int out(6)
+    BitWriter bw;
+    bw.write_opcode(0); // NOP
+
+    bw.write_opcode(14); // CAST b(5), param(0) (Int -> Bool)
+    bw.write_local(3, 5);
+    bw.write_local(3, 0);
+
+    bw.write_opcode(22); // JMPF b(5), after_early
+    bw.write_local(3, 5);
+    const std::uint32_t early_patch = bw.position();
+    bw.write_bits(10, 0);
+
+    bw.write_opcode(14); // CAST f(3), param(0) (Int -> Float)
+    bw.write_local(3, 3);
+    bw.write_local(3, 0);
+    bw.write_opcode(2); // FADD f(3), f(3), param(1)
+    bw.write_local(3, 3);
+    bw.write_local(3, 3);
+    bw.write_local(3, 1);
+    bw.write_opcode(14); // CAST out(6), f(3) (Float -> Int)
+    bw.write_local(3, 6);
+    bw.write_local(3, 3);
+    bw.write_opcode(26); // early RETURN out(6)
+    bw.write_local(3, 6);
+
+    const std::uint32_t after_early = bw.position();
+    bw.patch_bits(early_patch, 10, after_early);
+
+    bw.write_opcode(14); // CAST b(5), param(1) (Float -> Bool)
+    bw.write_local(3, 5);
+    bw.write_local(3, 1);
+    bw.write_opcode(14); // CAST i(4), param(2) (Bool -> Int)
+    bw.write_local(3, 4);
+    bw.write_local(3, 2);
+    bw.write_opcode(14); // CAST out(6), b(5) (Bool -> Int)
+    bw.write_local(3, 6);
+    bw.write_local(3, 5);
+    bw.write_opcode(1); // IADD out(6), out(6), i(4)
+    bw.write_local(3, 6);
+    bw.write_local(3, 6);
+    bw.write_local(3, 4);
+    bw.write_opcode(26); // RETURN out(6)
+    bw.write_local(3, 6);
+
+    const std::array<std::uint64_t, 7> types{kTypeInt, kTypeFloat, kTypeBool, kTypeFloat,
+                                             kTypeInt, kTypeBool,  kTypeInt};
+    std::string reason;
+    const auto wasm =
+        TranslatePackedFunction({bw.position(), 10, 3, 0, bw.data(), 3, types, kTypeInt}, &reason);
+    if (!Check(wasm.has_value(), "NOP, CAST, and early RETURN should translate")) {
+        return false;
+    }
+
+    auto call = [&](std::int32_t a, float f, bool b) -> std::int32_t {
+        const std::array<wasmtime_val_t, 3> args{I32Val(a), F32Val(f), I32Val(b ? 1 : 0)};
+        return InvokeWasm(*wasm, args).of.i32;
+    };
+
+    // a != 0 takes early return: trunc(float(a) + f)
+    if (!Check(call(3, 1.75f, false) == 4 && call(-4, 1.5f, true) == -2,
+               "CAST Int<->Float + early RETURN mismatch")) {
+        return false;
+    }
+    // a == 0 falls through: (f != 0.0f ? 1 : 0) + (b ? 1 : 0)
+    return Check(call(0, 0.0f, false) == 0 && call(0, -0.0f, true) == 1 && call(0, 2.5f, true) == 2,
+                 "CAST Float/Bool->Int/Bool mismatch");
+}
+
+bool TestVoidReturnAndUnusedLocals() {
+    // Int param(0), unused String local(1), ::nonevar(2)
+    BitWriter bw;
+    bw.write_opcode(21); // JMPT param(0), end
+    bw.write_local(2, 0);
+    const std::uint32_t jmp_patch = bw.position();
+    bw.write_bits(10, 0);
+    bw.write_opcode(26); // early RETURN None
+    bw.write_none();
+
+    const std::uint32_t end_pos = bw.position();
+    bw.patch_bits(jmp_patch, 10, end_pos);
+    bw.write_opcode(26); // RETURN ::nonevar(2)
+    bw.write_local(2, 2);
+
+    const std::array<std::uint64_t, 3> types{kTypeInt, kTypeString, 0};
+    std::string reason;
+    const auto wasm =
+        TranslatePackedFunction({bw.position(), 10, 2, 0, bw.data(), 1, types, 0}, &reason);
+    if (!Check(wasm.has_value(), "Void return with unused non-scalar locals should translate")) {
+        return false;
+    }
+
+    const PreparedGuest guest(*wasm);
+    const PreparedGuest::ScalarValue arg{PreparedGuest::ScalarKind::Int, 1};
+    const auto res = guest.invokeScalarTimed(std::span<const PreparedGuest::ScalarValue>{&arg, 1},
+                                             PreparedGuest::ScalarKind::None);
+    return Check(res.value.kind == PreparedGuest::ScalarKind::None && res.value.raw_bits == 0,
+                 "Void return result mismatch");
+}
+
 } // namespace
 
 int main() {
@@ -827,7 +1003,8 @@ int main() {
         if (!TestAffine() || !TestSumLoop() || !TestNegateAndLargeInt() || !TestIntDivAndMod() ||
             !TestFloatArithmeticAndMultiArg() || !TestNotAndCmpEq() ||
             !TestForwardBranchesIfElseAndLoop() || !TestRejections() || !TestHostCallbacks() ||
-            !TestLatentLowering() || !TestIntComparisonsWraparound()) {
+            !TestLatentLowering() || !TestIntComparisonsWraparound() ||
+            !TestCastNopAndEarlyReturn() || !TestVoidReturnAndUnusedLocals()) {
             return 1;
         }
         std::puts("Translator checks passed.");

@@ -2,11 +2,11 @@
 
 16 December 2026 · [R22–R25 findings](../research/phase-f/README.md) · [Inspector](../../tools/pex_info.py) · [C++ translator](../../src/runtime/pex_translator.cpp) · [Phase B compiler](../research/phase-b/compiler.py)
 
-The inspector recognizes all 36 Skyrim opcode layouts. The C++ translator (`src/runtime/pex_translator.cpp`) accepts 22 opcodes within an eligible scalar function (`Int`, `Float`, `Bool` parameters, locals, and return). Each row gives the number of fixed operands. Calls also have a tagged argument count and argument values. Reading an instruction does not prove execution matches Skyrim.
+The inspector recognizes all 36 Skyrim opcode layouts. The C++ translator (`src/runtime/pex_translator.cpp`) accepts 24 opcodes within an eligible scalar function (`Int`, `Float`, `Bool` parameters, locals, and return). Each row gives the number of fixed operands. Calls also have a tagged argument count and argument values. Reading an instruction does not prove execution matches Skyrim.
 
 | ID | Opcode | Fixed | Translation boundary |
 | ---: | --- | ---: | --- |
-| 0 | NOP | 0 | Excluded |
+| 0 | NOP | 0 | No-op |
 | 1 | IADD | 3 | i32 addition |
 | 2 | FADD | 3 | f32 addition |
 | 3 | ISUB | 3 | i32 subtraction |
@@ -20,7 +20,7 @@ The inspector recognizes all 36 Skyrim opcode layouts. The C++ translator (`src/
 | 11 | INEG | 2 | Checked local i32 negation with wraparound |
 | 12 | FNEG | 2 | f32 negation |
 | 13 | ASSIGN | 2 | Checked local assignment (`Int`, `Float`, `Bool`) |
-| 14 | CAST | 2 | Excluded, VM conversion |
+| 14 | CAST | 2 | Checked scalar conversions (`Int`, `Float`, `Bool`) |
 | 15 | CMP_EQ | 3 | `Int`/`Bool` equality and `Float` equality within `0.0001f` |
 | 16 | CMP_LT | 3 | `Int` signed `<` and `Float` `< -0.0001f` difference |
 | 17 | CMP_LTE | 3 | `Int` signed `<=` and `Float` `<= 0.0001f` difference |
@@ -32,7 +32,7 @@ The inspector recognizes all 36 Skyrim opcode layouts. The C++ translator (`src/
 | 23 | CALLMETHOD | 3 | Excluded, virtual dispatch |
 | 24 | CALLPARENT | 2 | Excluded, parent lookup |
 | 25 | CALLSTATIC | 3 | Excluded, static dispatch |
-| 26 | RETURN | 1 | Final scalar (`Int`, `Float`, `Bool`) return |
+| 26 | RETURN | 1 | Final or early structured scalar (`Int`, `Float`, `Bool`) return |
 | 27 | STRCAT | 3 | Excluded, string ownership |
 | 28 | PROPGET | 3 | Excluded, getter |
 | 29 | PROPSET | 3 | Excluded, setter |

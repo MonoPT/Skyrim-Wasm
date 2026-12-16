@@ -32,7 +32,7 @@ class PreparedGuest {
     PreparedGuest(const PreparedGuest &) = delete;
     PreparedGuest &operator=(const PreparedGuest &) = delete;
 
-    enum class ScalarKind { Int, Float, Bool };
+    enum class ScalarKind { Int, Float, Bool, None };
 
     struct ScalarValue {
         ScalarKind kind{ScalarKind::Int};
@@ -61,6 +61,13 @@ class PreparedGuest {
         void (*log_msg)(void *user_data, const char *msg, size_t len){nullptr};
         // Optional TESGlobal read by FormID.
         bool (*read_global_i32)(void *user_data, uint32_t form_id, int32_t *out_value){nullptr};
+        // Optional ActorValue read by Actor FormID and ActorValue index.
+        bool (*get_actor_value)(void *user_data, uint32_t form_id, uint32_t av_index,
+                                float *out_value){nullptr};
+        // Optional TESObjectREFR Z-position read by FormID.
+        bool (*get_ref_pos_z)(void *user_data, uint32_t form_id, float *out_value){nullptr};
+        // Optional in-game HUD notification from guest linear memory.
+        void (*notify)(void *user_data, const char *msg, size_t len){nullptr};
     };
 
     // Thread-safe for concurrent callers: each call owns an isolated store and instance.

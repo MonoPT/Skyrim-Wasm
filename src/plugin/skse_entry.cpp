@@ -533,6 +533,9 @@ const char *SkseMessageName(std::uint32_t type) {
 
 bool ToScalarKind(std::uint64_t raw_type, skyrim_wasm::runtime::PreparedGuest::ScalarKind &out) {
     switch (raw_type) {
+    case 0:
+        out = skyrim_wasm::runtime::PreparedGuest::ScalarKind::None;
+        return true;
     case skyrim_wasm::kRawTypeInt:
         out = skyrim_wasm::runtime::PreparedGuest::ScalarKind::Int;
         return true;
@@ -992,67 +995,6 @@ bool G04WaitMsCallback(void *user_data, std::int32_t ms) {
     return ctx->epoch == g_world_epoch.load(std::memory_order_acquire);
 }
 
-class G04ReadGlobalTask final : public SKSETaskInterface::TaskDelegate {
-  public:
-    G04ReadGlobalTask(std::uint64_t epoch, std::uint32_t form_id, std::mutex &mtx,
-                      std::condition_variable &cv, bool &done, std::int32_t &value, bool &ok)
-        : epoch_(epoch), form_id_(form_id), mtx_(mtx), cv_(cv), done_(done), value_(value),
-          ok_(ok) {
-    }
-
-    void Run() override {
-        const bool epoch_ok = (epoch_ == g_world_epoch.load(std::memory_order_acquire));
-        std::int32_t val = 0;
-        bool ok = false;
-        if (epoch_ok) {
-#if defined(SKYRIM_WASM_USE_COMMONLIB)
-            if (auto *global = RE::TESForm::LookupByID<RE::TESGlobal>(form_id_)) {
-                val = static_cast<std::int32_t>(global->value);
-                ok = true;
-            }
-#else
-            const auto lookup = g_lookup_form_by_id.load(std::memory_order_acquire);
-            if (lookup != nullptr) {
-                const auto *form = static_cast<const std::byte *>(lookup(form_id_));
-                if (form != nullptr &&
-                    static_cast<std::uint8_t>(form[skyrim_wasm::kTesFormTypeOffset]) ==
-                        skyrim_wasm::kFormTypeGlobal) {
-                    float fval = 0.0f;
-                    std::memcpy(&fval, form + skyrim_wasm::kTesGlobalValueOffset, sizeof(fval));
-                    val = static_cast<std::int32_t>(fval);
-                    ok = true;
-                }
-            }
-#endif
-        }
-        {
-            std::lock_guard<std::mutex> lock(mtx_);
-            ok_ = ok;
-            value_ = val;
-            done_ = true;
-        }
-        char msg[160]{};
-        std::snprintf(msg, sizeof(msg),
-                      "Skyrim-Wasm: read_global_i32(0x%08x) -> %d (ok=%d, thread=%lu).\n", form_id_,
-                      val, ok ? 1 : 0, static_cast<unsigned long>(GetCurrentThreadId()));
-        WriteLog(msg);
-        cv_.notify_one();
-    }
-
-    void Dispose() override {
-        delete this;
-    }
-
-  private:
-    std::uint64_t epoch_;
-    std::uint32_t form_id_;
-    std::mutex &mtx_;
-    std::condition_variable &cv_;
-    bool &done_;
-    std::int32_t &value_;
-    bool &ok_;
-};
-
 void G04LogCallback(void *, const char *msg, std::size_t len) {
     if (msg == nullptr || len == 0) {
         return;
@@ -1063,27 +1005,50 @@ void G04LogCallback(void *, const char *msg, std::size_t len) {
     WriteLog(line.c_str());
 }
 
-bool G04ReadGlobalI32Callback(void *user_data, std::uint32_t form_id, std::int32_t *out_value) {
-    const auto *ctx = static_cast<const G04InvocationContext *>(user_data);
-    if (ctx == nullptr || g_task_interface == nullptr || g_task_interface->AddTask == nullptr ||
-        out_value == nullptr) {
+template <typename Fn> class MainThreadLambdaTask final : public SKSETaskInterface::TaskDelegate {
+  public:
+    MainThreadLambdaTask(std::uint64_t epoch, std::mutex &mtx, std::condition_variable &cv,
+                         bool &done, bool &ok, Fn fn)
+        : epoch_(epoch), mtx_(mtx), cv_(cv), done_(done), ok_(ok), fn_(std::move(fn)) {
+    }
+
+    void Run() override {
+        const bool epoch_ok = (epoch_ == g_world_epoch.load(std::memory_order_acquire));
+        const bool ok = epoch_ok && fn_();
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            ok_ = ok;
+            done_ = true;
+        }
+        cv_.notify_one();
+    }
+
+    void Dispose() override {
+        delete this;
+    }
+
+  private:
+    std::uint64_t epoch_;
+    std::mutex &mtx_;
+    std::condition_variable &cv_;
+    bool &done_;
+    bool &ok_;
+    Fn fn_;
+};
+
+template <typename Fn> bool RunMainThreadTask(const G04InvocationContext *ctx, Fn &&fn) {
+    if (ctx == nullptr || g_task_interface == nullptr || g_task_interface->AddTask == nullptr) {
         return false;
     }
-#if !defined(SKYRIM_WASM_USE_COMMONLIB)
-    if (g_lookup_form_by_id.load(std::memory_order_acquire) == nullptr) {
-        return false;
-    }
-#endif
     if (ctx->epoch != g_world_epoch.load(std::memory_order_acquire)) {
         return false;
     }
     std::mutex mtx;
     std::condition_variable cv;
     bool done = false;
-    std::int32_t value = 0;
     bool ok = false;
-
-    g_task_interface->AddTask(new G04ReadGlobalTask(ctx->epoch, form_id, mtx, cv, done, value, ok));
+    using TaskType = MainThreadLambdaTask<std::decay_t<Fn>>;
+    g_task_interface->AddTask(new TaskType(ctx->epoch, mtx, cv, done, ok, std::forward<Fn>(fn)));
 
     std::unique_lock<std::mutex> lock(mtx);
     while (!done) {
@@ -1092,8 +1057,122 @@ bool G04ReadGlobalI32Callback(void *user_data, std::uint32_t form_id, std::int32
         }
         cv.wait_for(lock, std::chrono::milliseconds(10));
     }
-    *out_value = value;
     return ok;
+}
+
+bool G04ReadGlobalI32Callback(void *user_data, std::uint32_t form_id, std::int32_t *out_value) {
+    const auto *ctx = static_cast<const G04InvocationContext *>(user_data);
+    if (out_value == nullptr) {
+        return false;
+    }
+#if !defined(SKYRIM_WASM_USE_COMMONLIB)
+    if (g_lookup_form_by_id.load(std::memory_order_acquire) == nullptr) {
+        return false;
+    }
+#endif
+    std::int32_t val = 0;
+    const bool ok = RunMainThreadTask(ctx, [form_id, &val]() -> bool {
+#if defined(SKYRIM_WASM_USE_COMMONLIB)
+        if (auto *global = RE::TESForm::LookupByID<RE::TESGlobal>(form_id)) {
+            val = static_cast<std::int32_t>(global->value);
+            return true;
+        }
+#else
+        const auto lookup = g_lookup_form_by_id.load(std::memory_order_acquire);
+        if (lookup != nullptr) {
+            const auto *form = static_cast<const std::byte *>(lookup(form_id));
+            if (form != nullptr &&
+                static_cast<std::uint8_t>(form[skyrim_wasm::kTesFormTypeOffset]) ==
+                    skyrim_wasm::kFormTypeGlobal) {
+                float fval = 0.0f;
+                std::memcpy(&fval, form + skyrim_wasm::kTesGlobalValueOffset, sizeof(fval));
+                val = static_cast<std::int32_t>(fval);
+                return true;
+            }
+        }
+#endif
+        return false;
+    });
+    *out_value = val;
+    char msg[160]{};
+    std::snprintf(msg, sizeof(msg), "Skyrim-Wasm: read_global_i32(0x%08x) -> %d (ok=%d).\n",
+                  form_id, val, ok ? 1 : 0);
+    WriteLog(msg);
+    return ok;
+}
+
+bool G04GetActorValueCallback(void *user_data, std::uint32_t form_id, std::uint32_t av_index,
+                              float *out_value) {
+    const auto *ctx = static_cast<const G04InvocationContext *>(user_data);
+    if (out_value == nullptr) {
+        return false;
+    }
+    float val = 0.0f;
+    const bool ok = RunMainThreadTask(ctx, [form_id, av_index, &val]() -> bool {
+#if defined(SKYRIM_WASM_USE_COMMONLIB)
+        if (auto *actor = RE::TESForm::LookupByID<RE::Actor>(form_id)) {
+            if (auto *avo = actor->AsActorValueOwner()) {
+                val = avo->GetActorValue(static_cast<RE::ActorValue>(av_index));
+                return true;
+            }
+        }
+#else
+        (void)form_id;
+        (void)av_index;
+#endif
+        return false;
+    });
+    *out_value = val;
+    char msg[160]{};
+    std::snprintf(msg, sizeof(msg),
+                  "Skyrim-Wasm: get_actor_value(0x%08x, av=%u) -> %.2f (ok=%d).\n", form_id,
+                  av_index, val, ok ? 1 : 0);
+    WriteLog(msg);
+    return ok;
+}
+
+bool G04GetRefPosZCallback(void *user_data, std::uint32_t form_id, float *out_value) {
+    const auto *ctx = static_cast<const G04InvocationContext *>(user_data);
+    if (out_value == nullptr) {
+        return false;
+    }
+    float val = 0.0f;
+    const bool ok = RunMainThreadTask(ctx, [form_id, &val]() -> bool {
+#if defined(SKYRIM_WASM_USE_COMMONLIB)
+        if (auto *ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(form_id)) {
+            val = ref->GetPositionZ();
+            return true;
+        }
+#else
+        (void)form_id;
+#endif
+        return false;
+    });
+    *out_value = val;
+    char msg[160]{};
+    std::snprintf(msg, sizeof(msg), "Skyrim-Wasm: get_ref_pos_z(0x%08x) -> %.2f (ok=%d).\n",
+                  form_id, val, ok ? 1 : 0);
+    WriteLog(msg);
+    return ok;
+}
+
+void G04NotifyCallback(void *user_data, const char *msg, std::size_t len) {
+    if (msg == nullptr || len == 0) {
+        return;
+    }
+    const auto *ctx = static_cast<const G04InvocationContext *>(user_data);
+    std::string text(msg, len);
+    (void)RunMainThreadTask(ctx, [text]() -> bool {
+#if defined(SKYRIM_WASM_USE_COMMONLIB)
+        RE::DebugNotification(text.c_str());
+        return true;
+#else
+        return false;
+#endif
+    });
+    char log_msg[256]{};
+    std::snprintf(log_msg, sizeof(log_msg), "Skyrim-Wasm: [notify] %s\n", text.c_str());
+    WriteLog(log_msg);
 }
 
 void RunG04AsyncWorker(std::shared_ptr<G04InvocationContext> ctx) {
@@ -1111,6 +1190,9 @@ void RunG04AsyncWorker(std::shared_ptr<G04InvocationContext> ctx) {
     callbacks.wait_ms = &G04WaitMsCallback;
     callbacks.log_msg = &G04LogCallback;
     callbacks.read_global_i32 = &G04ReadGlobalI32Callback;
+    callbacks.get_actor_value = &G04GetActorValueCallback;
+    callbacks.get_ref_pos_z = &G04GetRefPosZCallback;
+    callbacks.notify = &G04NotifyCallback;
 
     std::int32_t guest_result = 0;
     try {
@@ -1536,11 +1618,16 @@ std::uint32_t HookedScriptFunctionCall(skyrim_wasm::ScriptFunctionView *self,
                         std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t_start)
                             .count());
 
-                    stack->return_value.raw_type = self->return_type;
-                    stack->return_value.raw_value =
-                        (return_kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::Bool)
-                            ? (timed.value.raw_bits != 0 ? 1ULL : 0ULL)
-                            : static_cast<std::uint64_t>(timed.value.raw_bits);
+                    if (return_kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::None) {
+                        stack->return_value.raw_type = 0;
+                        stack->return_value.raw_value = 0;
+                    } else {
+                        stack->return_value.raw_type = self->return_type;
+                        stack->return_value.raw_value =
+                            (return_kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::Bool)
+                                ? (timed.value.raw_bits != 0 ? 1ULL : 0ULL)
+                                : static_cast<std::uint64_t>(timed.value.raw_bits);
+                    }
 
                     if (IsG09BenchmarkEnabled() && args.size() == 1 &&
                         args[0].kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::Int) {

@@ -13,6 +13,7 @@ interface types {
 
 interface diagnostics {
     log: func(message: string);
+    notify: func(message: string);
 }
 
 interface tasks {
@@ -25,6 +26,8 @@ interface game {
     use types.{form-id, error-code};
 
     read-global-i32: func(id: form-id) -> result<s32, error-code>;
+    get-actor-value: func(id: form-id, av-index: u32) -> result<f32, error-code>;
+    get-ref-pos-z: func(id: form-id) -> result<f32, error-code>;
 }
 
 world guest {

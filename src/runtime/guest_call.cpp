@@ -96,31 +96,85 @@ wasm_trap_t *hostWaitMsCallback(void *env, wasmtime_caller_t *, const wasmtime_v
     return nullptr;
 }
 
-wasm_trap_t *hostLogCallback(void *env, wasmtime_caller_t *caller, const wasmtime_val_t *args,
-                             size_t nargs, wasmtime_val_t *, size_t) {
-    const auto *callbacks = static_cast<const PreparedGuest::HostCallbacks *>(env);
-    if (callbacks == nullptr || callbacks->log_msg == nullptr || nargs < 2 ||
-        args[0].kind != WASMTIME_I32 || args[1].kind != WASMTIME_I32) {
-        return nullptr;
+void dispatchGuestString(wasmtime_caller_t *caller, const wasmtime_val_t *args, size_t nargs,
+                         void (*sink)(void *, const char *, size_t), void *user_data) {
+    if (sink == nullptr || nargs < 2 || args[0].kind != WASMTIME_I32 ||
+        args[1].kind != WASMTIME_I32) {
+        return;
     }
     const auto ptr = static_cast<uint32_t>(args[0].of.i32);
     const auto len = static_cast<uint32_t>(args[1].of.i32);
     if (len == 0 || len > 512) {
-        return nullptr;
+        return;
     }
     wasmtime_extern_t mem_ext{};
     if (!wasmtime_caller_export_get(caller, "memory", 6, &mem_ext) ||
         mem_ext.kind != WASMTIME_EXTERN_MEMORY) {
         wasmtime_extern_delete(&mem_ext);
-        return nullptr;
+        return;
     }
     auto *context = wasmtime_caller_context(caller);
     const uint8_t *data = wasmtime_memory_data(context, &mem_ext.of.memory);
     const size_t data_size = wasmtime_memory_data_size(context, &mem_ext.of.memory);
     if (static_cast<size_t>(ptr) + len <= data_size) {
-        callbacks->log_msg(callbacks->user_data, reinterpret_cast<const char *>(data + ptr), len);
+        sink(user_data, reinterpret_cast<const char *>(data + ptr), len);
     }
     wasmtime_extern_delete(&mem_ext);
+}
+
+wasm_trap_t *hostLogCallback(void *env, wasmtime_caller_t *caller, const wasmtime_val_t *args,
+                             size_t nargs, wasmtime_val_t *, size_t) {
+    const auto *callbacks = static_cast<const PreparedGuest::HostCallbacks *>(env);
+    if (callbacks != nullptr) {
+        dispatchGuestString(caller, args, nargs, callbacks->log_msg, callbacks->user_data);
+    }
+    return nullptr;
+}
+
+wasm_trap_t *hostNotifyCallback(void *env, wasmtime_caller_t *caller, const wasmtime_val_t *args,
+                                size_t nargs, wasmtime_val_t *, size_t) {
+    const auto *callbacks = static_cast<const PreparedGuest::HostCallbacks *>(env);
+    if (callbacks != nullptr) {
+        dispatchGuestString(caller, args, nargs, callbacks->notify, callbacks->user_data);
+    }
+    return nullptr;
+}
+
+wasm_trap_t *hostGetActorValueCallback(void *env, wasmtime_caller_t *, const wasmtime_val_t *args,
+                                       size_t nargs, wasmtime_val_t *results, size_t nresults) {
+    const auto *callbacks = static_cast<const PreparedGuest::HostCallbacks *>(env);
+    if (callbacks == nullptr || callbacks->get_actor_value == nullptr || nargs < 2 ||
+        nresults < 1 || args[0].kind != WASMTIME_I32 || args[1].kind != WASMTIME_I32) {
+        const char *msg = "invalid get_actor_value callback";
+        return wasmtime_trap_new(msg, std::strlen(msg));
+    }
+    float val = 0.0f;
+    if (!callbacks->get_actor_value(callbacks->user_data, static_cast<uint32_t>(args[0].of.i32),
+                                    static_cast<uint32_t>(args[1].of.i32), &val)) {
+        const char *msg = "get_actor_value failed";
+        return wasmtime_trap_new(msg, std::strlen(msg));
+    }
+    results[0].kind = WASMTIME_F32;
+    results[0].of.f32 = val;
+    return nullptr;
+}
+
+wasm_trap_t *hostGetRefPosZCallback(void *env, wasmtime_caller_t *, const wasmtime_val_t *args,
+                                    size_t nargs, wasmtime_val_t *results, size_t nresults) {
+    const auto *callbacks = static_cast<const PreparedGuest::HostCallbacks *>(env);
+    if (callbacks == nullptr || callbacks->get_ref_pos_z == nullptr || nargs < 1 || nresults < 1 ||
+        args[0].kind != WASMTIME_I32) {
+        const char *msg = "invalid get_ref_pos_z callback";
+        return wasmtime_trap_new(msg, std::strlen(msg));
+    }
+    float val = 0.0f;
+    if (!callbacks->get_ref_pos_z(callbacks->user_data, static_cast<uint32_t>(args[0].of.i32),
+                                  &val)) {
+        const char *msg = "get_ref_pos_z failed";
+        return wasmtime_trap_new(msg, std::strlen(msg));
+    }
+    results[0].kind = WASMTIME_F32;
+    results[0].of.f32 = val;
     return nullptr;
 }
 
@@ -280,14 +334,18 @@ PreparedGuest::invokeScalarTimed(std::span<const ScalarValue> args,
     const auto t1 = std::chrono::steady_clock::now();
     check(wasmtime_context_set_fuel(context, 5000000));
     wasmtime_val_t result{};
+    const size_t expected_results = (expected_return == ScalarKind::None) ? 0U : 1U;
     check(wasmtime_func_call(context, &function, wasm_args.empty() ? nullptr : wasm_args.data(),
-                             wasm_args.size(), &result, 1, &trap));
+                             wasm_args.size(), expected_results == 0 ? nullptr : &result,
+                             expected_results, &trap));
     checkTrap(trap);
     const auto t2 = std::chrono::steady_clock::now();
 
     ScalarValue out{};
     out.kind = expected_return;
-    if (expected_return == ScalarKind::Float) {
+    if (expected_return == ScalarKind::None) {
+        out.raw_bits = 0;
+    } else if (expected_return == ScalarKind::Float) {
         if (result.kind != WASMTIME_F32) {
             wasmtime_val_unroot(&result);
             throw std::runtime_error("Expected an f32 result");
@@ -349,6 +407,34 @@ int32_t PreparedGuest::invokeWithHost(int32_t input, const HostCallbacks &callba
             wasm_functype_delete};
         check(wasmtime_linker_define_func(linker.get(), "env", 3, "host_read_global_i32", 20,
                                           ty.get(), hostReadGlobalI32Callback, mutable_callbacks,
+                                          nullptr));
+    }
+    if (callbacks.notify != nullptr) {
+        wasm_valtype_t *params[2]{wasm_valtype_new_i32(), wasm_valtype_new_i32()};
+        wasm_valtype_vec_t params_vec{};
+        wasm_valtype_vec_new(&params_vec, 2, params);
+        wasm_valtype_vec_t results_vec{};
+        wasm_valtype_vec_new_empty(&results_vec);
+        std::unique_ptr<wasm_functype_t, decltype(&wasm_functype_delete)> ty{
+            wasm_functype_new(&params_vec, &results_vec), wasm_functype_delete};
+        check(wasmtime_linker_define_func(linker.get(), "env", 3, "host_notify", 11, ty.get(),
+                                          hostNotifyCallback, mutable_callbacks, nullptr));
+    }
+    if (callbacks.get_actor_value != nullptr) {
+        std::unique_ptr<wasm_functype_t, decltype(&wasm_functype_delete)> ty{
+            wasm_functype_new_2_1(wasm_valtype_new_i32(), wasm_valtype_new_i32(),
+                                  wasm_valtype_new_f32()),
+            wasm_functype_delete};
+        check(wasmtime_linker_define_func(linker.get(), "env", 3, "host_get_actor_value", 20,
+                                          ty.get(), hostGetActorValueCallback, mutable_callbacks,
+                                          nullptr));
+    }
+    if (callbacks.get_ref_pos_z != nullptr) {
+        std::unique_ptr<wasm_functype_t, decltype(&wasm_functype_delete)> ty{
+            wasm_functype_new_1_1(wasm_valtype_new_i32(), wasm_valtype_new_f32()),
+            wasm_functype_delete};
+        check(wasmtime_linker_define_func(linker.get(), "env", 3, "host_get_ref_pos_z", 18,
+                                          ty.get(), hostGetRefPosZCallback, mutable_callbacks,
                                           nullptr));
     }
 
