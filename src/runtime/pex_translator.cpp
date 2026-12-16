@@ -2,26 +2,41 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace skyrim_wasm::runtime {
 namespace {
 
 constexpr std::uint64_t kRawTypeInt = 3;
+constexpr std::uint64_t kRawTypeFloat = 4;
 constexpr std::uint64_t kRawTypeBool = 5;
+
+constexpr float kPapyrusFloatMinimum = 0.0001f;
 
 enum class Opcode : std::uint8_t {
     kNop = 0,
     kIadd = 1,
+    kFadd = 2,
     kIsub = 3,
+    kFsub = 4,
     kImul = 5,
+    kFmul = 6,
+    kIdiv = 7,
+    kFdiv = 8,
+    kImod = 9,
+    kNot = 10,
     kIneg = 11,
+    kFneg = 12,
     kAssign = 13,
+    kCmpEq = 15,
     kCmpLt = 16,
     kCmpLte = 17,
     kCmpGt = 18,
@@ -35,12 +50,16 @@ enum class Opcode : std::uint8_t {
 enum class ArgKind : std::uint8_t {
     kNone = 0,
     kInt = 3,
+    kFloat = 4,
+    kBool = 5,
     kLocal = 6,
 };
 
 struct Operand {
     ArgKind kind{ArgKind::kNone};
     std::int32_t int_value{0};
+    std::uint32_t float_bits{0};
+    bool bool_value{false};
     std::uint32_t local_index{0};
 };
 
@@ -96,6 +115,14 @@ class BitReader {
     std::uint32_t bit_pos_{0};
 };
 
+bool IsSupportedScalarType(std::uint64_t raw_type) noexcept {
+    return raw_type == kRawTypeInt || raw_type == kRawTypeFloat || raw_type == kRawTypeBool;
+}
+
+std::uint8_t WasmValType(std::uint64_t raw_type) noexcept {
+    return raw_type == kRawTypeFloat ? 0x7D : 0x7F; // f32 or i32
+}
+
 bool ReadOperand(BitReader &reader, std::uint8_t local_bits, Operand &out) noexcept {
     std::uint64_t type_raw = 0;
     if (!reader.read_bits(3, type_raw)) {
@@ -127,6 +154,24 @@ bool ReadOperand(BitReader &reader, std::uint8_t local_bits, Operand &out) noexc
         const std::uint32_t decoded = (acc >> 1U) ^ (~(acc & 1U) + 1U);
         out.kind = ArgKind::kInt;
         out.int_value = static_cast<std::int32_t>(decoded);
+        return true;
+    }
+    case 4: { // kFloat (32 raw IEEE 754 bits)
+        std::uint64_t bits = 0;
+        if (!reader.read_bits(32, bits)) {
+            return false;
+        }
+        out.kind = ArgKind::kFloat;
+        out.float_bits = static_cast<std::uint32_t>(bits);
+        return true;
+    }
+    case 5: { // kBool (1 raw bit)
+        std::uint64_t bit = 0;
+        if (!reader.read_bits(1, bit)) {
+            return false;
+        }
+        out.kind = ArgKind::kBool;
+        out.bool_value = (bit != 0);
         return true;
     }
     case 6: { // kLocal
@@ -172,8 +217,15 @@ bool DecodeInstructions(const PackedFunctionView &fn, std::vector<Instruction> &
 
         switch (op) {
         case Opcode::kIadd:
+        case Opcode::kFadd:
         case Opcode::kIsub:
+        case Opcode::kFsub:
         case Opcode::kImul:
+        case Opcode::kFmul:
+        case Opcode::kIdiv:
+        case Opcode::kFdiv:
+        case Opcode::kImod:
+        case Opcode::kCmpEq:
         case Opcode::kCmpLt:
         case Opcode::kCmpLte:
         case Opcode::kCmpGt:
@@ -185,7 +237,9 @@ bool DecodeInstructions(const PackedFunctionView &fn, std::vector<Instruction> &
                 }
             }
             break;
+        case Opcode::kNot:
         case Opcode::kIneg:
+        case Opcode::kFneg:
         case Opcode::kAssign:
             ins.operand_count = 2;
             for (std::uint32_t i = 0; i < 2; ++i) {
@@ -202,14 +256,15 @@ bool DecodeInstructions(const PackedFunctionView &fn, std::vector<Instruction> &
             ins.jump_bit_target = static_cast<std::uint32_t>(target);
             break;
         }
+        case Opcode::kJmpT:
         case Opcode::kJmpF: {
             ins.operand_count = 1;
             if (!ReadOperand(reader, fn.local_var_bit_count, ins.operands[0])) {
-                return fail("bad JMPF operand");
+                return fail("bad conditional jump operand");
             }
             std::uint64_t target = 0;
             if (!reader.read_bits(fn.jump_target_bit_count, target)) {
-                return fail("truncated JMPF target");
+                return fail("truncated conditional jump target");
             }
             ins.jump_bit_target = static_cast<std::uint32_t>(target);
             break;
@@ -237,7 +292,8 @@ bool DecodeInstructions(const PackedFunctionView &fn, std::vector<Instruction> &
 
     for (std::size_t idx = 0; idx < out.size(); ++idx) {
         auto &ins = out[idx];
-        if (ins.opcode != Opcode::kJmp && ins.opcode != Opcode::kJmpF) {
+        if (ins.opcode != Opcode::kJmp && ins.opcode != Opcode::kJmpT &&
+            ins.opcode != Opcode::kJmpF) {
             continue;
         }
         bool matched = false;
@@ -287,6 +343,14 @@ void AppendSleb128(std::vector<std::uint8_t> &buf, std::int32_t value) {
     }
 }
 
+void AppendF32Const(std::vector<std::uint8_t> &buf, std::uint32_t bits) {
+    buf.push_back(0x43); // f32.const
+    buf.push_back(static_cast<std::uint8_t>(bits & 0xFFU));
+    buf.push_back(static_cast<std::uint8_t>((bits >> 8U) & 0xFFU));
+    buf.push_back(static_cast<std::uint8_t>((bits >> 16U) & 0xFFU));
+    buf.push_back(static_cast<std::uint8_t>((bits >> 24U) & 0xFFU));
+}
+
 void AppendSection(std::vector<std::uint8_t> &wasm, std::uint8_t id,
                    const std::vector<std::uint8_t> &payload) {
     wasm.push_back(id);
@@ -295,28 +359,84 @@ void AppendSection(std::vector<std::uint8_t> &wasm, std::uint8_t id,
 }
 
 void EmitRead(std::vector<std::uint8_t> &body, const Operand &op) {
-    if (op.kind == ArgKind::kInt) {
+    switch (op.kind) {
+    case ArgKind::kInt:
         body.push_back(0x41); // i32.const
         AppendSleb128(body, op.int_value);
-    } else {
+        break;
+    case ArgKind::kFloat:
+        AppendF32Const(body, op.float_bits);
+        break;
+    case ArgKind::kBool:
+        body.push_back(0x41); // i32.const
+        AppendSleb128(body, op.bool_value ? 1 : 0);
+        break;
+    case ArgKind::kLocal:
         body.push_back(0x20); // local.get
         AppendUleb128(body, op.local_index);
+        break;
+    default:
+        break;
     }
+}
+
+bool CheckTypedRead(const Operand &op, std::uint64_t expected_type,
+                    std::span<const std::uint64_t> var_raw_types,
+                    const std::vector<bool> &initialized) {
+    if (op.kind == ArgKind::kInt) {
+        return expected_type == kRawTypeInt;
+    }
+    if (op.kind == ArgKind::kFloat) {
+        return expected_type == kRawTypeFloat;
+    }
+    if (op.kind == ArgKind::kBool) {
+        return expected_type == kRawTypeBool;
+    }
+    return op.kind == ArgKind::kLocal && op.local_index < var_raw_types.size() &&
+           var_raw_types[op.local_index] == expected_type && initialized[op.local_index];
+}
+
+std::optional<std::uint64_t> GetOperandType(const Operand &op,
+                                            std::span<const std::uint64_t> var_raw_types,
+                                            const std::vector<bool> &initialized) {
+    switch (op.kind) {
+    case ArgKind::kInt:
+        return kRawTypeInt;
+    case ArgKind::kFloat:
+        return kRawTypeFloat;
+    case ArgKind::kBool:
+        return kRawTypeBool;
+    case ArgKind::kLocal:
+        if (op.local_index < var_raw_types.size() && initialized[op.local_index]) {
+            return var_raw_types[op.local_index];
+        }
+        return std::nullopt;
+    default:
+        return std::nullopt;
+    }
+}
+
+bool EmitConditionAsI32(std::vector<std::uint8_t> &body, const Operand &cond,
+                        std::span<const std::uint64_t> var_raw_types,
+                        const std::vector<bool> &initialized) {
+    const auto type = GetOperandType(cond, var_raw_types, initialized);
+    if (!type.has_value()) {
+        return false;
+    }
+    EmitRead(body, cond);
+    if (*type == kRawTypeFloat) {
+        AppendF32Const(body, std::bit_cast<std::uint32_t>(0.0f));
+        body.push_back(0x5C); // f32.ne
+    }
+    return true;
 }
 
 bool EmitInstruction(std::vector<std::uint8_t> &body, const Instruction &ins,
                      std::span<const std::uint64_t> var_raw_types, std::vector<bool> &initialized) {
     const auto local_count = static_cast<std::uint32_t>(var_raw_types.size());
-    auto check_int_read = [&](const Operand &op) -> bool {
-        if (op.kind == ArgKind::kInt) {
-            return true;
-        }
+    auto check_write = [&](const Operand &op, std::uint64_t expected_type) -> bool {
         return op.kind == ArgKind::kLocal && op.local_index < local_count &&
-               var_raw_types[op.local_index] == kRawTypeInt && initialized[op.local_index];
-    };
-    auto check_int_write = [&](const Operand &op) -> bool {
-        return op.kind == ArgKind::kLocal && op.local_index < local_count &&
-               var_raw_types[op.local_index] == kRawTypeInt;
+               var_raw_types[op.local_index] == expected_type;
     };
     auto check_cmp_write = [&](const Operand &op) -> bool {
         return op.kind == ArgKind::kLocal && op.local_index < local_count &&
@@ -328,8 +448,9 @@ bool EmitInstruction(std::vector<std::uint8_t> &body, const Instruction &ins,
     case Opcode::kIadd:
     case Opcode::kIsub:
     case Opcode::kImul: {
-        if (!check_int_write(ins.operands[0]) || !check_int_read(ins.operands[1]) ||
-            !check_int_read(ins.operands[2])) {
+        if (!check_write(ins.operands[0], kRawTypeInt) ||
+            !CheckTypedRead(ins.operands[1], kRawTypeInt, var_raw_types, initialized) ||
+            !CheckTypedRead(ins.operands[2], kRawTypeInt, var_raw_types, initialized)) {
             return false;
         }
         EmitRead(body, ins.operands[1]);
@@ -352,28 +473,85 @@ bool EmitInstruction(std::vector<std::uint8_t> &body, const Instruction &ins,
         initialized[ins.operands[0].local_index] = true;
         return true;
     }
-    case Opcode::kCmpLt:
-    case Opcode::kCmpLte:
-    case Opcode::kCmpGt:
-    case Opcode::kCmpGte: {
-        if (!check_cmp_write(ins.operands[0]) || !check_int_read(ins.operands[1]) ||
-            !check_int_read(ins.operands[2])) {
+    case Opcode::kIdiv: {
+        if (!check_write(ins.operands[0], kRawTypeInt) ||
+            !CheckTypedRead(ins.operands[1], kRawTypeInt, var_raw_types, initialized) ||
+            !CheckTypedRead(ins.operands[2], kRawTypeInt, var_raw_types, initialized)) {
+            return false;
+        }
+        // Guard against division by zero (skip store, matching OpenPapyrus) and INT32_MIN / -1.
+        EmitRead(body, ins.operands[2]);
+        body.push_back(0x04); // if (right != 0)
+        body.push_back(0x40);
+
+        EmitRead(body, ins.operands[1]);
+        body.push_back(0x41);
+        AppendSleb128(body, std::numeric_limits<std::int32_t>::min());
+        body.push_back(0x46); // i32.eq
+
+        EmitRead(body, ins.operands[2]);
+        body.push_back(0x41);
+        AppendSleb128(body, -1);
+        body.push_back(0x46); // i32.eq
+
+        body.push_back(0x71); // i32.and
+        body.push_back(0x04); // if (left == INT32_MIN && right == -1)
+        body.push_back(0x40);
+        body.push_back(0x41);
+        AppendSleb128(body, std::numeric_limits<std::int32_t>::min());
+        body.push_back(0x21); // local.set
+        AppendUleb128(body, ins.operands[0].local_index);
+        body.push_back(0x05); // else
+        EmitRead(body, ins.operands[1]);
+        EmitRead(body, ins.operands[2]);
+        body.push_back(0x6D); // i32.div_s
+        body.push_back(0x21); // local.set
+        AppendUleb128(body, ins.operands[0].local_index);
+        body.push_back(0x0B); // end inner if
+
+        body.push_back(0x0B); // end outer if
+        initialized[ins.operands[0].local_index] = true;
+        return true;
+    }
+    case Opcode::kImod: {
+        if (!check_write(ins.operands[0], kRawTypeInt) ||
+            !CheckTypedRead(ins.operands[1], kRawTypeInt, var_raw_types, initialized) ||
+            !CheckTypedRead(ins.operands[2], kRawTypeInt, var_raw_types, initialized)) {
+            return false;
+        }
+        // Guard against division by zero; WASM i32.rem_s(INT32_MIN, -1) evaluates to 0 without
+        // trapping.
+        EmitRead(body, ins.operands[2]);
+        body.push_back(0x04); // if (right != 0)
+        body.push_back(0x40);
+        EmitRead(body, ins.operands[1]);
+        EmitRead(body, ins.operands[2]);
+        body.push_back(0x6F); // i32.rem_s
+        body.push_back(0x21); // local.set
+        AppendUleb128(body, ins.operands[0].local_index);
+        body.push_back(0x0B); // end if
+        initialized[ins.operands[0].local_index] = true;
+        return true;
+    }
+    case Opcode::kFadd:
+    case Opcode::kFsub:
+    case Opcode::kFmul: {
+        if (!check_write(ins.operands[0], kRawTypeFloat) ||
+            !CheckTypedRead(ins.operands[1], kRawTypeFloat, var_raw_types, initialized) ||
+            !CheckTypedRead(ins.operands[2], kRawTypeFloat, var_raw_types, initialized)) {
             return false;
         }
         EmitRead(body, ins.operands[1]);
         EmitRead(body, ins.operands[2]);
         switch (ins.opcode) {
-        case Opcode::kCmpLt:
-            body.push_back(0x48);
+        case Opcode::kFadd:
+            body.push_back(0x92); // f32.add
             break;
-        case Opcode::kCmpLte:
-            body.push_back(0x4C);
+        case Opcode::kFsub:
+            body.push_back(0x93); // f32.sub
             break;
-        case Opcode::kCmpGt:
-            body.push_back(0x4A);
-            break;
-        case Opcode::kCmpGte:
-            body.push_back(0x4E);
+        case Opcode::kFmul:
+            body.push_back(0x94); // f32.mul
             break;
         default:
             return false;
@@ -383,8 +561,136 @@ bool EmitInstruction(std::vector<std::uint8_t> &body, const Instruction &ins,
         initialized[ins.operands[0].local_index] = true;
         return true;
     }
+    case Opcode::kFdiv: {
+        if (!check_write(ins.operands[0], kRawTypeFloat) ||
+            !CheckTypedRead(ins.operands[1], kRawTypeFloat, var_raw_types, initialized) ||
+            !CheckTypedRead(ins.operands[2], kRawTypeFloat, var_raw_types, initialized)) {
+            return false;
+        }
+        // Match OpenPapyrus: skip store when !(fabs(right) >= FLOAT_MINIMUM).
+        EmitRead(body, ins.operands[2]);
+        body.push_back(0x8B); // f32.abs
+        AppendF32Const(body, std::bit_cast<std::uint32_t>(kPapyrusFloatMinimum));
+        body.push_back(0x60); // f32.ge
+        body.push_back(0x04); // if
+        body.push_back(0x40);
+        EmitRead(body, ins.operands[1]);
+        EmitRead(body, ins.operands[2]);
+        body.push_back(0x95); // f32.div
+        body.push_back(0x21); // local.set
+        AppendUleb128(body, ins.operands[0].local_index);
+        body.push_back(0x0B); // end if
+        initialized[ins.operands[0].local_index] = true;
+        return true;
+    }
+    case Opcode::kNot: {
+        if (!check_cmp_write(ins.operands[0])) {
+            return false;
+        }
+        const auto src_type = GetOperandType(ins.operands[1], var_raw_types, initialized);
+        if (!src_type.has_value()) {
+            return false;
+        }
+        EmitRead(body, ins.operands[1]);
+        if (*src_type == kRawTypeFloat) {
+            AppendF32Const(body, std::bit_cast<std::uint32_t>(0.0f));
+            body.push_back(0x5B); // f32.eq (0.0f / -0.0f -> 1, non-zero / NaN -> 0)
+        } else {
+            body.push_back(0x45); // i32.eqz
+        }
+        body.push_back(0x21); // local.set
+        AppendUleb128(body, ins.operands[0].local_index);
+        initialized[ins.operands[0].local_index] = true;
+        return true;
+    }
+    case Opcode::kCmpEq: {
+        if (!check_cmp_write(ins.operands[0])) {
+            return false;
+        }
+        const auto left_type = GetOperandType(ins.operands[1], var_raw_types, initialized);
+        const auto right_type = GetOperandType(ins.operands[2], var_raw_types, initialized);
+        if (!left_type.has_value() || !right_type.has_value() || *left_type != *right_type) {
+            return false;
+        }
+        EmitRead(body, ins.operands[1]);
+        EmitRead(body, ins.operands[2]);
+        if (*left_type == kRawTypeFloat) {
+            // OpenPapyrus CompareVariables: fabs(left - right) <= FLOAT_MINIMUM.
+            body.push_back(0x93); // f32.sub
+            body.push_back(0x8B); // f32.abs
+            AppendF32Const(body, std::bit_cast<std::uint32_t>(kPapyrusFloatMinimum));
+            body.push_back(0x5F); // f32.le
+        } else {
+            body.push_back(0x46); // i32.eq
+        }
+        body.push_back(0x21); // local.set
+        AppendUleb128(body, ins.operands[0].local_index);
+        initialized[ins.operands[0].local_index] = true;
+        return true;
+    }
+    case Opcode::kCmpLt:
+    case Opcode::kCmpLte:
+    case Opcode::kCmpGt:
+    case Opcode::kCmpGte: {
+        if (!check_cmp_write(ins.operands[0])) {
+            return false;
+        }
+        const auto left_type = GetOperandType(ins.operands[1], var_raw_types, initialized);
+        const auto right_type = GetOperandType(ins.operands[2], var_raw_types, initialized);
+        if (!left_type.has_value() || !right_type.has_value() || *left_type != *right_type ||
+            *left_type == kRawTypeBool) {
+            return false;
+        }
+        EmitRead(body, ins.operands[1]);
+        EmitRead(body, ins.operands[2]);
+        if (*left_type == kRawTypeFloat) {
+            body.push_back(0x93); // f32.sub
+            switch (ins.opcode) {
+            case Opcode::kCmpLt:
+                AppendF32Const(body, std::bit_cast<std::uint32_t>(-kPapyrusFloatMinimum));
+                body.push_back(0x5D); // f32.lt
+                break;
+            case Opcode::kCmpLte:
+                AppendF32Const(body, std::bit_cast<std::uint32_t>(kPapyrusFloatMinimum));
+                body.push_back(0x5F); // f32.le
+                break;
+            case Opcode::kCmpGt:
+                AppendF32Const(body, std::bit_cast<std::uint32_t>(kPapyrusFloatMinimum));
+                body.push_back(0x5E); // f32.gt
+                break;
+            case Opcode::kCmpGte:
+                AppendF32Const(body, std::bit_cast<std::uint32_t>(-kPapyrusFloatMinimum));
+                body.push_back(0x60); // f32.ge
+                break;
+            default:
+                return false;
+            }
+        } else {
+            switch (ins.opcode) {
+            case Opcode::kCmpLt:
+                body.push_back(0x48);
+                break;
+            case Opcode::kCmpLte:
+                body.push_back(0x4C);
+                break;
+            case Opcode::kCmpGt:
+                body.push_back(0x4A);
+                break;
+            case Opcode::kCmpGte:
+                body.push_back(0x4E);
+                break;
+            default:
+                return false;
+            }
+        }
+        body.push_back(0x21); // local.set
+        AppendUleb128(body, ins.operands[0].local_index);
+        initialized[ins.operands[0].local_index] = true;
+        return true;
+    }
     case Opcode::kIneg: {
-        if (!check_int_write(ins.operands[0]) || !check_int_read(ins.operands[1])) {
+        if (!check_write(ins.operands[0], kRawTypeInt) ||
+            !CheckTypedRead(ins.operands[1], kRawTypeInt, var_raw_types, initialized)) {
             return false;
         }
         body.push_back(0x41); // i32.const 0
@@ -396,22 +702,24 @@ bool EmitInstruction(std::vector<std::uint8_t> &body, const Instruction &ins,
         initialized[ins.operands[0].local_index] = true;
         return true;
     }
+    case Opcode::kFneg: {
+        if (!check_write(ins.operands[0], kRawTypeFloat) ||
+            !CheckTypedRead(ins.operands[1], kRawTypeFloat, var_raw_types, initialized)) {
+            return false;
+        }
+        EmitRead(body, ins.operands[1]);
+        body.push_back(0x8C); // f32.neg
+        body.push_back(0x21); // local.set
+        AppendUleb128(body, ins.operands[0].local_index);
+        initialized[ins.operands[0].local_index] = true;
+        return true;
+    }
     case Opcode::kAssign: {
         if (ins.operands[0].kind != ArgKind::kLocal || ins.operands[0].local_index >= local_count) {
             return false;
         }
         const std::uint64_t dst_type = var_raw_types[ins.operands[0].local_index];
-        if (ins.operands[1].kind == ArgKind::kInt) {
-            if (dst_type != kRawTypeInt) {
-                return false;
-            }
-        } else if (ins.operands[1].kind == ArgKind::kLocal &&
-                   ins.operands[1].local_index < local_count &&
-                   initialized[ins.operands[1].local_index]) {
-            if (var_raw_types[ins.operands[1].local_index] != dst_type) {
-                return false;
-            }
-        } else {
+        if (!CheckTypedRead(ins.operands[1], dst_type, var_raw_types, initialized)) {
             return false;
         }
         EmitRead(body, ins.operands[1]);
@@ -425,6 +733,27 @@ bool EmitInstruction(std::vector<std::uint8_t> &body, const Instruction &ins,
     }
 }
 
+struct LoopInfo {
+    std::uint32_t start{0};
+    std::uint32_t back{0};
+    std::uint32_t exit_cond{0};
+};
+
+struct ControlFrame {
+    enum class Kind {
+        kLoop,
+        kIf,
+    };
+
+    Kind kind{Kind::kIf};
+    std::uint32_t end_index{0}; // For kLoop: loop_back; for kIf: end/else target index.
+    std::uint32_t loop_start{0};
+    std::uint32_t loop_exit_cond{0};
+    bool in_else{false};
+    std::vector<bool> before_init;
+    std::vector<bool> then_end_init;
+};
+
 } // namespace
 
 std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFunctionView &fn,
@@ -436,13 +765,14 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
         return std::nullopt;
     };
 
-    if (fn.param_count != 1 || fn.var_raw_types.empty() || fn.var_raw_types[0] != kRawTypeInt) {
-        return fail("bad param_count or non-int param");
+    if (fn.var_raw_types.size() > 256 || fn.param_count > fn.var_raw_types.size() ||
+        !IsSupportedScalarType(fn.return_raw_type)) {
+        return fail("unsupported signature or variable count");
     }
 
-    for (std::size_t i = 1; i < fn.var_raw_types.size(); ++i) {
-        if (fn.var_raw_types[i] != kRawTypeInt && fn.var_raw_types[i] != kRawTypeBool) {
-            return fail("unsupported local type");
+    for (std::size_t i = 0; i < fn.var_raw_types.size(); ++i) {
+        if (!IsSupportedScalarType(fn.var_raw_types[i])) {
+            return fail("unsupported parameter or local type");
         }
     }
 
@@ -455,86 +785,174 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
         return fail("last instruction is not RETURN");
     }
 
-    // Check structured loop shape: at most one backward JMP paired with a matching JMPF exit.
-    std::optional<std::pair<std::uint32_t, std::uint32_t>> loop_range;
-    for (std::uint32_t idx = 0; idx < insns.size(); ++idx) {
+    const auto insn_count = static_cast<std::uint32_t>(insns.size());
+    std::vector<LoopInfo> loops;
+    std::vector<bool> is_loop_exit_cond(insn_count, false);
+
+    for (std::uint32_t idx = 0; idx < insn_count; ++idx) {
         const auto &ins = insns[idx];
-        if (ins.opcode == Opcode::kJmp) {
-            if (ins.jump_index > idx || loop_range.has_value()) {
-                return fail("non-loop or multiple JMP");
-            }
-            loop_range = {ins.jump_index, idx};
-        }
-    }
-
-    std::optional<std::uint32_t> loop_exit_cond_idx;
-    if (loop_range.has_value()) {
-        const auto [loop_start, loop_back] = *loop_range;
-        const std::uint32_t exit_target = loop_back + 1;
-        for (std::uint32_t idx = loop_start; idx < loop_back; ++idx) {
-            if (insns[idx].opcode == Opcode::kJmpF) {
-                if (insns[idx].jump_index != exit_target || loop_exit_cond_idx.has_value()) {
-                    return fail("JMPF target mismatch");
-                }
-                loop_exit_cond_idx = idx;
-            }
-        }
-        if (!loop_exit_cond_idx.has_value()) {
-            return fail("missing JMPF exit");
-        }
-    }
-
-    for (std::uint32_t idx = 0; idx < insns.size(); ++idx) {
-        if (insns[idx].opcode == Opcode::kJmpF &&
-            (!loop_exit_cond_idx.has_value() || *loop_exit_cond_idx != idx)) {
-            return fail("extra JMPF outside loop");
-        }
-        if (insns[idx].opcode == Opcode::kReturn && idx + 1 != insns.size()) {
+        if (ins.opcode == Opcode::kReturn && idx + 1 != insn_count) {
             return fail("early RETURN");
+        }
+        if ((ins.opcode == Opcode::kJmpT || ins.opcode == Opcode::kJmpF) && ins.jump_index <= idx) {
+            return fail("backward conditional jump");
+        }
+        if (ins.opcode == Opcode::kJmp && ins.jump_index <= idx) {
+            if (ins.jump_index == idx) {
+                return fail("self-loop JMP");
+            }
+            loops.push_back(LoopInfo{ins.jump_index, idx, 0});
+        }
+    }
+
+    // Sort loops by start ascending, then back descending (outermost first).
+    std::sort(loops.begin(), loops.end(), [](const LoopInfo &a, const LoopInfo &b) {
+        if (a.start != b.start) {
+            return a.start < b.start;
+        }
+        return a.back > b.back;
+    });
+
+    // Validate loop nesting and match each loop's exit conditional branch.
+    for (std::size_t i = 0; i < loops.size(); ++i) {
+        for (std::size_t j = i + 1; j < loops.size(); ++j) {
+            const bool disjoint = loops[i].back < loops[j].start;
+            const bool nested = loops[j].back < loops[i].back;
+            if (!disjoint && !nested) {
+                return fail("overlapping loops");
+            }
+        }
+    }
+
+    // Match innermost loops first so inner exit branches are claimed before outer loops.
+    for (std::size_t i = loops.size(); i > 0; --i) {
+        auto &loop = loops[i - 1];
+        const std::uint32_t exit_target = loop.back + 1;
+        bool found = false;
+        for (std::uint32_t idx = loop.start; idx < loop.back; ++idx) {
+            if ((insns[idx].opcode == Opcode::kJmpF || insns[idx].opcode == Opcode::kJmpT) &&
+                !is_loop_exit_cond[idx] && insns[idx].jump_index == exit_target) {
+                if (found) {
+                    return fail("multiple loop exit branches");
+                }
+                loop.exit_cond = idx;
+                is_loop_exit_cond[idx] = true;
+                found = true;
+            }
+        }
+        if (!found) {
+            return fail("missing loop exit branch");
         }
     }
 
     const auto local_count = static_cast<std::uint32_t>(fn.var_raw_types.size());
     std::vector<bool> initialized(local_count, false);
-    initialized[0] = true; // Single i32 parameter.
-
-    std::vector<std::uint8_t> body;
-    const std::uint32_t extra_locals = local_count - 1;
-    if (extra_locals > 0) {
-        AppendUleb128(body, 1); // 1 local declaration group
-        AppendUleb128(body, extra_locals);
-        body.push_back(0x7F); // i32
-    } else {
-        AppendUleb128(body, 0); // 0 local declaration groups
+    for (std::uint16_t i = 0; i < fn.param_count; ++i) {
+        initialized[i] = true;
     }
 
-    for (std::uint32_t idx = 0; idx + 1 < insns.size(); ++idx) {
-        if (loop_range.has_value() && idx == loop_range->first) {
+    std::vector<std::uint8_t> body;
+    std::vector<std::pair<std::uint32_t, std::uint8_t>> local_groups;
+    for (std::uint32_t i = fn.param_count; i < local_count; ++i) {
+        const std::uint8_t vt = WasmValType(fn.var_raw_types[i]);
+        if (!local_groups.empty() && local_groups.back().second == vt) {
+            ++local_groups.back().first;
+        } else {
+            local_groups.emplace_back(1, vt);
+        }
+    }
+    AppendUleb128(body, static_cast<std::uint32_t>(local_groups.size()));
+    for (const auto &[count, vt] : local_groups) {
+        AppendUleb128(body, count);
+        body.push_back(vt);
+    }
+
+    std::vector<ControlFrame> control_stack;
+    std::size_t next_loop_idx = 0;
+
+    auto max_nested_target = [&]() -> std::uint32_t {
+        if (control_stack.empty()) {
+            return insn_count;
+        }
+        return control_stack.back().end_index;
+    };
+
+    auto close_ended_ifs = [&](std::uint32_t target_idx) {
+        while (!control_stack.empty() && control_stack.back().kind == ControlFrame::Kind::kIf &&
+               control_stack.back().end_index == target_idx) {
+            auto frame = std::move(control_stack.back());
+            control_stack.pop_back();
+            body.push_back(0x0B); // end if
+            if (frame.in_else) {
+                for (std::uint32_t v = 0; v < local_count; ++v) {
+                    initialized[v] = frame.then_end_init[v] && initialized[v];
+                }
+            } else {
+                initialized = std::move(frame.before_init);
+            }
+        }
+    };
+
+    for (std::uint32_t idx = 0; idx + 1 < insn_count; ++idx) {
+        close_ended_ifs(idx);
+
+        // Open any LoopFrames starting at idx.
+        while (next_loop_idx < loops.size() && loops[next_loop_idx].start == idx) {
+            const auto &loop = loops[next_loop_idx];
+            if (loop.back > max_nested_target()) {
+                return fail("loop crosses enclosing branch");
+            }
             body.push_back(0x02); // block
             body.push_back(0x40); // void
             body.push_back(0x03); // loop
             body.push_back(0x40); // void
+            ControlFrame frame{};
+            frame.kind = ControlFrame::Kind::kLoop;
+            frame.end_index = loop.back;
+            frame.loop_start = loop.start;
+            frame.loop_exit_cond = loop.exit_cond;
+            control_stack.push_back(std::move(frame));
+            ++next_loop_idx;
         }
 
-        if (loop_exit_cond_idx.has_value() && idx == *loop_exit_cond_idx) {
-            const Operand &cond = insns[idx].operands[0];
-            if (cond.kind == ArgKind::kInt) {
-                body.push_back(0x41);
-                AppendSleb128(body, cond.int_value);
-            } else if (cond.kind == ArgKind::kLocal && cond.local_index < local_count &&
-                       initialized[cond.local_index]) {
-                body.push_back(0x20);
-                AppendUleb128(body, cond.local_index);
-            } else {
-                return std::nullopt;
+        const auto &ins = insns[idx];
+
+        // Loop exit conditional branch.
+        if (is_loop_exit_cond[idx]) {
+            // Find the enclosing loop whose exit_cond == idx.
+            std::uint32_t depth = 0;
+            bool matched_loop = false;
+            for (std::size_t k = control_stack.size(); k > 0; --k) {
+                auto &frame = control_stack[k - 1];
+                if (frame.kind == ControlFrame::Kind::kLoop && frame.loop_exit_cond == idx) {
+                    frame.before_init = initialized;
+                    matched_loop = true;
+                    break;
+                }
+                depth += (frame.kind == ControlFrame::Kind::kLoop) ? 2U : 1U;
             }
-            body.push_back(0x45); // i32.eqz
-            body.push_back(0x0D); // br_if 1 (exit block)
-            AppendUleb128(body, 1);
+            if (!matched_loop) {
+                return fail("unmatched loop exit branch");
+            }
+            if (!EmitConditionAsI32(body, ins.operands[0], fn.var_raw_types, initialized)) {
+                return fail("invalid loop condition operand");
+            }
+            if (ins.opcode == Opcode::kJmpF) {
+                body.push_back(0x45); // i32.eqz
+            }
+            body.push_back(0x0D); // br_if (loop block is at depth + 1)
+            AppendUleb128(body, depth + 1);
             continue;
         }
 
-        if (loop_range.has_value() && idx == loop_range->second) {
+        // Loop back-edge JMP.
+        if (ins.opcode == Opcode::kJmp && ins.jump_index < idx) {
+            if (control_stack.empty() || control_stack.back().kind != ControlFrame::Kind::kLoop ||
+                control_stack.back().end_index != idx) {
+                return fail("unstructured loop back edge");
+            }
+            initialized = std::move(control_stack.back().before_init);
+            control_stack.pop_back();
             body.push_back(0x0C); // br 0 (continue loop)
             AppendUleb128(body, 0);
             body.push_back(0x0B); // end loop
@@ -542,28 +960,88 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
             continue;
         }
 
-        if (!EmitInstruction(body, insns[idx], fn.var_raw_types, initialized)) {
+        // Forward JMPT / JMPF (structured if).
+        if (ins.opcode == Opcode::kJmpT || ins.opcode == Opcode::kJmpF) {
+            const std::uint32_t target = ins.jump_index;
+            if (target > max_nested_target()) {
+                return fail("non-nested forward branch");
+            }
+            if (!EmitConditionAsI32(body, ins.operands[0], fn.var_raw_types, initialized)) {
+                return fail("invalid branch condition operand");
+            }
+            if (target == idx + 1) {
+                body.push_back(0x1A); // drop degenerate condition
+                continue;
+            }
+            if (ins.opcode == Opcode::kJmpT) {
+                body.push_back(0x45); // i32.eqz (enter `if` when false)
+            }
+            body.push_back(0x04); // if
+            body.push_back(0x40); // void
+            ControlFrame frame{};
+            frame.kind = ControlFrame::Kind::kIf;
+            frame.end_index = target;
+            frame.in_else = false;
+            frame.before_init = initialized;
+            control_stack.push_back(std::move(frame));
+            continue;
+        }
+
+        // Forward JMP (must be the `else` jump at the end of a `then` block).
+        if (ins.opcode == Opcode::kJmp) {
+            const std::uint32_t target = ins.jump_index;
+            if (control_stack.empty() || control_stack.back().kind != ControlFrame::Kind::kIf ||
+                control_stack.back().in_else || control_stack.back().end_index != idx + 1) {
+                return fail("unstructured forward JMP");
+            }
+            std::uint32_t parent_limit = insn_count;
+            if (control_stack.size() >= 2) {
+                parent_limit = control_stack[control_stack.size() - 2].end_index;
+            }
+            if (target > parent_limit) {
+                return fail("non-nested else branch");
+            }
+            auto &top = control_stack.back();
+            body.push_back(0x05); // else
+            top.in_else = true;
+            top.then_end_init = std::move(initialized);
+            initialized = top.before_init;
+            top.end_index = target;
+            continue;
+        }
+
+        if (!EmitInstruction(body, ins, fn.var_raw_types, initialized)) {
             return fail("invalid instruction operands");
         }
     }
 
+    close_ended_ifs(insn_count - 1);
+
+    if (!control_stack.empty()) {
+        return fail("unclosed control flow block");
+    }
+
     const Operand &ret = insns.back().operands[0];
-    if (ret.kind == ArgKind::kInt) {
-        body.push_back(0x41);
-        AppendSleb128(body, ret.int_value);
-    } else if (ret.kind == ArgKind::kLocal && ret.local_index < local_count &&
-               fn.var_raw_types[ret.local_index] == kRawTypeInt && initialized[ret.local_index]) {
-        body.push_back(0x20);
-        AppendUleb128(body, ret.local_index);
-    } else {
+    if (!CheckTypedRead(ret, fn.return_raw_type, fn.var_raw_types, initialized)) {
         return fail("invalid RETURN operand");
     }
+    EmitRead(body, ret);
     body.push_back(0x0B); // end function
 
     std::vector<std::uint8_t> wasm = {0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00};
 
-    // Type section: (i32) -> i32
-    AppendSection(wasm, 1, {0x01, 0x60, 0x01, 0x7F, 0x01, 0x7F});
+    // Type section: (params...) -> result
+    std::vector<std::uint8_t> type_section;
+    AppendUleb128(type_section, 1);
+    type_section.push_back(0x60);
+    AppendUleb128(type_section, fn.param_count);
+    for (std::uint16_t i = 0; i < fn.param_count; ++i) {
+        type_section.push_back(WasmValType(fn.var_raw_types[i]));
+    }
+    AppendUleb128(type_section, 1);
+    type_section.push_back(WasmValType(fn.return_raw_type));
+    AppendSection(wasm, 1, type_section);
+
     // Function section: 1 func of type 0
     AppendSection(wasm, 3, {0x01, 0x00});
     // Export section: "run" -> func 0

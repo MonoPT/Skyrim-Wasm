@@ -13,11 +13,20 @@ inline constexpr std::string_view kOpenPapyrusAe110Sha256 =
     "afa89c52b2208d0269d64aedc708123ad043eb7e55555ecb03ddb40a2176dc62";
 inline constexpr std::uintptr_t kScriptFunctionCallRva = 0x63b90;
 inline constexpr std::uintptr_t kScriptFunctionVtableCallSlotRva = 0x113110;
+inline constexpr std::uintptr_t kAttemptFunctionReturnRva = 0x797e0;
+inline constexpr std::uintptr_t kLoadGameRva = 0x7e180;
+inline constexpr std::uintptr_t kDropAllRunningDataRva = 0x7e520;
+inline constexpr std::uintptr_t kVmVtableLoadGameSlotRva = 0x113418;
+inline constexpr std::uintptr_t kVmVtableDropAllRunningDataSlotRva = 0x113440;
+inline constexpr std::size_t kVmRunningStacksLockOffset = 0x9318;
 
 inline constexpr std::uint64_t kRawTypeInt = 3;
+inline constexpr std::uint64_t kRawTypeFloat = 4;
+inline constexpr std::uint64_t kRawTypeBool = 5;
 inline constexpr std::uint16_t kFunctionTypeNormal = 0;
 inline constexpr std::uint32_t kCallResultCompleted = 0;
 inline constexpr std::uint32_t kCallResultSetupForVM = 1;
+inline constexpr std::uint32_t kCallResultInProgress = 2;
 inline constexpr std::uint32_t kCallResultFailedAbort = 4;
 
 struct VariableView {
@@ -46,13 +55,16 @@ struct StackView {
     std::uint32_t frames;
     std::uint32_t pad_5c;
     const StackFrameView *top;
-    std::byte reserved_68[0x08];
+    std::uint32_t state;
+    std::uint32_t freeze_state;
     VariableView return_value;
     std::uint32_t stack_id;
 };
 
 static_assert(offsetof(StackView, frames) == 0x58);
 static_assert(offsetof(StackView, top) == 0x60);
+static_assert(offsetof(StackView, state) == 0x68);
+static_assert(offsetof(StackView, freeze_state) == 0x6c);
 static_assert(offsetof(StackView, return_value) == 0x70);
 static_assert(offsetof(StackView, stack_id) == 0x80);
 

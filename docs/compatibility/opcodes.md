@@ -1,38 +1,38 @@
 # Skyrim 3.2 instruction coverage
 
-14 December 2026 · [R22–R25 findings](../research/phase-f/README.md) · [Inspector](../../tools/pex_info.py) · [Translator](../research/phase-b/compiler.py)
+16 December 2026 · [R22–R25 findings](../research/phase-f/README.md) · [Inspector](../../tools/pex_info.py) · [Translator](../research/phase-b/compiler.py)
 
-The inspector recognizes all 36 Skyrim opcode layouts. The translator accepts twelve within a restricted function. Each row gives the number of fixed operands. Calls also have a tagged argument count and argument values. Reading an instruction does not prove execution matches Skyrim.
+The inspector recognizes all 36 Skyrim opcode layouts. The C++ translator (`src/runtime/pex_translator.cpp`) accepts 22 opcodes within an eligible scalar function (`Int`, `Float`, `Bool` parameters, locals, and return). Each row gives the number of fixed operands. Calls also have a tagged argument count and argument values. Reading an instruction does not prove execution matches Skyrim.
 
 | ID | Opcode | Fixed | Translation boundary |
 | ---: | --- | ---: | --- |
 | 0 | NOP | 0 | Excluded |
 | 1 | IADD | 3 | i32 addition |
-| 2 | FADD | 3 | Excluded, float |
+| 2 | FADD | 3 | f32 addition |
 | 3 | ISUB | 3 | i32 subtraction |
-| 4 | FSUB | 3 | Excluded, float |
+| 4 | FSUB | 3 | f32 subtraction |
 | 5 | IMUL | 3 | i32 multiplication |
-| 6 | FMUL | 3 | Excluded, float |
-| 7 | IDIV | 3 | Excluded, diagnostics and exceptional inputs |
-| 8 | FDIV | 3 | Excluded, float division |
-| 9 | IMOD | 3 | Excluded, remainder edge cases |
-| 10 | NOT | 2 | Excluded, truth conversion |
+| 6 | FMUL | 3 | f32 multiplication |
+| 7 | IDIV | 3 | Guarded i32 division (skips store on 0; wraps `INT32_MIN / -1`) |
+| 8 | FDIV | 3 | Guarded f32 division (skips store when `!(|rhs| >= 0.0001f)`) |
+| 9 | IMOD | 3 | Guarded i32 remainder (skips store on 0) |
+| 10 | NOT | 2 | Logical negation of Int, Bool, or Float truthiness |
 | 11 | INEG | 2 | Checked local i32 negation with wraparound |
-| 12 | FNEG | 2 | Excluded, float |
-| 13 | ASSIGN | 2 | Checked local assignment |
+| 12 | FNEG | 2 | f32 negation |
+| 13 | ASSIGN | 2 | Checked local assignment (`Int`, `Float`, `Bool`) |
 | 14 | CAST | 2 | Excluded, VM conversion |
-| 15 | CMP_EQ | 3 | Excluded, type-specific comparison |
-| 16 | CMP_LT | 3 | Sign of wrapping integer difference |
-| 17 | CMP_LTE | 3 | Wrapping integer difference ≤ 0 |
-| 18 | CMP_GT | 3 | Wrapping integer difference > 0 |
-| 19 | CMP_GTE | 3 | Wrapping integer difference ≥ 0 |
-| 20 | JMP | 1 | One validated loop back edge |
-| 21 | JMPT | 2 | Excluded |
-| 22 | JMPF | 2 | Matching loop exit |
+| 15 | CMP_EQ | 3 | `Int`/`Bool` equality and `Float` equality within `0.0001f` |
+| 16 | CMP_LT | 3 | `Int` signed `<` and `Float` `< -0.0001f` difference |
+| 17 | CMP_LTE | 3 | `Int` signed `<=` and `Float` `<= 0.0001f` difference |
+| 18 | CMP_GT | 3 | `Int` signed `>` and `Float` `> 0.0001f` difference |
+| 19 | CMP_GTE | 3 | `Int` signed `>=` and `Float` `>= -0.0001f` difference |
+| 20 | JMP | 1 | Validated loop back edges and structured `else` jumps |
+| 21 | JMPT | 2 | Structured forward `if` branches and loop exits |
+| 22 | JMPF | 2 | Structured forward `if` branches and loop exits |
 | 23 | CALLMETHOD | 3 | Excluded, virtual dispatch |
 | 24 | CALLPARENT | 2 | Excluded, parent lookup |
 | 25 | CALLSTATIC | 3 | Excluded, static dispatch |
-| 26 | RETURN | 1 | Final integer return |
+| 26 | RETURN | 1 | Final scalar (`Int`, `Float`, `Bool`) return |
 | 27 | STRCAT | 3 | Excluded, string ownership |
 | 28 | PROPGET | 3 | Excluded, getter |
 | 29 | PROPSET | 3 | Excluded, setter |
@@ -45,7 +45,9 @@ The inspector recognizes all 36 Skyrim opcode layouts. The translator accepts tw
 
 The [opcode order](https://github.com/Orvid/Caprica/blob/e4dee0860914d75e770d3f9ab374f7aba474b701/Caprica/pex/PexInstruction.h#L14-L53) and [operands](https://github.com/Orvid/Caprica/blob/e4dee0860914d75e770d3f9ab374f7aba474b701/Caprica/pex/PexFunctionBuilder.h#L30-L83) come from Caprica. Compare with the [OpenPapyrus dispatch switch](https://github.com/Nightfallstorm/OpenPapyrus/blob/15511129e1ee5c9f5b69fd88bc7057d2b25ba6e2/src/engine/BSScript/Internal/CodeTasklet.cpp#L264-L427). The source PEX indices are distinct from the VM's packed instruction positions.
 
-Only self-authored Sum and Affine are replayed. The compiler requires one global integer argument and result, supported locals, initialized reads and a validated control-flow shape. Adding a reader entry never enables translation. In-game parity for all rows remains unverified.
+Only self-authored `Probe.Sum` and `Probe.Affine` are replayed in Skyrim (`G07`). The compiler requires scalar (`Int`, `Float`, `Bool`) parameters, locals, and return type, initialized reads, and properly nested control flow (`while` loops and `if`/`else` branches). Adding a reader entry never enables translation. In-game parity for the newly added scalar opcodes (`FADD`–`FNEG`, `IDIV`, `IMOD`, `NOT`, `CMP_EQ`, `JMPT`, multi-arg signatures) remains unverified until `G08` runs in Skyrim.
+
+Note on division guards: OpenPapyrus logs a VM error and skips `StoreVariable` on `IDIV`/`IMOD` by zero and on `FDIV` when `!(std::fabs(rhs) >= 0.0001f)`. The standalone WASM translator mirrors skipping the destination write without emitting VM error logs, and guards `INT32_MIN / -1` to prevent a WebAssembly trap. Float comparisons use OpenPapyrus's `FLOAT_MINIMUM` (`0.0001f`) tolerance.
 
 The INEG model follows OpenPapyrus 1.1.0, whose handler multiplies an
 integer by -1 and whose build preset enables signed wraparound. The standalone

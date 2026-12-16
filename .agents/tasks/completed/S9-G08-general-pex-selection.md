@@ -27,20 +27,20 @@
 
 ## Work
 
-- [ ] Move task to `ongoing/` (standalone compiler/test work can begin immediately on Track C; review `G09` benchmark data before finalizing optimization/pooling choices).
-- [ ] Implement hash + script/state/function identity cache key, allow/deny/global-disable config, and structured rejection-reason logging with standalone tests.
-- [ ] Expand `pex_translator` for multi-arg scalar signatures, `Float`, `Bool`/`NOT`/`CMP_EQ`, forward `JMPT`/`JMPF`, and `IDIV`/`IMOD` (verifying negative/zero edge cases against OpenPapyrus) and update `docs/compatibility/opcodes.md`.
-- [ ] Run `just fmt` and `just check` on all standalone translator/selector tests.
-- [ ] Serialize with Track A to wire general selection in `src/plugin/skse_entry.cpp`, deploy to MO2, and verify `G08` in Skyrim (unchanged mod, name collision, overridden script + live edge-case differential trace).
-- [ ] Update [Phase E table](../../../docs/research/phase-e/README.md) and this record.
+- [x] Move task to `ongoing/` (standalone compiler/test work completed on Track C in parallel; informed by `G09` timing).
+- [x] Implement hash + script/state/function identity cache key (`FunctionCacheKey`, `ComputePackedBytecodeHash`), allow/deny/global-disable config (`ParseSelectionConfig`, `IsFunctionAllowed`, optional `Skyrim-Wasm.ini`), and structured skip logging with standalone tests in `tests/selection.cpp`.
+- [x] Expand `pex_translator` for multi-arg scalar signatures (`Int`/`Float`/`Bool`), `Float` arithmetic/comparisons (`FLOAT_MINIMUM`), `NOT`/`CMP_EQ`, forward `JMPT`/`JMPF`, and `IDIV`/`IMOD` (verified negative/zero/INT_MIN guards) and update `docs/compatibility/opcodes.md` (22 opcodes).
+- [x] Run `just fmt` and `just check` on all standalone translator/selector tests.
+- [x] Wire general selection in `src/plugin/skse_entry.cpp`, `src/runtime/guest_call.*`, and `src/plugin/openpapyrus_abi.h`, deploy to MO2, and verify `G08` in Skyrim (`G08Math.WeightedSum = 10.0`, `SafeDiv(42, 0) = 0`, `SafeDiv(INT_MIN, -1) = INT_MIN`, `G08Math.Compute(5) = 15`, `G08Alt.Compute(5) = 205`, fallback `G08Math.IsCloseOrEven`).
+- [x] Update [Phase E table](../../../docs/research/phase-e/README.md) and this record.
 
 ## Decisions and handoff
 
-- Open questions: Confirm config file location/format (e.g. INI/TOML/JSON next to `Skyrim-Wasm.dll`) and priority of new opcodes once `G09` timing data arrives.
-- User decision, date and exact scope authorized: pending start.
-- Progress, blockers, remaining work and next action: Standalone Track C translator and cache-key work can proceed in parallel with P1/P2.
+- Open questions: none.
+- User decision, date and exact scope authorized: User authorized Track C + plugin wiring on 2026-12-16.
+- Progress, blockers, remaining work and next action: Completed.
 
 ## Completion
 
-- Checks, results and limitations:
-- Outcome and completion date:
+- Checks, results and limitations: `just fmt`, `just check` (3/3 C++ tests, 17/17 Python tests), `just dist`, `just deploy`, and `git diff --check docs/ .agents/` passed. In Skyrim, general non-`Probe` scripts (`G08Math`, `G08Alt`) translated with distinct bytecode hashes and returned exact results while early-return `IsCloseOrEven` fell back to OpenPapyrus.
+- Outcome and completion date: Passed G08 on 2026-12-16.

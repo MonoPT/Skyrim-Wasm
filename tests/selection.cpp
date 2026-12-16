@@ -1,4 +1,5 @@
 #include "../src/plugin/selection.h"
+#include "../src/plugin/durable_store.h"
 #include "../src/plugin/openpapyrus_abi.h"
 
 namespace {
@@ -117,8 +118,76 @@ constexpr bool TestExtractedRejections() {
 
 static_assert(TestExtractedRejections());
 
+bool TestConfigAndCacheKey() {
+    const auto cfg = skyrim_wasm::ParseSelectionConfig(R"(
+# Global settings
+[General]
+bEnabled = 1
+bLogSkips = true
+
+[Allow]
+Probe, ModA.Compute
+
+[Deny]
+Probe.Divide
+)");
+    if (!cfg.enabled || !cfg.log_skips) {
+        return false;
+    }
+    if (!skyrim_wasm::IsFunctionAllowed(cfg, "probe", "Sum") ||
+        !skyrim_wasm::IsFunctionAllowed(cfg, "ModA", "compute")) {
+        return false;
+    }
+    if (skyrim_wasm::IsFunctionAllowed(cfg, "Probe", "divide") ||
+        skyrim_wasm::IsFunctionAllowed(cfg, "ModB", "Compute")) {
+        return false;
+    }
+
+    const auto disabled_cfg = skyrim_wasm::ParseSelectionConfig("[General]\nbEnabled = 0\n");
+    if (skyrim_wasm::IsFunctionAllowed(disabled_cfg, "Probe", "Sum")) {
+        return false;
+    }
+
+    const std::uint64_t code_a[1]{0x123456789abcdef0ULL};
+    const std::uint64_t code_b[1]{0x123456789abcdef1ULL};
+    const std::uint64_t types[2]{3, 3};
+    const auto h1 = skyrim_wasm::ComputePackedBytecodeHash(64, 8, 1, 0, code_a, types);
+    const auto h2 = skyrim_wasm::ComputePackedBytecodeHash(64, 8, 1, 0, code_b, types);
+    if (h1 == h2) {
+        return false;
+    }
+
+    skyrim_wasm::DurableTaskStore store;
+    const auto id = store.StartTask(48);
+    if (id != 1 || !store.IsReady(id)) {
+        return false;
+    }
+    auto bytes = store.Serialize();
+    skyrim_wasm::DurableTaskStore restored;
+    std::string err;
+    if (!restored.Deserialize(bytes, &err) || !restored.IsReady(id)) {
+        return false;
+    }
+    std::int32_t acc = 0;
+    if (!restored.TryConsumeForFinish(id, acc) || acc != 48 || restored.IsReady(id) ||
+        restored.TryConsumeForFinish(id, acc)) {
+        return false;
+    }
+
+    // Reject schema version mismatch and truncated record.
+    auto bad_ver = bytes;
+    bad_ver[0] = 99;
+    if (restored.Deserialize(bad_ver, &err)) {
+        return false;
+    }
+    if (restored.Deserialize(std::span<const std::uint8_t>{bytes.data(), 4}, &err)) {
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main() {
-    return 0;
+    return TestConfigAndCacheKey() ? 0 : 1;
 }

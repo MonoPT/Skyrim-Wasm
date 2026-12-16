@@ -1,8 +1,10 @@
 #include "guest_call.h"
 
 #include <chrono>
+#include <cstring>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include <wasmtime.h>
 
@@ -58,6 +60,40 @@ int32_t invokeInContext(wasmtime_context_t *context, const wasmtime_func_t &func
     }
 
     return result.of.i32;
+}
+
+wasm_trap_t *hostNativeReadCallback(void *env, wasmtime_caller_t *, const wasmtime_val_t *, size_t,
+                                    wasmtime_val_t *results, size_t nresults) {
+    const auto *callbacks = static_cast<const PreparedGuest::HostCallbacks *>(env);
+    if (callbacks == nullptr || callbacks->native_read == nullptr || nresults < 1) {
+        const char *msg = "invalid native_read callback";
+        return wasmtime_trap_new(msg, std::strlen(msg));
+    }
+    int32_t val = 0;
+    if (!callbacks->native_read(callbacks->user_data, &val)) {
+        const char *msg = "native_read cancelled or failed";
+        return wasmtime_trap_new(msg, std::strlen(msg));
+    }
+    results[0].kind = WASMTIME_I32;
+    results[0].of.i32 = val;
+    return nullptr;
+}
+
+wasm_trap_t *hostWaitMsCallback(void *env, wasmtime_caller_t *, const wasmtime_val_t *args,
+                                size_t nargs, wasmtime_val_t *results, size_t nresults) {
+    const auto *callbacks = static_cast<const PreparedGuest::HostCallbacks *>(env);
+    if (callbacks == nullptr || callbacks->wait_ms == nullptr || nargs < 1 || nresults < 1 ||
+        args[0].kind != WASMTIME_I32) {
+        const char *msg = "invalid wait_ms callback";
+        return wasmtime_trap_new(msg, std::strlen(msg));
+    }
+    if (!callbacks->wait_ms(callbacks->user_data, args[0].of.i32)) {
+        const char *msg = "wait_ms cancelled";
+        return wasmtime_trap_new(msg, std::strlen(msg));
+    }
+    results[0].kind = WASMTIME_I32;
+    results[0].of.i32 = 0;
+    return nullptr;
 }
 
 } // namespace
@@ -146,6 +182,14 @@ int32_t PreparedGuest::invoke(int32_t input) const {
 }
 
 PreparedGuest::TimedResult PreparedGuest::invokeTimed(int32_t input) const {
+    const ScalarValue arg{ScalarKind::Int, static_cast<uint32_t>(input)};
+    const auto res = invokeScalarTimed(std::span<const ScalarValue>{&arg, 1}, ScalarKind::Int);
+    return TimedResult{static_cast<int32_t>(res.value.raw_bits), res.store_ns, res.exec_ns};
+}
+
+PreparedGuest::ScalarTimedResult
+PreparedGuest::invokeScalarTimed(std::span<const ScalarValue> args,
+                                 ScalarKind expected_return) const {
     const auto t0 = std::chrono::steady_clock::now();
 
     std::unique_ptr<wasmtime_store_t, decltype(&wasmtime_store_delete)> store{
@@ -172,15 +216,96 @@ PreparedGuest::TimedResult PreparedGuest::invokeTimed(int32_t input) const {
     const wasmtime_func_t function = entry.of.func;
     wasmtime_extern_delete(&entry);
 
+    std::vector<wasmtime_val_t> wasm_args;
+    wasm_args.reserve(args.size());
+    for (const auto &arg : args) {
+        wasmtime_val_t val{};
+        if (arg.kind == ScalarKind::Float) {
+            val.kind = WASMTIME_F32;
+            std::memcpy(&val.of.f32, &arg.raw_bits, sizeof(float));
+        } else {
+            val.kind = WASMTIME_I32;
+            val.of.i32 = static_cast<int32_t>(arg.raw_bits);
+        }
+        wasm_args.push_back(val);
+    }
+
     const auto t1 = std::chrono::steady_clock::now();
-    const int32_t value = invokeInContext(context, function, input);
+    check(wasmtime_context_set_fuel(context, 5000000));
+    wasmtime_val_t result{};
+    check(wasmtime_func_call(context, &function, wasm_args.empty() ? nullptr : wasm_args.data(),
+                             wasm_args.size(), &result, 1, &trap));
+    checkTrap(trap);
     const auto t2 = std::chrono::steady_clock::now();
+
+    ScalarValue out{};
+    out.kind = expected_return;
+    if (expected_return == ScalarKind::Float) {
+        if (result.kind != WASMTIME_F32) {
+            wasmtime_val_unroot(&result);
+            throw std::runtime_error("Expected an f32 result");
+        }
+        std::memcpy(&out.raw_bits, &result.of.f32, sizeof(uint32_t));
+    } else {
+        if (result.kind != WASMTIME_I32) {
+            wasmtime_val_unroot(&result);
+            throw std::runtime_error("Expected an i32 result");
+        }
+        out.raw_bits = static_cast<uint32_t>(result.of.i32);
+    }
 
     const auto store_ns = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
     const auto exec_ns = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count());
-    return TimedResult{value, store_ns, exec_ns};
+    return ScalarTimedResult{out, store_ns, exec_ns};
+}
+
+int32_t PreparedGuest::invokeWithHost(int32_t input, const HostCallbacks &callbacks) const {
+    std::unique_ptr<wasmtime_store_t, decltype(&wasmtime_store_delete)> store{
+        wasmtime_store_new(state->engine.get(), nullptr, nullptr), wasmtime_store_delete};
+    auto *context = wasmtime_store_context(store.get());
+    wasmtime_store_limiter(store.get(), 4194304, 1024, 1, 1, 1);
+    check(wasmtime_context_set_fuel(context, 5000000));
+
+    std::unique_ptr<wasmtime_linker_t, decltype(&wasmtime_linker_delete)> linker{
+        wasmtime_linker_new(state->engine.get()), wasmtime_linker_delete};
+
+    auto *mutable_callbacks = const_cast<HostCallbacks *>(&callbacks);
+    if (callbacks.native_read != nullptr) {
+        std::unique_ptr<wasm_functype_t, decltype(&wasm_functype_delete)> ty{
+            wasm_functype_new_0_1(wasm_valtype_new_i32()), wasm_functype_delete};
+        check(wasmtime_linker_define_func(linker.get(), "env", 3, "host_native_read", 16, ty.get(),
+                                          hostNativeReadCallback, mutable_callbacks, nullptr));
+    }
+    if (callbacks.wait_ms != nullptr) {
+        std::unique_ptr<wasm_functype_t, decltype(&wasm_functype_delete)> ty{
+            wasm_functype_new_1_1(wasm_valtype_new_i32(), wasm_valtype_new_i32()),
+            wasm_functype_delete};
+        check(wasmtime_linker_define_func(linker.get(), "env", 3, "host_wait_ms", 12, ty.get(),
+                                          hostWaitMsCallback, mutable_callbacks, nullptr));
+    }
+
+    wasmtime_instance_t instance{};
+    wasm_trap_t *trap = nullptr;
+    check(
+        wasmtime_linker_instantiate(linker.get(), context, state->module.get(), &instance, &trap));
+    checkTrap(trap);
+
+    wasmtime_extern_t entry{};
+    if (!wasmtime_instance_export_get(context, &instance, "run", 3, &entry)) {
+        throw std::runtime_error("Missing export run");
+    }
+
+    if (entry.kind != WASMTIME_EXTERN_FUNC) {
+        wasmtime_extern_delete(&entry);
+        throw std::runtime_error("Expected run to be a function");
+    }
+
+    const wasmtime_func_t function = entry.of.func;
+    wasmtime_extern_delete(&entry);
+
+    return invokeInContext(context, function, input);
 }
 
 } // namespace skyrim_wasm::runtime

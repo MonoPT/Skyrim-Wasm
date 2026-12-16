@@ -30,7 +30,7 @@
 
 - Open questions: Confirm guest Rust toolchain target (`wasm32-unknown-unknown`) and host import ABI once P2/P3 complete.
 - User decision, date and exact scope authorized: pending P2/P3 and user start.
-- Progress, blockers, remaining work and next action: Blocked on P2/P3 for real host imports; crate scaffolding can be prepared alongside P3/P4.
+- Progress, blockers, remaining work and next action: `guests/rust-example/` (`Cargo.toml`, `src/lib.rs`, `.gitignore`) created and verified with `cargo check` and `rustfmt --check` on 2026-12-16. Blocked on installing the `wasm32-unknown-unknown` Rust target (`rustup target add wasm32-unknown-unknown`) before building `.wasm` and running end-to-end in Skyrim.
 
 ## Completion
 

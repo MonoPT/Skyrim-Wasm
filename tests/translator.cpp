@@ -2,16 +2,29 @@
 #include "../src/runtime/pex_translator.h"
 
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <memory>
+#include <span>
+#include <stdexcept>
+#include <string>
 #include <vector>
+
+#include <wasmtime.h>
 
 namespace {
 
 using skyrim_wasm::runtime::PackedFunctionView;
 using skyrim_wasm::runtime::PreparedGuest;
 using skyrim_wasm::runtime::TranslatePackedFunction;
+
+constexpr std::uint64_t kTypeString = 2;
+constexpr std::uint64_t kTypeInt = 3;
+constexpr std::uint64_t kTypeFloat = 4;
+constexpr std::uint64_t kTypeBool = 5;
 
 class BitWriter {
   public:
@@ -30,6 +43,20 @@ class BitWriter {
                 words_[word_idx] |= (std::uint64_t{1} << bit_off);
             }
             ++bit_pos_;
+        }
+    }
+
+    void patch_bits(std::uint32_t pos, std::uint32_t count, std::uint64_t value) {
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const std::uint32_t p = pos + i;
+            const std::uint32_t word_idx = p >> 6U;
+            const std::uint32_t bit_off = p & 63U;
+            const std::uint64_t mask = std::uint64_t{1} << bit_off;
+            if ((value & (std::uint64_t{1} << i)) != 0) {
+                words_[word_idx] |= mask;
+            } else {
+                words_[word_idx] &= ~mask;
+            }
         }
     }
 
@@ -58,6 +85,16 @@ class BitWriter {
         }
     }
 
+    void write_float(float value) {
+        write_bits(3, 4);
+        write_bits(32, std::bit_cast<std::uint32_t>(value));
+    }
+
+    void write_bool(bool value) {
+        write_bits(3, 5);
+        write_bits(1, value ? 1U : 0U);
+    }
+
     const std::uint64_t *data() const noexcept {
         return words_.data();
     }
@@ -66,6 +103,72 @@ class BitWriter {
     std::vector<std::uint64_t> words_;
     std::uint32_t bit_pos_{0};
 };
+
+wasmtime_val_t InvokeWasm(std::span<const std::uint8_t> module_bytes,
+                          std::span<const wasmtime_val_t> args) {
+    std::unique_ptr<wasm_engine_t, decltype(&wasm_engine_delete)> engine{wasm_engine_new(),
+                                                                         wasm_engine_delete};
+    wasmtime_module_t *raw_module = nullptr;
+    if (auto *err = wasmtime_module_new(engine.get(), module_bytes.data(), module_bytes.size(),
+                                        &raw_module)) {
+        wasm_name_t msg;
+        wasmtime_error_message(err, &msg);
+        std::string detail(msg.data, msg.size);
+        wasm_name_delete(&msg);
+        wasmtime_error_delete(err);
+        throw std::runtime_error("wasmtime_module_new failed: " + detail);
+    }
+    std::unique_ptr<wasmtime_module_t, decltype(&wasmtime_module_delete)> module{
+        raw_module, wasmtime_module_delete};
+
+    std::unique_ptr<wasmtime_store_t, decltype(&wasmtime_store_delete)> store{
+        wasmtime_store_new(engine.get(), nullptr, nullptr), wasmtime_store_delete};
+    auto *ctx = wasmtime_store_context(store.get());
+
+    wasmtime_instance_t instance{};
+    wasm_trap_t *trap = nullptr;
+    if (auto *err = wasmtime_instance_new(ctx, module.get(), nullptr, 0, &instance, &trap)) {
+        wasmtime_error_delete(err);
+        throw std::runtime_error("wasmtime_instance_new failed");
+    }
+    if (trap != nullptr) {
+        wasm_trap_delete(trap);
+        throw std::runtime_error("wasmtime_instance_new trapped");
+    }
+
+    wasmtime_extern_t entry{};
+    if (!wasmtime_instance_export_get(ctx, &instance, "run", 3, &entry) ||
+        entry.kind != WASMTIME_EXTERN_FUNC) {
+        throw std::runtime_error("missing run export");
+    }
+    const wasmtime_func_t func = entry.of.func;
+    wasmtime_extern_delete(&entry);
+
+    wasmtime_val_t result{};
+    if (auto *err = wasmtime_func_call(ctx, &func, args.data(), args.size(), &result, 1, &trap)) {
+        wasmtime_error_delete(err);
+        throw std::runtime_error("wasmtime_func_call failed");
+    }
+    if (trap != nullptr) {
+        wasm_trap_delete(trap);
+        throw std::runtime_error("wasmtime_func_call trapped");
+    }
+    return result;
+}
+
+wasmtime_val_t I32Val(std::int32_t v) {
+    wasmtime_val_t val{};
+    val.kind = WASMTIME_I32;
+    val.of.i32 = v;
+    return val;
+}
+
+wasmtime_val_t F32Val(float v) {
+    wasmtime_val_t val{};
+    val.kind = WASMTIME_F32;
+    val.of.f32 = v;
+    return val;
+}
 
 bool Check(bool cond, const char *msg) {
     if (!cond) {
@@ -90,7 +193,7 @@ bool TestAffine() {
     bw.write_opcode(26); // RETURN res
     bw.write_local(2, 2);
 
-    const std::array<std::uint64_t, 3> types{3, 3, 3};
+    const std::array<std::uint64_t, 3> types{kTypeInt, kTypeInt, kTypeInt};
     PackedFunctionView view{bw.position(), 8, 2, 0, bw.data(), 1, types};
     const auto wasm = TranslatePackedFunction(view);
     if (!Check(wasm.has_value(), "Affine should translate")) {
@@ -119,19 +222,10 @@ bool TestSumLoop() {
     bw.write_local(2, 2);
     bw.write_local(2, 0);
 
-    // Reserve placeholder for JMPF exit (will patch or compute exact bits: 6+3+2+10 = 21 bits)
-    const std::uint32_t jmpf_pos = bw.position();
-    const std::uint32_t exit_target =
-        jmpf_pos + 21 + (6 + 3 * (3 + 2)) + (6 + 3 * (3 + 2)) + (6 + 10);
-    // Actually let's measure with a two-pass or exact bit count:
-    // IADD acc, acc, i: 6 + 5 + 5 + 5 = 21 bits
-    // IADD i, i, 1: 6 + 5 + 5 + 9 = 25 bits
-    // JMP loop_start: 6 + 10 = 16 bits
-    const std::uint32_t exact_exit = jmpf_pos + (6 + 5 + 10) + 21 + 25 + 16;
-
-    bw.write_opcode(22); // JMPF cond, exact_exit
+    bw.write_opcode(22); // JMPF cond, exit
     bw.write_local(2, 3);
-    bw.write_bits(10, exact_exit);
+    const std::uint32_t jmpf_patch = bw.position();
+    bw.write_bits(10, 0);
 
     bw.write_opcode(1); // IADD acc, acc, i
     bw.write_local(2, 1);
@@ -146,14 +240,12 @@ bool TestSumLoop() {
     bw.write_opcode(20); // JMP loop_start
     bw.write_bits(10, loop_start);
 
-    if (!Check(bw.position() == exact_exit, "Sum loop bit layout mismatch")) {
-        return false;
-    }
+    bw.patch_bits(jmpf_patch, 10, bw.position());
 
     bw.write_opcode(26); // RETURN acc
     bw.write_local(2, 1);
 
-    const std::array<std::uint64_t, 4> types{3, 3, 3, 5}; // Bool (5) for ::temp0 condition
+    const std::array<std::uint64_t, 4> types{kTypeInt, kTypeInt, kTypeInt, kTypeBool};
     PackedFunctionView view{bw.position(), 10, 2, 0, bw.data(), 1, types};
     const auto wasm = TranslatePackedFunction(view);
     if (!Check(wasm.has_value(), "Sum should translate")) {
@@ -174,7 +266,7 @@ bool TestNegateAndLargeInt() {
     bw.write_opcode(26); // RETURN local1
     bw.write_local(1, 1);
 
-    const std::array<std::uint64_t, 2> types{3, 3};
+    const std::array<std::uint64_t, 2> types{kTypeInt, kTypeInt};
     PackedFunctionView view{bw.position(), 8, 1, 0, bw.data(), 1, types};
     const auto wasm = TranslatePackedFunction(view);
     if (!Check(wasm.has_value(), "Negate should translate")) {
@@ -187,35 +279,334 @@ bool TestNegateAndLargeInt() {
                  "Negate outputs mismatch");
 }
 
+bool TestIntDivAndMod() {
+    // (a, b) -> (a / b) * 100 + (a % b); local 2 = q, local 3 = r, local 4 = res
+    BitWriter bw;
+    bw.write_opcode(13); // ASSIGN q, 777 (sentinel to verify div-by-zero skips store)
+    bw.write_local(3, 2);
+    bw.write_int(777);
+
+    bw.write_opcode(13); // ASSIGN r, 888
+    bw.write_local(3, 3);
+    bw.write_int(888);
+
+    bw.write_opcode(7); // IDIV q, a, b
+    bw.write_local(3, 2);
+    bw.write_local(3, 0);
+    bw.write_local(3, 1);
+
+    bw.write_opcode(9); // IMOD r, a, b
+    bw.write_local(3, 3);
+    bw.write_local(3, 0);
+    bw.write_local(3, 1);
+
+    bw.write_opcode(5); // IMUL res, q, 100
+    bw.write_local(3, 4);
+    bw.write_local(3, 2);
+    bw.write_int(100);
+
+    bw.write_opcode(1); // IADD res, res, r
+    bw.write_local(3, 4);
+    bw.write_local(3, 4);
+    bw.write_local(3, 3);
+
+    bw.write_opcode(26); // RETURN res
+    bw.write_local(3, 4);
+
+    const std::array<std::uint64_t, 5> types{kTypeInt, kTypeInt, kTypeInt, kTypeInt, kTypeInt};
+    const auto wasm =
+        TranslatePackedFunction({bw.position(), 8, 3, 0, bw.data(), 2, types, kTypeInt});
+    if (!Check(wasm.has_value(), "IDIV/IMOD should translate")) {
+        return false;
+    }
+
+    auto call = [&](std::int32_t a, std::int32_t b) {
+        const std::array<wasmtime_val_t, 2> args{I32Val(a), I32Val(b)};
+        return InvokeWasm(*wasm, args).of.i32;
+    };
+
+    if (!Check(call(23, 5) == 403 && call(-23, 5) == -403 && call(23, -5) == -397,
+               "IDIV/IMOD normal cases mismatch")) {
+        return false;
+    }
+    // Divide by zero leaves q=777, r=888 -> 777*100 + 888 = 78588
+    if (!Check(call(10, 0) == 78588, "IDIV/IMOD div-by-zero guard mismatch")) {
+        return false;
+    }
+
+    // Separate test for INT32_MIN / -1 and INT32_MIN % -1 without overflow.
+    BitWriter min_bw;
+    min_bw.write_opcode(7); // IDIV local2, local0, local1
+    min_bw.write_local(2, 2);
+    min_bw.write_local(2, 0);
+    min_bw.write_local(2, 1);
+    min_bw.write_opcode(9); // IMOD local3, local0, local1
+    min_bw.write_local(2, 3);
+    min_bw.write_local(2, 0);
+    min_bw.write_local(2, 1);
+    min_bw.write_opcode(1); // IADD local2, local2, local3
+    min_bw.write_local(2, 2);
+    min_bw.write_local(2, 2);
+    min_bw.write_local(2, 3);
+    min_bw.write_opcode(26);
+    min_bw.write_local(2, 2);
+
+    const std::array<std::uint64_t, 4> min_types{kTypeInt, kTypeInt, kTypeInt, kTypeInt};
+    const auto min_wasm = TranslatePackedFunction(
+        {min_bw.position(), 8, 2, 0, min_bw.data(), 2, min_types, kTypeInt});
+    if (!Check(min_wasm.has_value(), "INT32_MIN IDIV/IMOD should translate")) {
+        return false;
+    }
+    const std::int32_t min_i32 = std::numeric_limits<std::int32_t>::min();
+    const std::array<wasmtime_val_t, 2> min_args{I32Val(min_i32), I32Val(-1)};
+    return Check(InvokeWasm(*min_wasm, min_args).of.i32 == min_i32,
+                 "INT32_MIN / -1 guard mismatch");
+}
+
+bool TestFloatArithmeticAndMultiArg() {
+    // Float(Float a, Float b, Int scale):
+    // res = -((a + b) - 1.5f) * 2.0f / b (when scale != 0, else 99.0f)
+    // local 0=a, 1=b, 2=scale, 3=t1, 4=t2
+    BitWriter bw;
+    bw.write_opcode(2); // FADD t1, a, b
+    bw.write_local(3, 3);
+    bw.write_local(3, 0);
+    bw.write_local(3, 1);
+
+    bw.write_opcode(4); // FSUB t1, t1, 1.5f
+    bw.write_local(3, 3);
+    bw.write_local(3, 3);
+    bw.write_float(1.5f);
+
+    bw.write_opcode(6); // FMUL t1, t1, 2.0f
+    bw.write_local(3, 3);
+    bw.write_local(3, 3);
+    bw.write_float(2.0f);
+
+    bw.write_opcode(12); // FNEG t1, t1
+    bw.write_local(3, 3);
+    bw.write_local(3, 3);
+
+    bw.write_opcode(13); // ASSIGN t2, 99.0f (sentinel if FDIV skips store)
+    bw.write_local(3, 4);
+    bw.write_float(99.0f);
+
+    bw.write_opcode(8); // FDIV t2, t1, b
+    bw.write_local(3, 4);
+    bw.write_local(3, 3);
+    bw.write_local(3, 1);
+
+    bw.write_opcode(26); // RETURN t2
+    bw.write_local(3, 4);
+
+    const std::array<std::uint64_t, 5> types{kTypeFloat, kTypeFloat, kTypeInt, kTypeFloat,
+                                             kTypeFloat};
+    const auto wasm =
+        TranslatePackedFunction({bw.position(), 8, 3, 0, bw.data(), 3, types, kTypeFloat});
+    if (!Check(wasm.has_value(), "Float multi-arg should translate")) {
+        return false;
+    }
+
+    auto call = [&](float a, float b, std::int32_t s) {
+        const std::array<wasmtime_val_t, 3> args{F32Val(a), F32Val(b), I32Val(s)};
+        return InvokeWasm(*wasm, args).of.f32;
+    };
+
+    // a=3.5, b=2.0 -> -((3.5+2.0)-1.5)*2.0 / 2.0 = -4.0
+    if (!Check(std::fabs(call(3.5f, 2.0f, 1) - (-4.0f)) < 1e-6f, "Float arithmetic mismatch")) {
+        return false;
+    }
+    // b=0.00001f (< FLOAT_MINIMUM 0.0001f) -> FDIV skips store, returns 99.0f
+    if (!Check(call(3.5f, 0.00001f, 1) == 99.0f, "FDIV FLOAT_MINIMUM guard mismatch")) {
+        return false;
+    }
+    return true;
+}
+
+bool TestNotAndCmpEq() {
+    // Bool(Int a, Int b, Float f1, Float f2, Bool flag):
+    // Tests NOT on Int/Bool/Float and CMP_EQ on Int/Bool/Float (with FLOAT_MINIMUM).
+    // local 0=a, 1=b, 2=f1, 3=f2, 4=flag, 5=c1, 6=res
+    BitWriter clean;
+    clean.write_opcode(15); // CMP_EQ c1, a, b
+    clean.write_local(3, 5);
+    clean.write_local(3, 0);
+    clean.write_local(3, 1);
+
+    clean.write_opcode(22); // JMPF c1, ret_not_f1
+    clean.write_local(3, 5);
+    const std::uint32_t p1 = clean.position();
+    clean.write_bits(10, 0);
+
+    clean.write_opcode(15); // CMP_EQ c1, f1, f2
+    clean.write_local(3, 5);
+    clean.write_local(3, 2);
+    clean.write_local(3, 3);
+
+    clean.write_opcode(22); // JMPF c1, inner_else
+    clean.write_local(3, 5);
+    const std::uint32_t p2 = clean.position();
+    clean.write_bits(10, 0);
+
+    clean.write_opcode(15); // CMP_EQ res, flag, true
+    clean.write_local(3, 6);
+    clean.write_local(3, 4);
+    clean.write_bool(true);
+
+    clean.write_opcode(20); // JMP inner_end
+    const std::uint32_t p2_end = clean.position();
+    clean.write_bits(10, 0);
+
+    clean.patch_bits(p2, 10, clean.position());
+    clean.write_opcode(10); // NOT res, f1
+    clean.write_local(3, 6);
+    clean.write_local(3, 2);
+
+    clean.patch_bits(p2_end, 10, clean.position());
+    clean.write_opcode(20); // JMP outer_end
+    const std::uint32_t p1_end = clean.position();
+    clean.write_bits(10, 0);
+
+    clean.patch_bits(p1, 10, clean.position());
+    clean.write_opcode(10); // NOT res, a
+    clean.write_local(3, 6);
+    clean.write_local(3, 0);
+
+    clean.patch_bits(p1_end, 10, clean.position());
+    clean.write_opcode(26); // RETURN res
+    clean.write_local(3, 6);
+
+    const std::array<std::uint64_t, 7> types{kTypeInt,  kTypeInt,  kTypeFloat, kTypeFloat,
+                                             kTypeBool, kTypeBool, kTypeBool};
+    const auto wasm =
+        TranslatePackedFunction({clean.position(), 10, 3, 0, clean.data(), 5, types, kTypeBool});
+    if (!Check(wasm.has_value(), "NOT and CMP_EQ should translate")) {
+        return false;
+    }
+
+    auto call = [&](std::int32_t a, std::int32_t b, float f1, float f2, bool flag) {
+        const std::array<wasmtime_val_t, 5> args{I32Val(a), I32Val(b), F32Val(f1), F32Val(f2),
+                                                 I32Val(flag ? 1 : 0)};
+        return InvokeWasm(*wasm, args).of.i32;
+    };
+
+    // a==b, |f1-f2|<=0.0001f -> returns flag==true
+    if (!Check(call(5, 5, 1.0f, 1.00005f, true) == 1 && call(5, 5, 1.0f, 1.00005f, false) == 0,
+               "CMP_EQ Bool/Float tolerance mismatch")) {
+        return false;
+    }
+    // a==b, |f1-f2|>0.0001f -> returns !f1
+    if (!Check(call(5, 5, 0.0f, 1.0f, false) == 1 && call(5, 5, -0.0f, 1.0f, false) == 1 &&
+                   call(5, 5, 2.0f, 1.0f, false) == 0,
+               "NOT Float mismatch")) {
+        return false;
+    }
+    // a!=b -> returns !a
+    return Check(call(0, 1, 0.0f, 0.0f, false) == 1 && call(3, 1, 0.0f, 0.0f, false) == 0,
+                 "NOT Int mismatch");
+}
+
+bool TestForwardBranchesIfElseAndLoop() {
+    // Count even numbers in [0, n) using while loop + nested if (JMPT) / else (JMP).
+    // local 0 = n, local 1 = acc, local 2 = i, local 3 = rem, local 4 = cond
+    BitWriter bw;
+    bw.write_opcode(13); // ASSIGN acc, 0
+    bw.write_local(3, 1);
+    bw.write_int(0);
+
+    bw.write_opcode(13); // ASSIGN i, 0
+    bw.write_local(3, 2);
+    bw.write_int(0);
+
+    const std::uint32_t loop_start = bw.position();
+    bw.write_opcode(16); // CMP_LT cond, i, n
+    bw.write_local(3, 4);
+    bw.write_local(3, 2);
+    bw.write_local(3, 0);
+
+    bw.write_opcode(22); // JMPF cond, loop_exit
+    bw.write_local(3, 4);
+    const std::uint32_t loop_exit_patch = bw.position();
+    bw.write_bits(10, 0);
+
+    bw.write_opcode(9); // IMOD rem, i, 2
+    bw.write_local(3, 3);
+    bw.write_local(3, 2);
+    bw.write_int(2);
+
+    bw.write_opcode(21); // JMPT rem, else_odd (if rem == 0, even!)
+    bw.write_local(3, 3);
+    const std::uint32_t jmpt_patch = bw.position();
+    bw.write_bits(10, 0);
+
+    bw.write_opcode(1); // IADD acc, acc, i (even branch)
+    bw.write_local(3, 1);
+    bw.write_local(3, 1);
+    bw.write_local(3, 2);
+
+    bw.write_opcode(20); // JMP after_if
+    const std::uint32_t else_jmp_patch = bw.position();
+    bw.write_bits(10, 0);
+
+    bw.patch_bits(jmpt_patch, 10, bw.position());
+    bw.write_opcode(1); // IADD acc, acc, 1 (odd branch)
+    bw.write_local(3, 1);
+    bw.write_local(3, 1);
+    bw.write_int(1);
+
+    bw.patch_bits(else_jmp_patch, 10, bw.position());
+    bw.write_opcode(1); // IADD i, i, 1
+    bw.write_local(3, 2);
+    bw.write_local(3, 2);
+    bw.write_int(1);
+
+    bw.write_opcode(20); // JMP loop_start
+    bw.write_bits(10, loop_start);
+
+    bw.patch_bits(loop_exit_patch, 10, bw.position());
+    bw.write_opcode(26); // RETURN acc
+    bw.write_local(3, 1);
+
+    const std::array<std::uint64_t, 5> types{kTypeInt, kTypeInt, kTypeInt, kTypeInt, kTypeBool};
+    const auto wasm = TranslatePackedFunction({bw.position(), 10, 3, 0, bw.data(), 1, types});
+    if (!Check(wasm.has_value(), "Loop with nested JMPT/else should translate")) {
+        return false;
+    }
+
+    PreparedGuest guest(*wasm);
+    // n=6: i=0(+0), 1(+1), 2(+2), 3(+1), 4(+4), 5(+1) => 9
+    return Check(guest.invoke(0) == 0 && guest.invoke(6) == 9,
+                 "Loop with nested JMPT/else outputs mismatch");
+}
+
 bool TestRejections() {
     BitWriter bw;
-    bw.write_opcode(7); // IDIV (unsupported)
+    bw.write_opcode(14); // CAST (unsupported)
     bw.write_local(1, 0);
     bw.write_local(1, 0);
-    bw.write_int(2);
     bw.write_opcode(26);
     bw.write_local(1, 0);
 
-    const std::array<std::uint64_t, 1> types{3};
+    const std::array<std::uint64_t, 1> types{kTypeInt};
     if (!Check(!TranslatePackedFunction({bw.position(), 8, 1, 0, bw.data(), 1, types}).has_value(),
-               "IDIV should be rejected")) {
+               "CAST should be rejected")) {
         return false;
     }
 
     BitWriter valid_ret;
     valid_ret.write_opcode(26);
     valid_ret.write_local(1, 0);
-    const std::array<std::uint64_t, 2> bad_types{3, 4}; // float local
+    const std::array<std::uint64_t, 2> bad_types{kTypeInt, kTypeString};
     if (!Check(!TranslatePackedFunction(
                     {valid_ret.position(), 8, 1, 0, valid_ret.data(), 1, bad_types})
                     .has_value(),
-               "Non-int local should be rejected")) {
+               "String local should be rejected")) {
         return false;
     }
 
     if (!Check(!TranslatePackedFunction({valid_ret.position(), 8, 1, 0, valid_ret.data(), 2, types})
                     .has_value(),
-               "param_count != 1 should be rejected")) {
+               "param_count > var_raw_types.size() should be rejected")) {
         return false;
     }
 
@@ -224,25 +615,110 @@ bool TestRejections() {
     bool_ret.write_local(1, 1);
     bool_ret.write_local(1, 0);
     bool_ret.write_int(1);
-    bool_ret.write_opcode(26); // RETURN local1 (Bool) -> must be rejected
+    bool_ret.write_opcode(26); // RETURN local1 (Bool) -> must be rejected for Int return
     bool_ret.write_local(1, 1);
-    const std::array<std::uint64_t, 2> bool_types{3, 5};
+    const std::array<std::uint64_t, 2> bool_types{kTypeInt, kTypeBool};
     if (!Check(
             !TranslatePackedFunction({bool_ret.position(), 8, 1, 0, bool_ret.data(), 1, bool_types})
                  .has_value(),
-            "Returning Bool local should be rejected")) {
+            "Returning Bool local should be rejected when return_raw_type is Int")) {
+        return false;
+    }
+
+    // Reject reading a local initialized only inside a then-only if branch.
+    BitWriter uninit_if;
+    uninit_if.write_opcode(22); // JMPF local0, after_if
+    uninit_if.write_local(1, 0);
+    const std::uint32_t after_patch = uninit_if.position();
+    uninit_if.write_bits(8, 0);
+    uninit_if.write_opcode(13); // ASSIGN local1, 42
+    uninit_if.write_local(1, 1);
+    uninit_if.write_int(42);
+    uninit_if.patch_bits(after_patch, 8, uninit_if.position());
+    uninit_if.write_opcode(26); // RETURN local1 (not initialized on false path!)
+    uninit_if.write_local(1, 1);
+    const std::array<std::uint64_t, 2> two_ints{kTypeInt, kTypeInt};
+    if (!Check(
+            !TranslatePackedFunction({uninit_if.position(), 8, 1, 0, uninit_if.data(), 1, two_ints})
+                 .has_value(),
+            "Reading local initialized only in then-branch should be rejected")) {
+        return false;
+    }
+
+    // Reject backward conditional jump.
+    BitWriter back_jmpf;
+    const std::uint32_t start_pos = back_jmpf.position();
+    back_jmpf.write_opcode(22); // JMPF local0, start_pos
+    back_jmpf.write_local(1, 0);
+    back_jmpf.write_bits(8, start_pos);
+    back_jmpf.write_opcode(26);
+    back_jmpf.write_local(1, 0);
+    if (!Check(!TranslatePackedFunction({back_jmpf.position(), 8, 1, 0, back_jmpf.data(), 1, types})
+                    .has_value(),
+               "Backward conditional jump should be rejected")) {
         return false;
     }
 
     return true;
 }
 
+bool TestHostCallbacks() {
+    constexpr std::array<std::uint8_t, 95> kGuest = {
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0a, 0x02, 0x60, 0x00, 0x01,
+        0x7f, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x02, 0x2b, 0x02, 0x03, 0x65, 0x6e, 0x76, 0x10,
+        0x68, 0x6f, 0x73, 0x74, 0x5f, 0x6e, 0x61, 0x74, 0x69, 0x76, 0x65, 0x5f, 0x72, 0x65,
+        0x61, 0x64, 0x00, 0x00, 0x03, 0x65, 0x6e, 0x76, 0x0c, 0x68, 0x6f, 0x73, 0x74, 0x5f,
+        0x77, 0x61, 0x69, 0x74, 0x5f, 0x6d, 0x73, 0x00, 0x01, 0x03, 0x02, 0x01, 0x01, 0x07,
+        0x07, 0x01, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x02, 0x0a, 0x0f, 0x01, 0x0d, 0x00, 0x10,
+        0x00, 0x41, 0x96, 0x01, 0x10, 0x01, 0x1a, 0x20, 0x00, 0x6a, 0x0b};
+
+    const PreparedGuest guest(kGuest);
+
+    struct HostState {
+        bool allow_wait{true};
+        int32_t waited_ms{0};
+    } state;
+
+    PreparedGuest::HostCallbacks ok_cb{};
+    ok_cb.user_data = &state;
+    ok_cb.native_read = [](void *, int32_t *out) -> bool {
+        *out = 100;
+        return true;
+    };
+    ok_cb.wait_ms = [](void *ud, int32_t ms) -> bool {
+        auto *s = static_cast<HostState *>(ud);
+        s->waited_ms = ms;
+        return s->allow_wait;
+    };
+
+    if (!Check(guest.invokeWithHost(16, ok_cb) == 116, "Host callback guest(16) == 116") ||
+        !Check(state.waited_ms == 150, "Host callback waited 150 ms")) {
+        return false;
+    }
+
+    state.allow_wait = false;
+    bool trapped = false;
+    try {
+        (void)guest.invokeWithHost(16, ok_cb);
+    } catch (const std::exception &) {
+        trapped = true;
+    }
+    return Check(trapped, "Cancelled wait_ms should trap guest");
+}
+
 } // namespace
 
 int main() {
-    if (!TestAffine() || !TestSumLoop() || !TestNegateAndLargeInt() || !TestRejections()) {
+    try {
+        if (!TestAffine() || !TestSumLoop() || !TestNegateAndLargeInt() || !TestIntDivAndMod() ||
+            !TestFloatArithmeticAndMultiArg() || !TestNotAndCmpEq() ||
+            !TestForwardBranchesIfElseAndLoop() || !TestRejections() || !TestHostCallbacks()) {
+            return 1;
+        }
+        std::puts("Translator checks passed.");
+        return 0;
+    } catch (const std::exception &err) {
+        std::fprintf(stderr, "UNHANDLED EXCEPTION: %s\n", err.what());
         return 1;
     }
-    std::puts("Translator checks passed.");
-    return 0;
 }

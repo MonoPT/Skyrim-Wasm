@@ -16,10 +16,11 @@ struct PackedFunctionView {
     const std::uint64_t *instructions;
     std::uint16_t param_count;
     std::span<const std::uint64_t> var_raw_types;
+    std::uint64_t return_raw_type{3}; // Default kRawTypeInt (3) for 7-field callers.
 };
 
-// Translates a restricted global Int(Int) OpenPapyrus PackedInstructionStream into a
-// standalone WASM module exporting `run(i32) -> i32`. Returns std::nullopt if ineligible.
+// Translates an eligible scalar OpenPapyrus PackedInstructionStream into a standalone
+// WASM module exporting `run(...)`. Returns std::nullopt if ineligible.
 std::optional<std::vector<std::uint8_t>>
 TranslatePackedFunction(const PackedFunctionView &fn, std::string *reject_reason = nullptr);
 

@@ -32,15 +32,39 @@ class PreparedGuest {
     PreparedGuest(const PreparedGuest &) = delete;
     PreparedGuest &operator=(const PreparedGuest &) = delete;
 
+    enum class ScalarKind { Int, Float, Bool };
+
+    struct ScalarValue {
+        ScalarKind kind{ScalarKind::Int};
+        uint32_t raw_bits{0};
+    };
+
     struct TimedResult {
         int32_t value{};
         uint64_t store_ns{};
         uint64_t exec_ns{};
     };
 
+    struct ScalarTimedResult {
+        ScalarValue value{};
+        uint64_t store_ns{};
+        uint64_t exec_ns{};
+    };
+
+    struct HostCallbacks {
+        void *user_data{nullptr};
+        // Returns true on success and writes out_value; false traps the guest.
+        bool (*native_read)(void *user_data, int32_t *out_value){nullptr};
+        // Returns true when wait completes; false traps/cancels the guest.
+        bool (*wait_ms)(void *user_data, int32_t ms){nullptr};
+    };
+
     // Thread-safe for concurrent callers: each call owns an isolated store and instance.
     int32_t invoke(int32_t input) const;
     TimedResult invokeTimed(int32_t input) const;
+    ScalarTimedResult invokeScalarTimed(std::span<const ScalarValue> args,
+                                        ScalarKind expected_return) const;
+    int32_t invokeWithHost(int32_t input, const HostCallbacks &callbacks) const;
 
   private:
     struct State;

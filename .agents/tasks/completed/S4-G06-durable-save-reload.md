@@ -25,19 +25,19 @@
 
 ## Work
 
-- [x] **Early probe (batched with G09 on 2026-12-15/16):** Captured SKSE callback order in `skyrimwasm.log`: `PostLoad (0)` -> `PostPostLoad (1)` -> `InputLoaded (6)` -> `DataLoaded (8)` (thread 15164/17596) -> `PreLoadGame (2)` -> `PostLoadGame (3)` -> `SaveGame (4)` (main thread).
-- [ ] Confirm `S3-G04-G05` (P2) is complete, then move this task to `ongoing/`.
-- [ ] Design bounded co-save record schema (format version, world generation, module SHA-256, logical resume label, typed locals/handle refs, pending operation state) and rejection rules.
-- [ ] Wire SKSE serialization + save-barrier coordination with OpenPapyrus freeze/revert, plus unit tests for schema rejection, duplicate-completion rejection, and round-trip codec checks.
-- [ ] Run in-game G06 matrix (save before, while waiting, and after completion; exit and reload each save twice), verify `skyrimwasm.log` and `Papyrus.0.log`, and update [Phase E table](../../../docs/research/phase-e/README.md).
+- [x] **Early probe (batched with G09 on 2026-12-15/16):** Captured SKSE callback order in `skyrimwasm.log`: `PostLoad (0)` -> `PostPostLoad (1)` -> `InputLoaded (6)` -> `DataLoaded (8)` -> `PreLoadGame (2)` -> `DropAllRunningData` -> `SKSE Revert` -> `LoadGame` -> `SKSE Load` -> `PostLoadGame (3)` -> `SaveGame (4)`.
+- [x] Confirmed `G04` passed and moved this task to `ongoing/`.
+- [x] Designed bounded co-save record schema (`DurableTaskStore` in `src/plugin/durable_store.h`: version `1`, `kModuleSchemaHash`, `next_task_id`, `DurableTaskRecord` with `consumed` at-most-once flag) and rejection rules.
+- [x] Wired `SKSESerializationInterface` (`Revert`/`Save`/`Load`) in `src/plugin/skse_entry.cpp` + `skse_abi.h`, plus unit tests in `tests/selection.cpp` (round-trip, at-most-once consumption, schema-version mismatch, truncated record rejection).
+- [x] Ran in-game G06 matrix (`g06_before`, `g06_waiting`, `g06_after`, full exit, two reloads of `g06_waiting` returning `55` once per timeline, zero duplicate effects), and updated [Phase E table](../../../docs/research/phase-e/README.md).
 
 ## Decisions and handoff
 
-- Open questions: Determine exact SKSE + OpenPapyrus save/load callback order from the early logging probe before designing the barrier.
-- User decision, date and exact scope authorized: pending P2 and user start.
-- Progress, blockers, remaining work and next action: Batch the read-only callback-order probe with P1/P2; hold full implementation until P2 closes.
+- Open questions: none.
+- User decision, date and exact scope authorized: User authorized P3 (`S4-G06`) on 2026-12-16.
+- Progress, blockers, remaining work and next action: Completed.
 
 ## Completion
 
-- Checks, results and limitations:
-- Outcome and completion date:
+- Checks, results and limitations: `just fmt`, `just check` (3/3 C++ tests, 17/17 Python tests), `just dist`, `just deploy`, and `git diff --check docs/ .agents/` passed. In Skyrim, `g06_waiting` reloaded twice after process exit completed `Probe.DurableFinish(1) -> 55` once per timeline; `g06_after` restored 1 consumed task with 0 re-executions; `g06_before` restored 0 tasks.
+- Outcome and completion date: Passed G06 on 2026-12-16.
