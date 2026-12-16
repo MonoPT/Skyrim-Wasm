@@ -57,6 +57,10 @@ class PreparedGuest {
         bool (*native_read)(void *user_data, int32_t *out_value){nullptr};
         // Returns true when wait completes; false traps/cancels the guest.
         bool (*wait_ms)(void *user_data, int32_t ms){nullptr};
+        // Optional diagnostic log from guest linear memory.
+        void (*log_msg)(void *user_data, const char *msg, size_t len){nullptr};
+        // Optional TESGlobal read by FormID.
+        bool (*read_global_i32)(void *user_data, uint32_t form_id, int32_t *out_value){nullptr};
     };
 
     // Thread-safe for concurrent callers: each call owns an isolated store and instance.

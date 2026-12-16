@@ -35,7 +35,7 @@ just inspect-wasm build/fixtures/Sum.wasm
 
 See the [experimental loader build instructions](docs/development/setup.md#experimental-skse-loader) for Windows and Linux.
 
-[Setup and troubleshooting](docs/development/setup.md) · [Compatibility](docs/compatibility/opcodes.md) · [Research](docs/research/README.md)
+[Setup and troubleshooting](docs/development/setup.md) · [Compatibility](docs/compatibility/opcodes.md) · [WIT contract](wit/README.md) · [Rust guest example](guests/rust-example/README.md) · [Research](docs/research/README.md)
 
 ## License
 

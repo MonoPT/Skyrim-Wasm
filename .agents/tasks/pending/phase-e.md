@@ -23,7 +23,7 @@
 ## Deferred gates (do not start yet)
 
 - **G10 (multi-plugin API):** Deferred until S3 (`P2`) and S4 (`P3`) prove the required VM seams and ownership contracts ([proposal §11 S7](../../../docs/proposals/README.md#L487-L505)).
-- **G11 (other runtimes — SE 1.5.97 / 1.7.104):** Deferred until core async, save/reload, and general selection settle on Steam Skyrim 1.6.1170 / AE 1.1.0 ([proposal §2.2](../../../docs/proposals/README.md#L38-L45)).
+- **G11 (other runtimes — SE 1.5.97 / 1.7.104):** Deferred until core async, save/reload, and general selection settle on Steam Skyrim 1.6.1170 / AE 1.1.0 ([proposal §2.2](../../../docs/proposals/README.md#L38-L45)). **Requirement:** Adopt `CommonLibSSE-NG` before scaling to `G11` multi-runtime support or binding many engine types (`Actor`, `TESObjectREFR`, `ActorValueOwner`, etc.) so `REL::RelocationID(se, ae)` and struct layouts are not maintained by hand.
 - **G12 (sustained stress):** Deferred until async, caching, and save/reload (`P2`, `P3`, `P4`) are in place ([proposal §13.1](../../../docs/proposals/README.md#L540-L558)).
 - **S6 (compiled latent PEX):** Deferred until S3 (`P2`), S4 (`P3`), and S5/S9 (`P1`, `P4`) are working.
 

@@ -96,6 +96,53 @@ wasm_trap_t *hostWaitMsCallback(void *env, wasmtime_caller_t *, const wasmtime_v
     return nullptr;
 }
 
+wasm_trap_t *hostLogCallback(void *env, wasmtime_caller_t *caller, const wasmtime_val_t *args,
+                             size_t nargs, wasmtime_val_t *, size_t) {
+    const auto *callbacks = static_cast<const PreparedGuest::HostCallbacks *>(env);
+    if (callbacks == nullptr || callbacks->log_msg == nullptr || nargs < 2 ||
+        args[0].kind != WASMTIME_I32 || args[1].kind != WASMTIME_I32) {
+        return nullptr;
+    }
+    const auto ptr = static_cast<uint32_t>(args[0].of.i32);
+    const auto len = static_cast<uint32_t>(args[1].of.i32);
+    if (len == 0 || len > 512) {
+        return nullptr;
+    }
+    wasmtime_extern_t mem_ext{};
+    if (!wasmtime_caller_export_get(caller, "memory", 6, &mem_ext) ||
+        mem_ext.kind != WASMTIME_EXTERN_MEMORY) {
+        wasmtime_extern_delete(&mem_ext);
+        return nullptr;
+    }
+    auto *context = wasmtime_caller_context(caller);
+    const uint8_t *data = wasmtime_memory_data(context, &mem_ext.of.memory);
+    const size_t data_size = wasmtime_memory_data_size(context, &mem_ext.of.memory);
+    if (static_cast<size_t>(ptr) + len <= data_size) {
+        callbacks->log_msg(callbacks->user_data, reinterpret_cast<const char *>(data + ptr), len);
+    }
+    wasmtime_extern_delete(&mem_ext);
+    return nullptr;
+}
+
+wasm_trap_t *hostReadGlobalI32Callback(void *env, wasmtime_caller_t *, const wasmtime_val_t *args,
+                                       size_t nargs, wasmtime_val_t *results, size_t nresults) {
+    const auto *callbacks = static_cast<const PreparedGuest::HostCallbacks *>(env);
+    if (callbacks == nullptr || callbacks->read_global_i32 == nullptr || nargs < 1 ||
+        nresults < 1 || args[0].kind != WASMTIME_I32) {
+        const char *msg = "invalid read_global_i32 callback";
+        return wasmtime_trap_new(msg, std::strlen(msg));
+    }
+    int32_t val = 0;
+    if (!callbacks->read_global_i32(callbacks->user_data, static_cast<uint32_t>(args[0].of.i32),
+                                    &val)) {
+        const char *msg = "read_global_i32 failed";
+        return wasmtime_trap_new(msg, std::strlen(msg));
+    }
+    results[0].kind = WASMTIME_I32;
+    results[0].of.i32 = val;
+    return nullptr;
+}
+
 } // namespace
 
 struct GuestCall::State {
@@ -284,6 +331,25 @@ int32_t PreparedGuest::invokeWithHost(int32_t input, const HostCallbacks &callba
             wasm_functype_delete};
         check(wasmtime_linker_define_func(linker.get(), "env", 3, "host_wait_ms", 12, ty.get(),
                                           hostWaitMsCallback, mutable_callbacks, nullptr));
+    }
+    if (callbacks.log_msg != nullptr) {
+        wasm_valtype_t *params[2]{wasm_valtype_new_i32(), wasm_valtype_new_i32()};
+        wasm_valtype_vec_t params_vec{};
+        wasm_valtype_vec_new(&params_vec, 2, params);
+        wasm_valtype_vec_t results_vec{};
+        wasm_valtype_vec_new_empty(&results_vec);
+        std::unique_ptr<wasm_functype_t, decltype(&wasm_functype_delete)> ty{
+            wasm_functype_new(&params_vec, &results_vec), wasm_functype_delete};
+        check(wasmtime_linker_define_func(linker.get(), "env", 3, "host_log", 8, ty.get(),
+                                          hostLogCallback, mutable_callbacks, nullptr));
+    }
+    if (callbacks.read_global_i32 != nullptr) {
+        std::unique_ptr<wasm_functype_t, decltype(&wasm_functype_delete)> ty{
+            wasm_functype_new_1_1(wasm_valtype_new_i32(), wasm_valtype_new_i32()),
+            wasm_functype_delete};
+        check(wasmtime_linker_define_func(linker.get(), "env", 3, "host_read_global_i32", 20,
+                                          ty.get(), hostReadGlobalI32Callback, mutable_callbacks,
+                                          nullptr));
     }
 
     wasmtime_instance_t instance{};

@@ -1,0 +1,36 @@
+package skyrim:wasm@0.1.0;
+
+interface types {
+    type form-id = u32;
+    type task-id = u32;
+
+    enum error-code {
+        invalid-handle,
+        cancelled,
+        unsupported,
+    }
+}
+
+interface diagnostics {
+    log: func(message: string);
+}
+
+interface tasks {
+    use types.{error-code};
+
+    wait-ms: func(duration-ms: u32) -> result<_, error-code>;
+}
+
+interface game {
+    use types.{form-id, error-code};
+
+    read-global-i32: func(id: form-id) -> result<s32, error-code>;
+}
+
+world guest {
+    import diagnostics;
+    import tasks;
+    import game;
+
+    export run: func(arg: s32) -> s32;
+}

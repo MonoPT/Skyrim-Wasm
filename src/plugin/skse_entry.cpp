@@ -21,6 +21,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "address_library.h"
 #include "durable_store.h"
 #include "guest_call.h"
 #include "openpapyrus_abi.h"
@@ -48,11 +49,13 @@ using AttemptFunctionReturnFn = bool (*)(void *vm, StackSmartPtr *stack_ptr, boo
                                          bool in_script_tasklet);
 using LoadGameFn = bool (*)(void *vm, void *a2, void *a3, void *a4, void *a5);
 using DropAllRunningDataFn = void (*)(void *vm);
+using LookupFormByIdFn = void *(*)(std::uint32_t form_id);
 
 std::atomic<ScriptFunctionCallFn> g_original_call{nullptr};
 std::atomic<AttemptFunctionReturnFn> g_attempt_function_return{nullptr};
 std::atomic<LoadGameFn> g_original_load_game{nullptr};
 std::atomic<DropAllRunningDataFn> g_original_drop_all{nullptr};
+std::atomic<LookupFormByIdFn> g_lookup_form_by_id{nullptr};
 std::atomic<bool> g_verified_module{false};
 std::atomic<bool> g_observation_enabled{true};
 std::atomic<bool> g_d12_enabled{false};
@@ -283,6 +286,42 @@ bool GetPluginDirectory(std::wstring &out_dir) {
 
     out_dir = full.substr(0, slash);
     return true;
+}
+
+void InitializeAddressLibrary() {
+    const HMODULE exe = GetModuleHandleW(nullptr);
+    if (exe == nullptr) {
+        return;
+    }
+    wchar_t exe_path[MAX_PATH]{};
+    const DWORD len = GetModuleFileNameW(exe, exe_path, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) {
+        return;
+    }
+    std::wstring full(exe_path, len);
+    const std::size_t slash = full.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) {
+        return;
+    }
+    const std::wstring db_path =
+        full.substr(0, slash) + L"\\Data\\SKSE\\Plugins\\versionlib-1-6-1170-0.bin";
+    std::vector<std::uint8_t> bytes;
+    if (!ReadFileBytes(db_path.c_str(), bytes)) {
+        WriteLog("Skyrim-Wasm: failed to read versionlib-1-6-1170-0.bin.\n");
+        return;
+    }
+    std::uint64_t rva = 0;
+    if (!skyrim_wasm::LookupAddressLibraryOffset(bytes, skyrim_wasm::kAeIdLookupFormById, rva)) {
+        WriteLog("Skyrim-Wasm: failed to resolve TESForm::LookupByID (14617).\n");
+        return;
+    }
+    const auto addr = reinterpret_cast<std::uintptr_t>(exe) + static_cast<std::uintptr_t>(rva);
+    g_lookup_form_by_id.store(reinterpret_cast<LookupFormByIdFn>(addr), std::memory_order_release);
+    char msg[160]{};
+    std::snprintf(msg, sizeof(msg),
+                  "Skyrim-Wasm: resolved TESForm::LookupByID (14617) -> RVA 0x%llx.\n",
+                  static_cast<unsigned long long>(rva));
+    WriteLog(msg);
 }
 
 bool InitializeGuestRuntime() {
@@ -801,6 +840,96 @@ bool G04WaitMsCallback(void *user_data, std::int32_t ms) {
     return ctx->epoch == g_world_epoch.load(std::memory_order_acquire);
 }
 
+class G04ReadGlobalTask final : public SKSETaskInterface::TaskDelegate {
+  public:
+    G04ReadGlobalTask(std::uint64_t epoch, std::uint32_t form_id, std::mutex &mtx,
+                      std::condition_variable &cv, bool &done, std::int32_t &value, bool &ok)
+        : epoch_(epoch), form_id_(form_id), mtx_(mtx), cv_(cv), done_(done), value_(value),
+          ok_(ok) {
+    }
+
+    void Run() override {
+        const auto lookup = g_lookup_form_by_id.load(std::memory_order_acquire);
+        const bool epoch_ok = (epoch_ == g_world_epoch.load(std::memory_order_acquire));
+        std::int32_t val = 0;
+        bool ok = false;
+        if (epoch_ok && lookup != nullptr) {
+            const auto *form = static_cast<const std::byte *>(lookup(form_id_));
+            if (form != nullptr &&
+                static_cast<std::uint8_t>(form[skyrim_wasm::kTesFormTypeOffset]) ==
+                    skyrim_wasm::kFormTypeGlobal) {
+                float fval = 0.0f;
+                std::memcpy(&fval, form + skyrim_wasm::kTesGlobalValueOffset, sizeof(fval));
+                val = static_cast<std::int32_t>(fval);
+                ok = true;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            ok_ = ok;
+            value_ = val;
+            done_ = true;
+        }
+        char msg[160]{};
+        std::snprintf(msg, sizeof(msg),
+                      "Skyrim-Wasm: read_global_i32(0x%08x) -> %d (ok=%d, thread=%lu).\n", form_id_,
+                      val, ok ? 1 : 0, static_cast<unsigned long>(GetCurrentThreadId()));
+        WriteLog(msg);
+        cv_.notify_one();
+    }
+
+    void Dispose() override {
+        delete this;
+    }
+
+  private:
+    std::uint64_t epoch_;
+    std::uint32_t form_id_;
+    std::mutex &mtx_;
+    std::condition_variable &cv_;
+    bool &done_;
+    std::int32_t &value_;
+    bool &ok_;
+};
+
+void G04LogCallback(void *, const char *msg, std::size_t len) {
+    if (msg == nullptr || len == 0) {
+        return;
+    }
+    std::string line = "Skyrim-Wasm: [guest] ";
+    line.append(msg, len);
+    line.push_back('\n');
+    WriteLog(line.c_str());
+}
+
+bool G04ReadGlobalI32Callback(void *user_data, std::uint32_t form_id, std::int32_t *out_value) {
+    const auto *ctx = static_cast<const G04InvocationContext *>(user_data);
+    if (ctx == nullptr || g_task_interface == nullptr || g_task_interface->AddTask == nullptr ||
+        out_value == nullptr || g_lookup_form_by_id.load(std::memory_order_acquire) == nullptr) {
+        return false;
+    }
+    if (ctx->epoch != g_world_epoch.load(std::memory_order_acquire)) {
+        return false;
+    }
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool done = false;
+    std::int32_t value = 0;
+    bool ok = false;
+
+    g_task_interface->AddTask(new G04ReadGlobalTask(ctx->epoch, form_id, mtx, cv, done, value, ok));
+
+    std::unique_lock<std::mutex> lock(mtx);
+    while (!done) {
+        if (ctx->epoch != g_world_epoch.load(std::memory_order_acquire)) {
+            return false;
+        }
+        cv.wait_for(lock, std::chrono::milliseconds(10));
+    }
+    *out_value = value;
+    return ok;
+}
+
 void RunG04AsyncWorker(std::shared_ptr<G04InvocationContext> ctx) {
     struct ScopeGuard {
         const G04InvocationContext *ctx;
@@ -814,6 +943,8 @@ void RunG04AsyncWorker(std::shared_ptr<G04InvocationContext> ctx) {
     callbacks.user_data = ctx.get();
     callbacks.native_read = &G04NativeReadCallback;
     callbacks.wait_ms = &G04WaitMsCallback;
+    callbacks.log_msg = &G04LogCallback;
+    callbacks.read_global_i32 = &G04ReadGlobalI32Callback;
 
     std::int32_t guest_result = 0;
     try {
@@ -1227,6 +1358,7 @@ void OnSkseMessage(SKSEMessagingInterface::Message *message) {
         return;
     }
 
+    InitializeAddressLibrary();
     InitializeGuestRuntime();
 
     g_observation_enabled.store(IsObservationEnabled(), std::memory_order_release);

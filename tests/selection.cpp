@@ -1,4 +1,5 @@
 #include "../src/plugin/selection.h"
+#include "../src/plugin/address_library.h"
 #include "../src/plugin/durable_store.h"
 #include "../src/plugin/openpapyrus_abi.h"
 
@@ -181,6 +182,42 @@ Probe.Divide
         return false;
     }
     if (restored.Deserialize(std::span<const std::uint8_t>{bytes.data(), 4}, &err)) {
+        return false;
+    }
+
+    // Synthetic Address Library format 2 test (entry 0: id=100, off=0x1000; entry 1: id=101,
+    // off=0x1010).
+    std::vector<std::uint8_t> al_buf;
+    auto push_u32 = [&](std::uint32_t v) {
+        for (int i = 0; i < 4; ++i) {
+            al_buf.push_back(static_cast<std::uint8_t>((v >> (i * 8)) & 0xff));
+        }
+    };
+    auto push_u64 = [&](std::uint64_t v) {
+        for (int i = 0; i < 8; ++i) {
+            al_buf.push_back(static_cast<std::uint8_t>((v >> (i * 8)) & 0xff));
+        }
+    };
+    push_u32(2); // format 2
+    push_u32(1);
+    push_u32(6);
+    push_u32(1170);
+    push_u32(0);
+    push_u32(1); // name_len
+    al_buf.push_back('S');
+    push_u32(8);            // ptr_size
+    push_u32(2);            // count
+    al_buf.push_back(0x00); // lo=0 (u64 id), hi=0 (u64 off)
+    push_u64(100);
+    push_u64(0x1000);
+    al_buf.push_back(0xa1); // lo=1 (+1 id -> 101), hi=0x8|2 (scaled +u8*8: 2*8=+0x10 -> 0x1010)
+    al_buf.push_back(2);
+
+    std::uint64_t rva = 0;
+    if (!skyrim_wasm::LookupAddressLibraryOffset(al_buf, 101, rva) || rva != 0x1010) {
+        return false;
+    }
+    if (skyrim_wasm::LookupAddressLibraryOffset(al_buf, 999, rva)) {
         return false;
     }
     return true;
