@@ -2,7 +2,7 @@
 
 14 December 2026 · [Research index](../README.md) · [Initial VM source map](../upstream/README.md) · [Build research](../phase-d/README.md)
 
-**OpenPapyrus AE 1.1.0 is the working baseline.** The user accepts G01 by assumption. G02 starts with observation of the Skyrim-Wasm hook.
+**OpenPapyrus AE 1.1.0 is the working baseline.** The user accepts G01 by assumption. G02–G09 and G12 have recorded passes for the cases below. G10 and G11 remain deferred. The D10 observation procedure describes the initial baseline.
 
 For 1.0.2.0, the [I0 closeout](../../../.agents/tasks/completed/i0-runtime.md) records local startup, exit and user-confirmed save, reload and menu checks. [D09](../../../.agents/tasks/completed/D09-baseline-calls.md) records six caller-observed passes of 8, 8 and 42. Frame ownership and VM completion counts remain unverified. G02 is next.
 

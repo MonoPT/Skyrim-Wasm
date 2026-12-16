@@ -1,18 +1,14 @@
-# Skyrim-Wasm WIT Contract
+# Skyrim-Wasm guest interface
 
-Single-source-of-truth [WebAssembly Interface Types (WIT)](https://component-model.bytecodealliance.org/design/wit.html) definition for Skyrim-Wasm guest modules (`skyrim:wasm@0.1.0`).
+[world.wit](world.wit) defines the proposed Component Model interface for `skyrim:wasm@0.1.0`. The current plugin uses Wasmtime's C API to bind core WebAssembly imports. It does not generate or enforce those bindings from WIT.
 
-## Layout
+| Planned WIT operation | Current core interface | Behavior |
+| --- | --- | --- |
+| `diagnostics.log` | `env.host_log(ptr, len)` | Reads message bytes from guest memory. |
+| `tasks.wait-ms` | `env.host_wait_ms(duration_ms)` | Returns zero on success and traps on cancellation. |
+| `game.read-global-i32` | `env.host_read_global_i32(form_id)` | Returns an integer and traps on callback failure. |
+| Guest export `run` | `run(i32) -> i32` | Entry point for the Rust example. |
 
-- `world.wit`: Defines `types`, `diagnostics`, `tasks`, `game`, and the `guest` world (`run(arg: s32) -> s32`).
+The WIT operations for waiting and reading globals use typed results. The [current callbacks](../src/runtime/guest_call.cpp) use traps for failures. The separate `env.host_native_read` probe has no corresponding operation in this WIT world.
 
-## Target guest generators
-
-Once Component Model hosting is enabled in `Skyrim-Wasm`:
-- **Rust:** `wit-bindgen`
-- **Go (TinyGo):** `wit-bindgen-go`
-- **TypeScript / JavaScript:** `jco` (`ComponentizeJS`)
-
-## Current runtime status
-
-`Skyrim-Wasm.dll` currently executes core WASM modules (`guests/rust-example/`) via Wasmtime's C API using `env.host_native_read` and `env.host_wait_ms`. This `wit/` package defines the target multi-language contract as we expand from core stubs to real Skyrim game-state bindings.
+See the [Rust guest](../guests/rust-example/README.md) for a working core module. Candidate tools for future component bindings include Rust's `wit-bindgen`, TinyGo's `wit-bindgen-go` and JavaScript's `jco` and `ComponentizeJS`.

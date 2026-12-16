@@ -120,26 +120,29 @@ existing reports and required when supplying the DLL.
 
 ## Distribution
 
-On Windows, `just dist` configures MSVC x64, builds `skyrim-wasm-plugin`, cleans `dist/`, and stages `dist/SKSE/Plugins/` (`Skyrim-Wasm.dll`, `wasmtime.dll`, and `skyrim-wasm-guest.wasm`) using Xmake install rules. `just deploy` builds `dist/` and copies `dist/SKSE/Plugins/*` into `$env:SKYRIM_WASM_MO2_MOD\SKSE\Plugins\`. Neither command bundles OpenPapyrus, which must remain installed as its own mod. The standalone runner is never a release package.
+On Windows, `just dist` builds the MSVC x64 plugin and clears `dist/`. Xmake installs `Skyrim-Wasm.dll` and `wasmtime.dll` into `dist/SKSE/Plugins/`. The recipe compiles [fixed_return.wat](../../tests/fixtures/fixed_return.wat) into `skyrim-wasm-guest.wasm`. Its exported function returns 41.
+
+Set `SKYRIM_WASM_MO2_MOD` to the destination mod folder before running `just deploy`. The recipe rebuilds the package and overwrites matching files in the mod's `SKSE/Plugins/` directory. Keep OpenPapyrus installed as a separate mod. Install the [optional Rust guest](../../guests/rust-example/README.md) separately.
 
 ## Experimental SKSE loader
 
-On Linux with Zig on PATH, run `xmake build windows-plugin`. The output is
-`build/windows/Skyrim-Wasm.dll`. On Windows, run `just build` to configure the
-project for MSVC x64, then run `xmake build skyrim-wasm-plugin`. The output is
-`build/bin/Skyrim-Wasm.dll`.
+On Windows, run `just build` to configure MSVC x64, then `xmake build skyrim-wasm-plugin` to produce `build/bin/Skyrim-Wasm.dll`. Use `just dist` for a staged package.
 
-The loader targets Steam Skyrim 1.6.1170 and SKSE 2.2.6. At SKSE PostLoad it
-reports OpenPapyrus.dll presence through Windows debugger output. Presence
-alone does not verify the binary. D10 requires the shipped OpenPapyrus AE
-1.1.0 DLL and its matching PDB to derive and verify the hook target. The
-selector tests use supplied metadata and run through `xmake test`.
+The [recorded configuration](../research/phase-e/README.md) uses Steam Skyrim 1.6.1170, SKSE 2.2.6 and OpenPapyrus AE 1.1.0. At PostLoad the plugin checks the loaded OpenPapyrus binary before installing hooks. Eligible scalar functions can run through Wasmtime. Unsupported translations fall back to OpenPapyrus. A trap during translated execution aborts the selected call.
+
+### Selection and known limitations
+
+The plugin reads `Skyrim-Wasm.ini` beside the plugin DLL after preparing guests. General scalar translation defaults to enabled. Under `[General]`, `bEnabled=0` disables that path. Deny rules take precedence over allow rules. An empty allow list imposes no additional restriction.
+
+**Check initialization before relying on these settings.** A guest load failure can prevent the plugin from reading the INI while leaving translation eligible. See the [audit](alignment-audit.md) for this risk and the integer comparison discrepancy.
+
+### Loader checks
 
 The loader and metadata checks use the
 [SKSE 2.2.6 plugin interface](https://github.com/ianpatt/skse64/blob/9398d04592a7eb9d754f2997701116df1022f1b4/skse64/PluginAPI.h).
 
-On Linux, build the mock SKSE harness with `xmake build windows-loader-test`.
-Run `wine build/windows/skse-loader-test.exe build/windows/Skyrim-Wasm.dll`.
+On Linux, `just cross` builds the Windows replay runner. The separate `windows-plugin` target omits runtime sources and Wasmtime dependencies. Expect that target and `windows-loader-test` to fail until the build rules are updated.
+
 On Windows, build `xmake build skse-loader-test` and pass the built DLL path
 to `build/bin/skse-loader-test.exe`. The harness loads the actual DLL, checks
 the exports and calls the loader and PostLoad callback with a mock SKSE interface.

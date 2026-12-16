@@ -1,8 +1,8 @@
 # Skyrim-Wasm research
 
-**Phase F standalone tools are available. Phase E game validation is blocked.** Windows Wasmtime executed two functions translated from Skyrim PEX under Wine. The next game test requires the original OpenPapyrus mod. Verify its shipped AE DLL before testing a runtime hook. No game performance, mod compatibility or save compatibility claim has been verified.
+**Phase E has recorded in-game results.** The baseline is Steam Skyrim 1.6.1170, SKSE 2.2.6 and OpenPapyrus AE 1.1.0. G10 and G11 remain deferred. See the [alignment audit](../development/alignment-audit.md) for open correctness and build issues.
 
-[Developer setup](../development/setup.md) · [Phase F results](phase-f/README.md) · [Current integration plan](../proposals/integration.md) · [Original proposal](../proposals/README.md) · [Phase E results and blockers](phase-e/README.md) · [Distribution review](phase-d/distribution.md)
+[Developer setup](../development/setup.md) · [Phase F results](phase-f/README.md) · [Current integration plan](../proposals/integration.md) · [Original proposal](../proposals/README.md) · [Phase E results](phase-e/README.md) · [Distribution review](phase-d/distribution.md)
 
 ## Initial investigations
 
@@ -57,22 +57,23 @@
 
 ## [Phase E · Game validation](phase-e/README.md)
 
-| Topics | Cloud evidence | Still needed |
-| --- | --- | --- |
-| G01–G02 · Startup and dispatch | Compiled a nested caller and same-name control. The user accepts OpenPapyrus AE 1.1.0 as working. | Start G02 with D10 observation. Check results of 8, 8 and 42 and preserve control flow. |
-| G03–G05 · Runtime, calls and threads | Windows Wasmtime ran generated code under Wine. Separate stores ran on two workers. A host-owned queue handled cancellation and duplicates. | Real game-thread calls, latent waits, VM locking and teardown. |
-| G06–G08 · Saves, PEX and compatibility | A fresh process reissued a pure calculation and rejected an unsupported schema. Two functions from freshly compiled PEX ran in WASM. | Real save timelines, VM comparisons, mod conflicts and load orders. |
-| G09–G12 · Timing, plugins, versions and stress | Each clean run checked 14,000 outputs and 1,000 deferred completions using Windows DLLs. | Frame-time distributions, two SKSE plugins, exact runtime pairs and sustained game load. |
+| Gates | Evidence and limits |
+| --- | --- |
+| G01–G03 | G01 was accepted by the user. G02 and G03 cover selected dispatch and Wasmtime execution. |
+| G04–G06 | Latent calls, cancellation on load and a saved continuation completed in the recorded scenarios. |
+| G07–G09 | Probe replay, selected scalar cases and [in-game benchmarks](../benchmarks/g09-in-game-benchmark.md) passed for the tested workloads. |
+| G10–G11 | Multi-plugin integration and additional runtime pairs remain unverified. |
+| G12 | Mixed workloads exercised trap recovery and asynchronous resumption. |
 
-For the first game session, use the [baseline procedure and twelve acceptance checks](phase-e/README.md#first-in-game-baseline). Record any discrepancy before changing behavior.
+See the [validation record](phase-e/README.md) for inputs and outcomes. These results do not establish compatibility with arbitrary mods or saves.
 
 ## [Phase F · Development tools and compatibility](phase-f/README.md)
 
-Xmake builds a standalone runner. The just recipes cover dependency setup, inspection, compilation, tests and benchmarks. Packaging and MO2 deployment remain blocked until a real plugin exists.
+Xmake builds a standalone runner. The just recipes cover dependency setup, inspection, compilation, tests and benchmarks. Windows [distribution and MO2 deployment](../development/setup.md#distribution) use separate recipes.
 
 | Topic | Main finding |
 | --- | --- |
-| R22 · Differential testing | 2,326 reference cases matched on Linux, native Windows and Wine. A live VM trace is still required. |
-| R23 · Opcode matrix | All [36 formats](../compatibility/opcodes.md) are recognized for inspection. Eight operations are eligible within restricted functions. |
+| R22 · Differential testing | 2,326 reference cases matched on Linux, native Windows and Wine. G07 covers Probe in Skyrim. New functions still require their own VM evidence. |
+| R23 · Opcode matrix | All [36 formats](../compatibility/opcodes.md) are recognized for inspection. The C++ translator accepts 22 opcodes within eligible scalar functions. |
 | R24 · Values and lifetime | Preserve case-insensitive comparison, nonempty handle identity, array aliasing and owner-managed references. |
 | R25 · Dispatch | The VM searches ancestors in the requested state before retrying the empty state. New fixtures exercise parent and virtual calls, a named state and property writes. |
