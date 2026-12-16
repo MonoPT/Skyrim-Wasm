@@ -24,4 +24,16 @@ struct PackedFunctionView {
 std::optional<std::vector<std::uint8_t>>
 TranslatePackedFunction(const PackedFunctionView &fn, std::string *reject_reason = nullptr);
 
+struct LatentPlan {
+    std::vector<std::uint8_t> stage1_wasm; // run(params...) -> retained scalar
+    std::vector<std::uint8_t> stage2_wasm; // run(retained scalar) -> return_raw_type
+    std::uint64_t retained_raw_type{3};
+    float wait_seconds{0.0f};
+};
+
+// Lowers a linear scalar function containing one `Utility.Wait(const_float)` call into two
+// resumable WASM stages with one retained scalar local. Returns std::nullopt if ineligible.
+std::optional<LatentPlan> TranslateLatentFunction(const PackedFunctionView &fn,
+                                                  std::string *reject_reason = nullptr);
+
 } // namespace skyrim_wasm::runtime

@@ -111,7 +111,12 @@ constexpr std::array<std::uint8_t, 95> kG04LatentWasm = {
 
 struct TranslatedEntry {
     bool checked{false};
+    bool is_latent{false};
     std::shared_ptr<const skyrim_wasm::runtime::PreparedGuest> guest;
+    std::shared_ptr<const skyrim_wasm::runtime::PreparedGuest> stage2_guest;
+    skyrim_wasm::runtime::PreparedGuest::ScalarKind retained_kind{
+        skyrim_wasm::runtime::PreparedGuest::ScalarKind::Int};
+    float wait_seconds{0.0f};
 };
 
 std::unordered_map<skyrim_wasm::FunctionCacheKey, TranslatedEntry,
@@ -531,11 +536,10 @@ bool ToScalarKind(std::uint64_t raw_type, skyrim_wasm::runtime::PreparedGuest::S
     }
 }
 
-std::shared_ptr<const skyrim_wasm::runtime::PreparedGuest>
-GetOrTranslateFunction(const skyrim_wasm::ScriptFunctionView *self) {
+TranslatedEntry GetOrTranslateEntry(const skyrim_wasm::ScriptFunctionView *self) {
     if (self->desc_entries == nullptr || self->total_entries < self->parameter_count ||
         self->total_entries > 256) {
-        return nullptr;
+        return {};
     }
 
     std::vector<std::uint64_t> raw_types;
@@ -561,7 +565,7 @@ GetOrTranslateFunction(const skyrim_wasm::ScriptFunctionView *self) {
         std::lock_guard<std::mutex> lock(g_cache_mutex);
         const auto it = g_translated_cache.find(key);
         if (it != g_translated_cache.end()) {
-            return it->second.guest;
+            return it->second;
         }
     }
 
@@ -579,23 +583,58 @@ GetOrTranslateFunction(const skyrim_wasm::ScriptFunctionView *self) {
     std::string reject_reason;
     const auto wasm = skyrim_wasm::runtime::TranslatePackedFunction(packed, &reject_reason);
     if (!wasm.has_value()) {
+        std::string latent_reason;
+        const auto latent = skyrim_wasm::runtime::TranslateLatentFunction(packed, &latent_reason);
+        if (latent.has_value()) {
+            skyrim_wasm::runtime::PreparedGuest::ScalarKind ret_kind{};
+            if (ToScalarKind(latent->retained_raw_type, ret_kind)) {
+                try {
+                    auto s1 =
+                        std::make_shared<skyrim_wasm::runtime::PreparedGuest>(latent->stage1_wasm);
+                    auto s2 =
+                        std::make_shared<skyrim_wasm::runtime::PreparedGuest>(latent->stage2_wasm);
+                    TranslatedEntry entry{true, true, s1, s2, ret_kind, latent->wait_seconds};
+                    {
+                        std::lock_guard<std::mutex> lock(g_cache_mutex);
+                        auto &slot = g_translated_cache[key];
+                        if (!slot.checked) {
+                            slot = entry;
+                        }
+                        entry = slot;
+                    }
+                    char msg[256]{};
+                    std::snprintf(msg, sizeof(msg),
+                                  "Skyrim-Wasm: S6 lowered latent %s.%s (wait=%.2fs, "
+                                  "hash=%016llx).\n",
+                                  self->object_name != nullptr ? self->object_name : "?",
+                                  self->name != nullptr ? self->name : "?", latent->wait_seconds,
+                                  static_cast<unsigned long long>(key.bytecode_hash));
+                    WriteLog(msg);
+                    return entry;
+                } catch (const std::exception &err) {
+                    char msg[384]{};
+                    std::snprintf(msg, sizeof(msg),
+                                  "Skyrim-Wasm: S6 compile failed for %s.%s: %s\n",
+                                  self->object_name != nullptr ? self->object_name : "?",
+                                  self->name != nullptr ? self->name : "?", err.what());
+                    WriteLog(msg);
+                }
+            }
+        }
+
         std::lock_guard<std::mutex> lock(g_cache_mutex);
-        g_translated_cache[key] = TranslatedEntry{true, nullptr};
+        g_translated_cache[key] = TranslatedEntry{true, false, nullptr, nullptr};
         if (g_selection_config.log_skips ||
             skyrim_wasm::EqualsIgnoreAsciiCase(skyrim_wasm::FixedStringView(self->object_name),
                                                "Probe")) {
-            char msg[384]{};
-            std::snprintf(
-                msg, sizeof(msg),
-                "Skyrim-Wasm: G08 skipped ineligible %s.%s (%s; bits=%u jbits=%u lbits=%u "
-                "vars=%u).\n",
-                self->object_name != nullptr ? self->object_name : "?",
-                self->name != nullptr ? self->name : "?", reject_reason.c_str(),
-                self->num_instruction_bits, self->jump_target_bit_count, self->local_var_bit_count,
-                self->total_entries);
+            char msg[256]{};
+            std::snprintf(msg, sizeof(msg), "Skyrim-Wasm: G08/S6 skipped %s.%s (%s; latent=%s).\n",
+                          self->object_name != nullptr ? self->object_name : "?",
+                          self->name != nullptr ? self->name : "?", reject_reason.c_str(),
+                          latent_reason.c_str());
             WriteLog(msg);
         }
-        return nullptr;
+        return {};
     }
 
     std::shared_ptr<const skyrim_wasm::runtime::PreparedGuest> compiled;
@@ -608,18 +647,18 @@ GetOrTranslateFunction(const skyrim_wasm::ScriptFunctionView *self) {
                       self->name != nullptr ? self->name : "?", err.what());
         WriteLog(msg);
         std::lock_guard<std::mutex> lock(g_cache_mutex);
-        g_translated_cache[key] = TranslatedEntry{true, nullptr};
-        return nullptr;
+        g_translated_cache[key] = TranslatedEntry{true, false, nullptr, nullptr};
+        return {};
     }
 
+    TranslatedEntry result{true, false, compiled, nullptr};
     {
         std::lock_guard<std::mutex> lock(g_cache_mutex);
         auto &entry = g_translated_cache[key];
         if (!entry.checked) {
-            entry.checked = true;
-            entry.guest = compiled;
+            entry = result;
         }
-        compiled = entry.guest;
+        result = entry;
     }
 
     char msg[256]{};
@@ -629,7 +668,7 @@ GetOrTranslateFunction(const skyrim_wasm::ScriptFunctionView *self) {
                   self->name != nullptr ? self->name : "?", wasm->size(),
                   static_cast<unsigned long long>(key.bytecode_hash));
     WriteLog(msg);
-    return compiled;
+    return result;
 }
 
 struct BSSpinLockView {
@@ -1256,7 +1295,93 @@ std::uint32_t HookedScriptFunctionCall(skyrim_wasm::ScriptFunctionView *self,
         }
 
         if (args_ok) {
-            const auto guest = GetOrTranslateFunction(self);
+            const auto entry = GetOrTranslateEntry(self);
+            if (entry.is_latent && entry.guest != nullptr && entry.stage2_guest != nullptr &&
+                g_attempt_function_return != nullptr) {
+                try {
+                    const auto s1 = entry.guest->invokeScalarTimed(args, entry.retained_kind);
+                    const auto tid =
+                        g_durable_store.StartTask(static_cast<std::int32_t>(s1.value.raw_bits));
+                    const auto wait_ms = static_cast<std::int32_t>(entry.wait_seconds * 1000.0f);
+
+                    auto ctx = std::make_shared<G04InvocationContext>();
+                    ctx->guest = entry.stage2_guest.get();
+                    ctx->label = "S6 CompiledLatent";
+                    ctx->vm = vm;
+                    ctx->stack = stack;
+                    ctx->stack_id = stack->stack_id;
+                    ctx->arg0 = static_cast<std::int32_t>(s1.value.raw_bits);
+                    ctx->epoch = g_world_epoch.load(std::memory_order_acquire);
+                    stack->state = 2;
+                    RegisterActiveAsync(ctx);
+
+                    char msg[256]{};
+                    std::snprintf(msg, sizeof(msg),
+                                  "Skyrim-Wasm: S6 %s.%s stage1 acc=%d tid=%u wait_ms=%d "
+                                  "(stackID=%u).\n",
+                                  self->object_name, self->name, ctx->arg0, tid, wait_ms,
+                                  ctx->stack_id);
+                    WriteLog(msg);
+
+                    const auto s2_guest = entry.stage2_guest;
+                    const auto ret_type = self->return_type;
+                    std::thread([ctx, s2_guest, return_kind, ret_type, tid, wait_ms]() {
+                        struct Guard {
+                            const G04InvocationContext *c;
+                            ~Guard() {
+                                UnregisterActiveAsync(c);
+                            }
+                        } guard{ctx.get()};
+                        if (!G04WaitMsCallback(ctx.get(), wait_ms)) {
+                            AbortAsyncContext(*ctx, "S6 wait cancelled");
+                            return;
+                        }
+                        std::int32_t acc = 0;
+                        if (!g_durable_store.TryConsumeForFinish(tid, acc)) {
+                            AbortAsyncContext(*ctx, "S6 task already consumed");
+                            return;
+                        }
+                        try {
+                            const skyrim_wasm::runtime::PreparedGuest::ScalarValue s2_arg{
+                                skyrim_wasm::runtime::PreparedGuest::ScalarKind::Int,
+                                static_cast<std::uint32_t>(acc)};
+                            const auto s2 = s2_guest->invokeScalarTimed(
+                                std::span<const skyrim_wasm::runtime::PreparedGuest::ScalarValue>{
+                                    &s2_arg, 1},
+                                return_kind);
+                            const auto attempt_return =
+                                g_attempt_function_return.load(std::memory_order_acquire);
+                            if (attempt_return != nullptr &&
+                                !ctx->vm_completed.exchange(true, std::memory_order_acq_rel)) {
+                                BSSpinLockGuard vm_lock(ctx->vm);
+                                ctx->stack->state = 0;
+                                ctx->stack->return_value.raw_type = ret_type;
+                                ctx->stack->return_value.raw_value =
+                                    static_cast<std::uint64_t>(s2.value.raw_bits);
+                                StackSmartPtr smart{ctx->stack};
+                                attempt_return(ctx->vm, &smart, true, false);
+                                char done_msg[256]{};
+                                std::snprintf(done_msg, sizeof(done_msg),
+                                              "Skyrim-Wasm: S6 stage2(tid=%u, acc=%d) -> %u "
+                                              "(stackID=%u).\n",
+                                              tid, acc, s2.value.raw_bits, ctx->stack_id);
+                                WriteLog(done_msg);
+                            }
+                        } catch (const std::exception &err) {
+                            AbortAsyncContext(*ctx, err.what());
+                        }
+                    }).detach();
+                    return skyrim_wasm::kCallResultInProgress;
+                } catch (const std::exception &err) {
+                    char message[512]{};
+                    std::snprintf(message, sizeof(message),
+                                  "Skyrim-Wasm: S6 stage1 failed for %s.%s: %s\n",
+                                  self->object_name, self->name, err.what());
+                    WriteLog(message);
+                    return skyrim_wasm::kCallResultFailedAbort;
+                }
+            }
+            const auto guest = entry.guest;
             if (guest != nullptr) {
                 try {
                     const auto t_start = std::chrono::steady_clock::now();

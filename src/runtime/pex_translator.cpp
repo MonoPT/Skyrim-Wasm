@@ -44,11 +44,13 @@ enum class Opcode : std::uint8_t {
     kJmp = 20,
     kJmpT = 21,
     kJmpF = 22,
+    kCallStatic = 25,
     kReturn = 26,
 };
 
 enum class ArgKind : std::uint8_t {
     kNone = 0,
+    kString = 2,
     kInt = 3,
     kFloat = 4,
     kBool = 5,
@@ -61,6 +63,7 @@ struct Operand {
     std::uint32_t float_bits{0};
     bool bool_value{false};
     std::uint32_t local_index{0};
+    const char *string_value{nullptr};
 };
 
 struct Instruction {
@@ -70,6 +73,8 @@ struct Instruction {
     std::uint32_t operand_count{0};
     std::uint32_t jump_bit_target{0};
     std::uint32_t jump_index{0};
+    Operand call_arg0{};
+    std::uint32_t call_argc{0};
 };
 
 class BitReader {
@@ -130,6 +135,19 @@ bool ReadOperand(BitReader &reader, std::uint8_t local_bits, Operand &out) noexc
     }
 
     switch (type_raw) {
+    case 0: // kNone
+        out.kind = ArgKind::kNone;
+        return true;
+    case 1:   // kIdentifier (62-bit shifted BSFixedString pointer)
+    case 2: { // kString (62-bit shifted BSFixedString pointer)
+        std::uint64_t shifted = 0;
+        if (!reader.read_bits(62, shifted)) {
+            return false;
+        }
+        out.kind = ArgKind::kString;
+        out.string_value = reinterpret_cast<const char *>(shifted << 2U);
+        return true;
+    }
     case 3: { // kInt (variable-length: 6, 6+9, or 6+9+19 bits)
         std::uint64_t chunk1 = 0;
         if (!reader.read_bits(6, chunk1)) {
@@ -267,6 +285,29 @@ bool DecodeInstructions(const PackedFunctionView &fn, std::vector<Instruction> &
                 return fail("truncated conditional jump target");
             }
             ins.jump_bit_target = static_cast<std::uint32_t>(target);
+            break;
+        }
+        case Opcode::kCallStatic: {
+            std::uint64_t argc_raw = 0;
+            if (!reader.read_bits(9, argc_raw) || argc_raw > 16) {
+                return fail("bad CALLSTATIC arg count");
+            }
+            ins.operand_count = 3;
+            for (std::uint32_t i = 0; i < 3; ++i) {
+                if (!ReadOperand(reader, fn.local_var_bit_count, ins.operands[i])) {
+                    return fail("bad CALLSTATIC operand");
+                }
+            }
+            ins.call_argc = static_cast<std::uint32_t>(argc_raw);
+            for (std::uint32_t a = 0; a < ins.call_argc; ++a) {
+                Operand arg{};
+                if (!ReadOperand(reader, fn.local_var_bit_count, arg)) {
+                    return fail("bad CALLSTATIC arg");
+                }
+                if (a == 0) {
+                    ins.call_arg0 = arg;
+                }
+            }
             break;
         }
         case Opcode::kReturn:
@@ -754,6 +795,24 @@ struct ControlFrame {
     std::vector<bool> then_end_init;
 };
 
+void AppendLocalsHeader(std::vector<std::uint8_t> &body,
+                        std::span<const std::uint64_t> var_raw_types, std::uint16_t param_count) {
+    std::vector<std::pair<std::uint32_t, std::uint8_t>> local_groups;
+    for (std::size_t i = param_count; i < var_raw_types.size(); ++i) {
+        const std::uint8_t vt = WasmValType(var_raw_types[i]);
+        if (!local_groups.empty() && local_groups.back().second == vt) {
+            ++local_groups.back().first;
+        } else {
+            local_groups.emplace_back(1, vt);
+        }
+    }
+    AppendUleb128(body, static_cast<std::uint32_t>(local_groups.size()));
+    for (const auto &[count, vt] : local_groups) {
+        AppendUleb128(body, count);
+        body.push_back(vt);
+    }
+}
+
 } // namespace
 
 std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFunctionView &fn,
@@ -852,20 +911,7 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
     }
 
     std::vector<std::uint8_t> body;
-    std::vector<std::pair<std::uint32_t, std::uint8_t>> local_groups;
-    for (std::uint32_t i = fn.param_count; i < local_count; ++i) {
-        const std::uint8_t vt = WasmValType(fn.var_raw_types[i]);
-        if (!local_groups.empty() && local_groups.back().second == vt) {
-            ++local_groups.back().first;
-        } else {
-            local_groups.emplace_back(1, vt);
-        }
-    }
-    AppendUleb128(body, static_cast<std::uint32_t>(local_groups.size()));
-    for (const auto &[count, vt] : local_groups) {
-        AppendUleb128(body, count);
-        body.push_back(vt);
-    }
+    AppendLocalsHeader(body, fn.var_raw_types, fn.param_count);
 
     std::vector<ControlFrame> control_stack;
     std::size_t next_loop_idx = 0;
@@ -1054,6 +1100,242 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
     AppendSection(wasm, 10, code_section);
 
     return wasm;
+}
+
+bool EqualsAsciiCaseInsensitive(const char *lhs, const char *rhs) noexcept {
+    if (lhs == nullptr || rhs == nullptr) {
+        return false;
+    }
+    while (*lhs != '\0' && *rhs != '\0') {
+        char a = *lhs++;
+        char b = *rhs++;
+        if (a >= 'A' && a <= 'Z') {
+            a = static_cast<char>(a - 'A' + 'a');
+        }
+        if (b >= 'A' && b <= 'Z') {
+            b = static_cast<char>(b - 'A' + 'a');
+        }
+        if (a != b) {
+            return false;
+        }
+    }
+    return *lhs == '\0' && *rhs == '\0';
+}
+
+std::vector<std::uint8_t> WrapFunctionBody(std::span<const std::uint64_t> param_types,
+                                           std::uint64_t return_type,
+                                           const std::vector<std::uint8_t> &body) {
+    std::vector<std::uint8_t> wasm = {0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00};
+
+    std::vector<std::uint8_t> type_section;
+    AppendUleb128(type_section, 1);
+    type_section.push_back(0x60);
+    AppendUleb128(type_section, static_cast<std::uint32_t>(param_types.size()));
+    for (const auto pt : param_types) {
+        type_section.push_back(WasmValType(pt));
+    }
+    AppendUleb128(type_section, 1);
+    type_section.push_back(WasmValType(return_type));
+    AppendSection(wasm, 1, type_section);
+
+    AppendSection(wasm, 3, {0x01, 0x00});
+    AppendSection(wasm, 7, {0x01, 0x03, 'r', 'u', 'n', 0x00, 0x00});
+
+    std::vector<std::uint8_t> code_section;
+    AppendUleb128(code_section, 1);
+    AppendUleb128(code_section, static_cast<std::uint32_t>(body.size()));
+    code_section.insert(code_section.end(), body.begin(), body.end());
+    AppendSection(wasm, 10, code_section);
+    return wasm;
+}
+
+std::optional<LatentPlan> TranslateLatentFunction(const PackedFunctionView &fn,
+                                                  std::string *reject_reason) {
+    auto fail = [&](const char *msg) -> std::optional<LatentPlan> {
+        if (reject_reason != nullptr) {
+            *reject_reason = msg;
+        }
+        return std::nullopt;
+    };
+
+    if (fn.var_raw_types.empty() || fn.var_raw_types.size() > 256 ||
+        fn.param_count > fn.var_raw_types.size() || !IsSupportedScalarType(fn.return_raw_type)) {
+        return fail("unsupported latent signature");
+    }
+    for (const auto raw_type : fn.var_raw_types) {
+        if (!IsSupportedScalarType(raw_type) && raw_type != 0) {
+            return fail("unsupported local variable type");
+        }
+    }
+
+    std::vector<Instruction> insns;
+    if (!DecodeInstructions(fn, insns, reject_reason)) {
+        return std::nullopt;
+    }
+    if (insns.size() < 2 || insns.back().opcode != Opcode::kReturn ||
+        insns.back().operand_count != 1) {
+        return fail("missing trailing RETURN");
+    }
+
+    std::optional<std::size_t> wait_idx;
+    for (std::size_t i = 0; i + 1 < insns.size(); ++i) {
+        const auto &ins = insns[i];
+        if (ins.opcode == Opcode::kJmp || ins.opcode == Opcode::kJmpT ||
+            ins.opcode == Opcode::kJmpF || ins.opcode == Opcode::kReturn) {
+            return fail("control flow unsupported in latent lowering");
+        }
+        if (ins.opcode == Opcode::kCallStatic) {
+            if (wait_idx.has_value()) {
+                return fail("multiple CALLSTATIC calls");
+            }
+            if (ins.operands[0].kind != ArgKind::kString ||
+                ins.operands[1].kind != ArgKind::kString ||
+                !EqualsAsciiCaseInsensitive(ins.operands[0].string_value, "Utility") ||
+                !EqualsAsciiCaseInsensitive(ins.operands[1].string_value, "Wait") ||
+                ins.call_argc != 1 || ins.call_arg0.kind != ArgKind::kFloat) {
+                return fail("unsupported CALLSTATIC target");
+            }
+            float secs = 0.0f;
+            const std::uint32_t bits = ins.call_arg0.float_bits;
+            std::memcpy(&secs, &bits, sizeof(secs));
+            if (!(secs > 0.0f)) {
+                return fail("Utility.Wait requires positive duration");
+            }
+            wait_idx = i;
+        }
+    }
+    if (!wait_idx.has_value()) {
+        return fail("no Utility.Wait call");
+    }
+
+    const std::size_t split = *wait_idx;
+    const std::size_t var_count = fn.var_raw_types.size();
+    std::vector<bool> initialized(var_count, false);
+    for (std::uint16_t p = 0; p < fn.param_count; ++p) {
+        initialized[p] = true;
+    }
+
+    std::vector<std::uint8_t> body1;
+    AppendLocalsHeader(body1, fn.var_raw_types, fn.param_count);
+    for (std::size_t i = 0; i < split; ++i) {
+        if (!EmitInstruction(body1, insns[i], fn.var_raw_types, initialized)) {
+            return fail("invalid pre-wait instruction");
+        }
+    }
+
+    std::optional<std::uint32_t> retained_local;
+    std::vector<bool> post_written(var_count, false);
+    auto note_post_read = [&](const Operand &op) -> bool {
+        if (op.kind != ArgKind::kLocal) {
+            return true;
+        }
+        if (op.local_index >= var_count) {
+            return false;
+        }
+        if (post_written[op.local_index]) {
+            return true;
+        }
+        if (!retained_local.has_value()) {
+            if (!initialized[op.local_index]) {
+                return false;
+            }
+            retained_local = op.local_index;
+            return true;
+        }
+        return op.local_index == *retained_local;
+    };
+
+    for (std::size_t i = split + 1; i + 1 < insns.size(); ++i) {
+        const auto &ins = insns[i];
+        for (std::uint32_t opi = 1; opi < ins.operand_count; ++opi) {
+            if (!note_post_read(ins.operands[opi])) {
+                return fail("post-wait requires single retained local");
+            }
+        }
+        if (ins.operand_count >= 1 && ins.operands[0].kind == ArgKind::kLocal &&
+            ins.operands[0].local_index < var_count) {
+            post_written[ins.operands[0].local_index] = true;
+        }
+    }
+    if (!note_post_read(insns.back().operands[0])) {
+        return fail("post-wait RETURN requires single retained local");
+    }
+
+    const std::uint32_t ret_local_idx = retained_local.value_or(0);
+    const std::uint64_t retained_type = fn.var_raw_types[ret_local_idx];
+
+    Operand ret_op{};
+    ret_op.kind = ArgKind::kLocal;
+    ret_op.local_index = ret_local_idx;
+    EmitRead(body1, ret_op);
+    body1.push_back(0x0B);
+
+    std::vector<std::uint64_t> stage2_vars{retained_type};
+    std::vector<std::uint32_t> remap(var_count, 0);
+    remap[ret_local_idx] = 0;
+    for (std::size_t i = 0; i < var_count; ++i) {
+        if (i != ret_local_idx) {
+            remap[i] = static_cast<std::uint32_t>(stage2_vars.size());
+            stage2_vars.push_back(fn.var_raw_types[i]);
+        }
+    }
+
+    std::vector<bool> init2(stage2_vars.size(), false);
+    init2[0] = true;
+    std::vector<std::uint8_t> body2;
+    AppendLocalsHeader(body2, stage2_vars, 1);
+
+    auto remap_ins = [&](Instruction ins) {
+        for (std::uint32_t k = 0; k < ins.operand_count; ++k) {
+            if (ins.operands[k].kind == ArgKind::kLocal &&
+                ins.operands[k].local_index < var_count) {
+                ins.operands[k].local_index = remap[ins.operands[k].local_index];
+            }
+        }
+        return ins;
+    };
+
+    for (std::size_t i = split + 1; i + 1 < insns.size(); ++i) {
+        const auto remapped = remap_ins(insns[i]);
+        if (!EmitInstruction(body2, remapped, stage2_vars, init2)) {
+            return fail("invalid post-wait instruction");
+        }
+    }
+    const auto ret_remapped = remap_ins(insns.back());
+    if (!CheckTypedRead(ret_remapped.operands[0], fn.return_raw_type, stage2_vars, init2)) {
+        return fail("invalid post-wait RETURN");
+    }
+    EmitRead(body2, ret_remapped.operands[0]);
+    body2.push_back(0x0B);
+
+    LatentPlan plan;
+    plan.stage1_wasm =
+        WrapFunctionBody(std::span<const std::uint64_t>{fn.var_raw_types.data(), fn.param_count},
+                         retained_type, body1);
+    const std::array<std::uint64_t, 1> s2_params{retained_type};
+    plan.stage2_wasm = WrapFunctionBody(s2_params, fn.return_raw_type, body2);
+    plan.retained_raw_type = retained_type;
+    const std::uint32_t fbits = insns[split].call_arg0.float_bits;
+    std::memcpy(&plan.wait_seconds, &fbits, sizeof(plan.wait_seconds));
+    return plan;
+}
+
+void AppendLocalsHeader(std::vector<std::uint8_t> &body,
+                        std::span<const std::uint64_t> var_raw_types, std::uint16_t param_count) {
+    std::vector<std::pair<std::uint32_t, std::uint8_t>> local_groups;
+    for (std::size_t i = param_count; i < var_raw_types.size(); ++i) {
+        const std::uint8_t vt = WasmValType(var_raw_types[i]);
+        if (!local_groups.empty() && local_groups.back().second == vt) {
+            ++local_groups.back().first;
+        } else {
+            local_groups.emplace_back(1, vt);
+        }
+    }
+    AppendUleb128(body, static_cast<std::uint32_t>(local_groups.size()));
+    for (const auto &[count, vt] : local_groups) {
+        AppendUleb128(body, count);
+        body.push_back(vt);
+    }
 }
 
 } // namespace skyrim_wasm::runtime

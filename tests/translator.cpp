@@ -95,6 +95,15 @@ class BitWriter {
         write_bits(1, value ? 1U : 0U);
     }
 
+    void write_string(const char *str) {
+        write_bits(3, 2);
+        write_bits(62, reinterpret_cast<std::uintptr_t>(str) >> 2U);
+    }
+
+    void write_none() {
+        write_bits(3, 0);
+    }
+
     const std::uint64_t *data() const noexcept {
         return words_.data();
     }
@@ -706,13 +715,57 @@ bool TestHostCallbacks() {
     return Check(trapped, "Cancelled wait_ms should trap guest");
 }
 
+bool TestLatentLowering() {
+    alignas(8) static constexpr char kUtility[] = "Utility";
+    alignas(8) static constexpr char kWait[] = "Wait";
+
+    BitWriter bw;
+    bw.write_opcode(5); // IMUL acc(1), x(0), 3
+    bw.write_local(2, 1);
+    bw.write_local(2, 0);
+    bw.write_int(3);
+
+    bw.write_opcode(25); // CALLSTATIC Utility.Wait(5.0f)
+    bw.write_bits(9, 1);
+    bw.write_string(kUtility);
+    bw.write_string(kWait);
+    bw.write_none();
+    bw.write_float(5.0f);
+
+    bw.write_opcode(1); // IADD temp(2), acc(1), 7
+    bw.write_local(2, 2);
+    bw.write_local(2, 1);
+    bw.write_int(7);
+
+    bw.write_opcode(26); // RETURN temp(2)
+    bw.write_local(2, 2);
+
+    const std::array<std::uint64_t, 3> types{kTypeInt, kTypeInt, kTypeInt};
+    std::string reason;
+    const auto plan = skyrim_wasm::runtime::TranslateLatentFunction(
+        {bw.position(), 8, 2, 0, bw.data(), 1, types, kTypeInt}, &reason);
+    if (!Check(plan.has_value(), "TranslateLatentFunction should succeed")) {
+        return false;
+    }
+    if (!Check(plan->wait_seconds == 5.0f, "LatentPlan wait_seconds == 5.0f")) {
+        return false;
+    }
+
+    const PreparedGuest s1(plan->stage1_wasm);
+    const PreparedGuest s2(plan->stage2_wasm);
+    const std::int32_t acc = s1.invoke(16);
+    const std::int32_t final_val = s2.invoke(acc);
+    return Check(acc == 48 && final_val == 55, "S6 stage1(16)==48 and stage2(48)==55");
+}
+
 } // namespace
 
 int main() {
     try {
         if (!TestAffine() || !TestSumLoop() || !TestNegateAndLargeInt() || !TestIntDivAndMod() ||
             !TestFloatArithmeticAndMultiArg() || !TestNotAndCmpEq() ||
-            !TestForwardBranchesIfElseAndLoop() || !TestRejections() || !TestHostCallbacks()) {
+            !TestForwardBranchesIfElseAndLoop() || !TestRejections() || !TestHostCallbacks() ||
+            !TestLatentLowering()) {
             return 1;
         }
         std::puts("Translator checks passed.");
