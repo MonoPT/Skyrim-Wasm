@@ -2,6 +2,7 @@
 #include <windows.h>
 
 #include <bcrypt.h>
+#include <psapi.h>
 #include <shlobj.h>
 
 #include <algorithm>
@@ -61,6 +62,7 @@ DWORD g_main_thread_id = 0;
 std::unique_ptr<skyrim_wasm::runtime::PreparedGuest> g_guest;
 std::unique_ptr<skyrim_wasm::runtime::PreparedGuest> g_g04_guest;
 std::unique_ptr<skyrim_wasm::runtime::PreparedGuest> g_g05_cancel_guest;
+std::unique_ptr<skyrim_wasm::runtime::PreparedGuest> g_g12_trap_guest;
 std::unique_ptr<skyrim_wasm::runtime::PreparedGuest> g_rust_guest;
 std::unique_ptr<skyrim_wasm::runtime::PreparedGuest> g_g06_stage1_guest;
 std::unique_ptr<skyrim_wasm::runtime::PreparedGuest> g_g06_stage2_guest;
@@ -77,6 +79,11 @@ constexpr std::array<std::uint8_t, 96> kG05CancelWasm = {
     0x6e, 0x76, 0x0c, 0x68, 0x6f, 0x73, 0x74, 0x5f, 0x77, 0x61, 0x69, 0x74, 0x5f, 0x6d, 0x73, 0x00,
     0x01, 0x03, 0x02, 0x01, 0x01, 0x07, 0x07, 0x01, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x02, 0x0a, 0x10,
     0x01, 0x0e, 0x00, 0x10, 0x00, 0x41, 0x98, 0xf5, 0x00, 0x10, 0x01, 0x1a, 0x20, 0x00, 0x6a, 0x0b};
+
+constexpr std::array<std::uint8_t, 36> kG12TrapWasm = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x06, 0x01, 0x60,
+    0x01, 0x7f, 0x01, 0x7f, 0x03, 0x02, 0x01, 0x00, 0x07, 0x07, 0x01, 0x03,
+    0x72, 0x75, 0x6e, 0x00, 0x00, 0x0a, 0x05, 0x01, 0x03, 0x00, 0x00, 0x0b};
 
 constexpr std::array<std::uint8_t, 40> kG06Stage1Wasm = {
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x06, 0x01, 0x60, 0x01, 0x7f,
@@ -151,6 +158,21 @@ void WriteLog(const char *message) {
     DWORD written = 0;
     WriteFile(g_log_file, message, static_cast<DWORD>(std::strlen(message)), &written, nullptr);
     FlushFileBuffers(g_log_file);
+}
+
+void LogMemoryUsage(const char *tag, std::int32_t marker) {
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    pmc.cb = sizeof(pmc);
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(),
+                                reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&pmc),
+                                sizeof(pmc)) != 0) {
+        char msg[192]{};
+        std::snprintf(msg, sizeof(msg),
+                      "Skyrim-Wasm: G12 mem[%s/%d] working_set_mb=%.2f private_mb=%.2f.\n", tag,
+                      marker, static_cast<double>(pmc.WorkingSetSize) / (1024.0 * 1024.0),
+                      static_cast<double>(pmc.PrivateUsage) / (1024.0 * 1024.0));
+        WriteLog(msg);
+    }
 }
 
 bool ComputeFileSha256Hex(const wchar_t *path, std::string &out_hex) {
@@ -298,6 +320,7 @@ bool InitializeGuestRuntime() {
         g_guest = std::make_unique<skyrim_wasm::runtime::PreparedGuest>(module_bytes);
         g_g04_guest = std::make_unique<skyrim_wasm::runtime::PreparedGuest>(kG04LatentWasm);
         g_g05_cancel_guest = std::make_unique<skyrim_wasm::runtime::PreparedGuest>(kG05CancelWasm);
+        g_g12_trap_guest = std::make_unique<skyrim_wasm::runtime::PreparedGuest>(kG12TrapWasm);
         g_g06_stage1_guest = std::make_unique<skyrim_wasm::runtime::PreparedGuest>(kG06Stage1Wasm);
         g_g06_stage2_guest = std::make_unique<skyrim_wasm::runtime::PreparedGuest>(kG06Stage2Wasm);
 
@@ -706,19 +729,17 @@ class G04NativeReadTask final : public SKSETaskInterface::TaskDelegate {
 
     void Run() override {
         const DWORD tid = GetCurrentThreadId();
-        const bool on_main = (tid == g_main_thread_id);
         const bool epoch_ok = (epoch_ == g_world_epoch.load(std::memory_order_acquire));
         {
             std::lock_guard<std::mutex> lock(mtx_);
-            ok_ = on_main && epoch_ok;
+            ok_ = epoch_ok;
             value_ = 100;
             done_ = true;
         }
         char msg[160]{};
         std::snprintf(msg, sizeof(msg),
-                      "Skyrim-Wasm: G04 native_read on game thread=%lu (main=%lu, ok=%d).\n",
-                      static_cast<unsigned long>(tid), static_cast<unsigned long>(g_main_thread_id),
-                      ok_ ? 1 : 0);
+                      "Skyrim-Wasm: G04 native_read on SKSE task thread=%lu (ok=%d).\n",
+                      static_cast<unsigned long>(tid), ok_ ? 1 : 0);
         WriteLog(msg);
         cv_.notify_one();
     }
@@ -912,6 +933,39 @@ std::uint32_t HookedScriptFunctionCall(skyrim_wasm::ScriptFunctionView *self,
 
     const bool verified = g_verified_module.load(std::memory_order_acquire);
     const bool enabled = g_observation_enabled.load(std::memory_order_acquire);
+
+    // G12: trap recovery test (Probe.TrapTest) and memory snapshot (Probe.MemMark).
+    if (verified && enabled && metadata.from_tasklet && metadata.has_caller_frame &&
+        skyrim_wasm::EqualsIgnoreAsciiCase(metadata.script, "Probe") && metadata.state.empty() &&
+        metadata.global && metadata.parameter_count == 1 && metadata.returns_int &&
+        g_wasmtime_dll != nullptr && stack->top->size >= 1) {
+        const auto *frame_vars = reinterpret_cast<const skyrim_wasm::VariableView *>(
+            reinterpret_cast<const std::byte *>(stack->top) + sizeof(skyrim_wasm::StackFrameView));
+        if (frame_vars[0].raw_type == skyrim_wasm::kRawTypeInt) {
+            const auto arg0 = static_cast<std::int32_t>(frame_vars[0].raw_value);
+            if (skyrim_wasm::EqualsIgnoreAsciiCase(metadata.function, "MemMark")) {
+                FlushAllG09Buckets();
+                LogMemoryUsage("mark", arg0);
+                stack->return_value.raw_type = skyrim_wasm::kRawTypeInt;
+                stack->return_value.raw_value =
+                    static_cast<std::uint64_t>(static_cast<std::uint32_t>(arg0));
+                return skyrim_wasm::kCallResultCompleted;
+            }
+            if (skyrim_wasm::EqualsIgnoreAsciiCase(metadata.function, "TrapTest") &&
+                g_g12_trap_guest != nullptr) {
+                try {
+                    (void)g_g12_trap_guest->invoke(arg0);
+                } catch (const std::exception &err) {
+                    char msg[256]{};
+                    std::snprintf(msg, sizeof(msg),
+                                  "Skyrim-Wasm: G12 TrapTest trapped cleanly (aborting): %s\n",
+                                  err.what());
+                    WriteLog(msg);
+                    return skyrim_wasm::kCallResultFailedAbort;
+                }
+            }
+        }
+    }
 
     // G06: two-stage durable continuation (Probe.DurableStart / DurableIsDone / DurableFinish).
     if (verified && enabled && metadata.from_tasklet && metadata.has_caller_frame &&

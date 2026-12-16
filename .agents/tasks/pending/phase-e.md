@@ -1,6 +1,6 @@
 # Phase E & M0–M3 Queue Tracker
 
-**Current status (2026-12-16)** — Unblocked and active in `pending/`. **G01–G09 (with G07 verified for `Probe` and generalized in G08)** passed in Skyrim 1.6.1170 / SKSE 2.2.6 / OpenPapyrus AE 1.1.0. Only deferred gates **G10–G12** remain open.
+**Current status (2026-12-16)** — Unblocked and active in `pending/`. **G01–G09 (with G07 verified for `Probe` and generalized in G08) and G12** passed in Skyrim 1.6.1170 / SKSE 2.2.6 / OpenPapyrus AE 1.1.0. Only deferred gates **G10** (multi-plugin API) and **G11** (other Skyrim runtimes) remain open.
 
 ## Prioritized Queue & Parallelism
 
