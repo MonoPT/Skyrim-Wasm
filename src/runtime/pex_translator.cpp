@@ -46,8 +46,12 @@ enum class Opcode : std::uint8_t {
     kJmp = 20,
     kJmpT = 21,
     kJmpF = 22,
+    kCallMethod = 23,
+    kCallParent = 24,
     kCallStatic = 25,
     kReturn = 26,
+    kPropGet = 28,
+    kPropSet = 29,
 };
 
 enum class ArgKind : std::uint8_t {
@@ -228,8 +232,20 @@ bool DecodeInstructions(const PackedFunctionView &fn, std::vector<Instruction> &
         return false;
     };
 
-    if (fn.instructions == nullptr || fn.num_instruction_bits == 0 ||
-        fn.jump_target_bit_count > 32) {
+    if (fn.jump_target_bit_count > 32 ||
+        (fn.num_instruction_bits > 0 && fn.instructions == nullptr)) {
+        return fail("invalid stream header");
+    }
+    if (fn.num_instruction_bits == 0) {
+        if (fn.return_raw_type == kRawTypeNone) {
+            Instruction ret{};
+            ret.bit_offset = 0;
+            ret.opcode = Opcode::kReturn;
+            ret.operand_count = 1;
+            ret.operands[0].kind = ArgKind::kNone;
+            out.push_back(ret);
+            return true;
+        }
         return fail("invalid stream header");
     }
 
@@ -307,23 +323,26 @@ bool DecodeInstructions(const PackedFunctionView &fn, std::vector<Instruction> &
             ins.jump_bit_target = static_cast<std::uint32_t>(target);
             break;
         }
+        case Opcode::kCallMethod:
+        case Opcode::kCallParent:
         case Opcode::kCallStatic: {
             std::uint64_t argc_raw = 0;
-            if (!reader.read_bits(9, argc_raw) || argc_raw > 16) {
-                return fail("bad CALLSTATIC arg count");
+            if (!reader.read_bits(9, argc_raw) || argc_raw > 64) {
+                return fail("bad call arg count");
             }
-            ins.operand_count = 3;
-            for (std::uint32_t i = 0; i < 3; ++i) {
+            const std::uint32_t fixed = (ins.opcode == Opcode::kCallParent) ? 2U : 3U;
+            ins.operand_count = fixed;
+            for (std::uint32_t i = 0; i < fixed; ++i) {
                 if (!ReadOperand(reader, fn.local_var_bit_count, fn.member_var_bit_count,
                                  ins.operands[i])) {
-                    return fail("bad CALLSTATIC operand");
+                    return fail("bad call operand");
                 }
             }
             ins.call_argc = static_cast<std::uint32_t>(argc_raw);
             for (std::uint32_t a = 0; a < ins.call_argc; ++a) {
                 Operand arg{};
                 if (!ReadOperand(reader, fn.local_var_bit_count, fn.member_var_bit_count, arg)) {
-                    return fail("bad CALLSTATIC arg");
+                    return fail("bad call arg");
                 }
                 if (a == 0) {
                     ins.call_arg0 = arg;
@@ -331,6 +350,16 @@ bool DecodeInstructions(const PackedFunctionView &fn, std::vector<Instruction> &
             }
             break;
         }
+        case Opcode::kPropGet:
+        case Opcode::kPropSet:
+            ins.operand_count = 3;
+            for (std::uint32_t i = 0; i < 3; ++i) {
+                if (!ReadOperand(reader, fn.local_var_bit_count, fn.member_var_bit_count,
+                                 ins.operands[i])) {
+                    return fail("bad property operand");
+                }
+            }
+            break;
         case Opcode::kReturn:
             ins.operand_count = 1;
             if (!ReadOperand(reader, fn.local_var_bit_count, fn.member_var_bit_count,
@@ -350,7 +379,36 @@ bool DecodeInstructions(const PackedFunctionView &fn, std::vector<Instruction> &
     }
 
     if (out.empty()) {
+        if (fn.return_raw_type == kRawTypeNone && fn.num_instruction_bits == 0) {
+            Instruction ret{};
+            ret.bit_offset = 0;
+            ret.opcode = Opcode::kReturn;
+            ret.operand_count = 1;
+            ret.operands[0].kind = ArgKind::kNone;
+            out.push_back(ret);
+            return true;
+        }
         return fail("empty stream");
+    }
+
+    bool needs_implicit_return = (out.back().opcode != Opcode::kReturn);
+    if (!needs_implicit_return) {
+        for (const auto &ins : out) {
+            if ((ins.opcode == Opcode::kJmp || ins.opcode == Opcode::kJmpT ||
+                 ins.opcode == Opcode::kJmpF) &&
+                ins.jump_bit_target == fn.num_instruction_bits) {
+                needs_implicit_return = true;
+                break;
+            }
+        }
+    }
+    if (fn.return_raw_type == kRawTypeNone && needs_implicit_return) {
+        Instruction ret{};
+        ret.bit_offset = fn.num_instruction_bits;
+        ret.opcode = Opcode::kReturn;
+        ret.operand_count = 1;
+        ret.operands[0].kind = ArgKind::kNone;
+        out.push_back(ret);
     }
 
     for (std::size_t idx = 0; idx < out.size(); ++idx) {
@@ -370,9 +428,10 @@ bool DecodeInstructions(const PackedFunctionView &fn, std::vector<Instruction> &
         if (!matched) {
             char buf[128]{};
             std::snprintf(buf, sizeof(buf),
-                          "unmatched jump target=%u (jbits=%u) at idx=%zu bit=%u (count=%zu)",
-                          ins.jump_bit_target, fn.jump_target_bit_count, idx, ins.bit_offset,
-                          out.size());
+                          "unmatched jump target=%u (jbits=%u, nbits=%u) at idx=%zu bit=%u "
+                          "(count=%zu)",
+                          ins.jump_bit_target, fn.jump_target_bit_count, fn.num_instruction_bits,
+                          idx, ins.bit_offset, out.size());
             return fail(buf);
         }
     }
@@ -878,6 +937,59 @@ void AppendLocalsHeader(std::vector<std::uint8_t> &body,
     }
 }
 
+bool EqualsIgnoreCase(std::string_view lhs, std::string_view rhs) noexcept {
+    if (lhs.size() != rhs.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < lhs.size(); ++i) {
+        char a = lhs[i];
+        char b = rhs[i];
+        if (a >= 'A' && a <= 'Z') {
+            a = static_cast<char>(a - 'A' + 'a');
+        }
+        if (b >= 'A' && b <= 'Z') {
+            b = static_cast<char>(b - 'A' + 'a');
+        }
+        if (a != b) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::optional<std::int32_t> LookupActorValueIndex(const char *name) noexcept {
+    if (name == nullptr) {
+        return std::nullopt;
+    }
+
+    struct AvEntry {
+        const char *name;
+        std::int32_t index;
+    };
+
+    static constexpr AvEntry kTable[] = {
+        {"OneHanded", 6},    {"TwoHanded", 7},    {"Marksman", 8},     {"Block", 9},
+        {"Smithing", 10},    {"HeavyArmor", 11},  {"LightArmor", 12},  {"Pickpocket", 13},
+        {"Lockpicking", 14}, {"Sneak", 15},       {"Alchemy", 16},     {"Speechcraft", 17},
+        {"Alteration", 18},  {"Conjuration", 19}, {"Destruction", 20}, {"Illusion", 21},
+        {"Restoration", 22}, {"Enchanting", 23},  {"Health", 24},      {"Magicka", 25},
+        {"Stamina", 26},     {"SpeedMult", 30},   {"CarryWeight", 32}, {"DamageResist", 38},
+        {"MagicResist", 43},
+    };
+    for (const auto &entry : kTable) {
+        if (EqualsIgnoreCase(name, entry.name)) {
+            return entry.index;
+        }
+    }
+    return std::nullopt;
+}
+
+struct HostImportSpec {
+    std::string_view name;
+    std::vector<std::uint8_t> params;
+    std::uint8_t result{0x7F};
+};
+
 } // namespace
 
 std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFunctionView &fn,
@@ -974,6 +1086,167 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
 
     std::vector<std::uint8_t> body;
     AppendLocalsHeader(body, fn.var_raw_types, fn.param_count);
+
+    std::vector<HostImportSpec> imports;
+    auto require_import = [&](std::string_view name, std::initializer_list<std::uint8_t> params,
+                              std::uint8_t result) -> std::uint32_t {
+        for (std::size_t i = 0; i < imports.size(); ++i) {
+            if (imports[i].name == name) {
+                return static_cast<std::uint32_t>(i);
+            }
+        }
+        imports.push_back(HostImportSpec{name, std::vector<std::uint8_t>(params), result});
+        return static_cast<std::uint32_t>(imports.size() - 1);
+    };
+
+    auto can_write_call_dest = [&](const Operand &dst, std::uint64_t expected_type) -> bool {
+        if (dst.kind == ArgKind::kNone) {
+            return true;
+        }
+        return dst.kind == ArgKind::kLocal && dst.local_index < fn.var_raw_types.size() &&
+               fn.var_raw_types[dst.local_index] == expected_type;
+    };
+
+    auto emit_call_dest = [&](const Operand &dst, std::uint64_t expected_type) -> bool {
+        if (dst.kind == ArgKind::kNone) {
+            body.push_back(0x1A); // drop
+            return true;
+        }
+        if (dst.kind == ArgKind::kLocal && dst.local_index < fn.var_raw_types.size() &&
+            fn.var_raw_types[dst.local_index] == expected_type) {
+            initialized[dst.local_index] = true;
+            body.push_back(0x21); // local.set
+            AppendUleb128(body, dst.local_index);
+            return true;
+        }
+        return false;
+    };
+
+    auto emit_call_method = [&](const Instruction &ins) -> bool {
+        if (ins.operands[0].kind != ArgKind::kString || ins.operands[0].string_value == nullptr) {
+            return false;
+        }
+        const bool is_self_receiver =
+            (ins.operands[1].kind == ArgKind::kMember && ins.operands[1].local_index == 0) ||
+            (ins.operands[1].kind == ArgKind::kString && ins.operands[1].string_value != nullptr &&
+             EqualsIgnoreCase(ins.operands[1].string_value, "self"));
+        const bool is_member_receiver =
+            (ins.operands[1].kind == ArgKind::kMember && ins.operands[1].local_index >= 2);
+        if (!is_self_receiver && !is_member_receiver) {
+            return false;
+        }
+
+        auto emit_receiver_form_id = [&]() {
+            if (is_self_receiver) {
+                const std::uint32_t self_idx = require_import("host_self_form_id", {}, 0x7F);
+                body.push_back(0x10);
+                AppendUleb128(body, self_idx);
+            } else {
+                const std::uint32_t mem_idx = require_import("host_member_form_id", {0x7F}, 0x7F);
+                body.push_back(0x41); // i32.const
+                AppendSleb128(body, static_cast<std::int32_t>(ins.operands[1].local_index));
+                body.push_back(0x10);
+                AppendUleb128(body, mem_idx);
+            }
+        };
+
+        const std::string_view method = ins.operands[0].string_value;
+
+        // GlobalVariable getters (self on GlobalVariable, or any GlobalVariable mem(k) property)
+        if ((is_member_receiver || EqualsIgnoreCase(fn.object_name, "GlobalVariable")) &&
+            ins.call_argc == 0 &&
+            (EqualsIgnoreCase(method, "GetValue") || EqualsIgnoreCase(method, "GetValueInt"))) {
+            const bool as_int = EqualsIgnoreCase(method, "GetValueInt");
+            const std::uint64_t ret_type = as_int ? kRawTypeInt : kRawTypeFloat;
+            if (!can_write_call_dest(ins.operands[2], ret_type)) {
+                return false;
+            }
+            const std::uint32_t fn_idx = require_import("host_read_global_f32", {0x7F}, 0x7D);
+            emit_receiver_form_id();
+            body.push_back(0x10);
+            AppendUleb128(body, fn_idx);
+            if (as_int) {
+                body.push_back(0xA8); // i32.trunc_f32_s
+            }
+            return emit_call_dest(ins.operands[2], ret_type);
+        }
+
+        // Quest getters (self on Quest, or any Quest mem(k) property)
+        if (is_member_receiver || EqualsIgnoreCase(fn.object_name, "Quest")) {
+            if ((EqualsIgnoreCase(method, "GetCurrentStageID") ||
+                 EqualsIgnoreCase(method, "GetStage")) &&
+                ins.call_argc == 0 && can_write_call_dest(ins.operands[2], kRawTypeInt)) {
+                const std::uint32_t fn_idx = require_import("host_get_quest_stage", {0x7F}, 0x7F);
+                emit_receiver_form_id();
+                body.push_back(0x10);
+                AppendUleb128(body, fn_idx);
+                return emit_call_dest(ins.operands[2], kRawTypeInt);
+            }
+            if ((EqualsIgnoreCase(method, "IsStageDone") ||
+                 EqualsIgnoreCase(method, "GetStageDone")) &&
+                ins.call_argc == 1 &&
+                CheckTypedRead(ins.call_arg0, kRawTypeInt, fn.var_raw_types, initialized) &&
+                can_write_call_dest(ins.operands[2], kRawTypeBool)) {
+                const std::uint32_t fn_idx =
+                    require_import("host_is_quest_stage_done", {0x7F, 0x7F}, 0x7F);
+                emit_receiver_form_id();
+                EmitRead(body, ins.call_arg0);
+                body.push_back(0x10);
+                AppendUleb128(body, fn_idx);
+                return emit_call_dest(ins.operands[2], kRawTypeBool);
+            }
+            if (EqualsIgnoreCase(method, "IsCompleted") && ins.call_argc == 0 &&
+                can_write_call_dest(ins.operands[2], kRawTypeBool)) {
+                const std::uint32_t fn_idx =
+                    require_import("host_is_quest_completed", {0x7F}, 0x7F);
+                emit_receiver_form_id();
+                body.push_back(0x10);
+                AppendUleb128(body, fn_idx);
+                return emit_call_dest(ins.operands[2], kRawTypeBool);
+            }
+        }
+
+        // ObjectReference / Actor getters
+        if ((is_member_receiver || EqualsIgnoreCase(fn.object_name, "ObjectReference") ||
+             EqualsIgnoreCase(fn.object_name, "Actor")) &&
+            EqualsIgnoreCase(method, "GetPositionZ") && ins.call_argc == 0 &&
+            can_write_call_dest(ins.operands[2], kRawTypeFloat)) {
+            const std::uint32_t fn_idx = require_import("host_get_ref_pos_z", {0x7F}, 0x7D);
+            emit_receiver_form_id();
+            body.push_back(0x10);
+            AppendUleb128(body, fn_idx);
+            return emit_call_dest(ins.operands[2], kRawTypeFloat);
+        }
+
+        if ((is_member_receiver || EqualsIgnoreCase(fn.object_name, "Actor")) &&
+            EqualsIgnoreCase(method, "GetActorValue") && ins.call_argc == 1 &&
+            ins.call_arg0.kind == ArgKind::kString &&
+            can_write_call_dest(ins.operands[2], kRawTypeFloat)) {
+            const auto av_index = LookupActorValueIndex(ins.call_arg0.string_value);
+            if (!av_index.has_value()) {
+                return false;
+            }
+            const std::uint32_t fn_idx = require_import("host_get_actor_value", {0x7F, 0x7F}, 0x7D);
+            emit_receiver_form_id();
+            body.push_back(0x41);
+            AppendSleb128(body, *av_index);
+            body.push_back(0x10);
+            AppendUleb128(body, fn_idx);
+            return emit_call_dest(ins.operands[2], kRawTypeFloat);
+        }
+
+        if ((is_member_receiver || EqualsIgnoreCase(fn.object_name, "Actor")) &&
+            EqualsIgnoreCase(method, "IsOnMount") && ins.call_argc == 0 &&
+            can_write_call_dest(ins.operands[2], kRawTypeBool)) {
+            const std::uint32_t fn_idx = require_import("host_is_actor_on_mount", {0x7F}, 0x7F);
+            emit_receiver_form_id();
+            body.push_back(0x10);
+            AppendUleb128(body, fn_idx);
+            return emit_call_dest(ins.operands[2], kRawTypeBool);
+        }
+
+        return false;
+    };
 
     std::vector<ControlFrame> control_stack;
     std::size_t next_loop_idx = 0;
@@ -1146,6 +1419,46 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
             continue;
         }
 
+        if (ins.opcode == Opcode::kCallMethod && emit_call_method(ins)) {
+            continue;
+        }
+
+        if (ins.opcode == Opcode::kCallMethod || ins.opcode == Opcode::kCallParent ||
+            ins.opcode == Opcode::kCallStatic || ins.opcode == Opcode::kPropGet ||
+            ins.opcode == Opcode::kPropSet) {
+            auto fmt_op = [](const Operand &op, char *out, std::size_t out_size) {
+                switch (op.kind) {
+                case ArgKind::kNone:
+                    std::snprintf(out, out_size, "none");
+                    break;
+                case ArgKind::kString:
+                    std::snprintf(out, out_size, "str(%s)",
+                                  op.string_value != nullptr ? op.string_value : "");
+                    break;
+                case ArgKind::kLocal:
+                    std::snprintf(out, out_size, "loc(%u)", op.local_index);
+                    break;
+                case ArgKind::kMember:
+                    std::snprintf(out, out_size, "mem(%u)", op.local_index);
+                    break;
+                default:
+                    std::snprintf(out, out_size, "k(%u)", static_cast<unsigned>(op.kind));
+                    break;
+                }
+            };
+            char op0[48]{};
+            char op1[48]{};
+            char op2[48]{};
+            fmt_op(ins.operands[0], op0, sizeof(op0));
+            fmt_op(ins.operands[1], op1, sizeof(op1));
+            fmt_op(ins.operands[2], op2, sizeof(op2));
+            char buf[192]{};
+            std::snprintf(buf, sizeof(buf), "unsupported opcode %u at bit %u [%s, %s, %s, argc=%u]",
+                          static_cast<unsigned>(ins.opcode), ins.bit_offset, op0, op1, op2,
+                          ins.call_argc);
+            return fail(buf);
+        }
+
         if (!EmitInstruction(body, ins, fn.var_raw_types, initialized)) {
             return fail("invalid instruction operands");
         }
@@ -1165,9 +1478,9 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
 
     std::vector<std::uint8_t> wasm = {0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00};
 
-    // Type section: (params...) -> result
+    // Type section: type 0 = run(params...) -> result, types 1..K = host imports
     std::vector<std::uint8_t> type_section;
-    AppendUleb128(type_section, 1);
+    AppendUleb128(type_section, static_cast<std::uint32_t>(1 + imports.size()));
     type_section.push_back(0x60);
     AppendUleb128(type_section, fn.param_count);
     for (std::uint16_t i = 0; i < fn.param_count; ++i) {
@@ -1179,12 +1492,40 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
         AppendUleb128(type_section, 1);
         type_section.push_back(WasmValType(fn.return_raw_type));
     }
+    for (const auto &imp : imports) {
+        type_section.push_back(0x60);
+        AppendUleb128(type_section, static_cast<std::uint32_t>(imp.params.size()));
+        for (const auto p : imp.params) {
+            type_section.push_back(p);
+        }
+        AppendUleb128(type_section, 1);
+        type_section.push_back(imp.result);
+    }
     AppendSection(wasm, 1, type_section);
+
+    if (!imports.empty()) {
+        std::vector<std::uint8_t> import_section;
+        AppendUleb128(import_section, static_cast<std::uint32_t>(imports.size()));
+        for (std::size_t i = 0; i < imports.size(); ++i) {
+            import_section.push_back(0x03);
+            import_section.push_back('e');
+            import_section.push_back('n');
+            import_section.push_back('v');
+            AppendUleb128(import_section, static_cast<std::uint32_t>(imports[i].name.size()));
+            import_section.insert(import_section.end(), imports[i].name.begin(),
+                                  imports[i].name.end());
+            import_section.push_back(0x00); // func
+            AppendUleb128(import_section, static_cast<std::uint32_t>(i + 1));
+        }
+        AppendSection(wasm, 2, import_section);
+    }
 
     // Function section: 1 func of type 0
     AppendSection(wasm, 3, {0x01, 0x00});
-    // Export section: "run" -> func 0
-    AppendSection(wasm, 7, {0x01, 0x03, 'r', 'u', 'n', 0x00, 0x00});
+    // Export section: "run" -> func imports.size()
+    std::vector<std::uint8_t> export_section = {0x01, 0x03, 'r', 'u', 'n', 0x00};
+    AppendUleb128(export_section, static_cast<std::uint32_t>(imports.size()));
+    AppendSection(wasm, 7, export_section);
     // Code section
     std::vector<std::uint8_t> code_section;
     AppendUleb128(code_section, 1);

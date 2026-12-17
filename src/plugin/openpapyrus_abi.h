@@ -38,16 +38,32 @@ static_assert(sizeof(VariableView) == 0x10);
 static_assert(offsetof(VariableView, raw_type) == 0x00);
 static_assert(offsetof(VariableView, raw_value) == 0x08);
 
+struct ScriptObjectView {
+    std::uint32_t flags;
+    std::uint32_t pad_04;
+    const void *type_info;
+    const char *current_state;
+    std::uint64_t owning_stack;
+    std::uint64_t handle;
+};
+
+static_assert(offsetof(ScriptObjectView, handle) == 0x20);
+
 struct StackFrameView {
     const void *parent;
     const StackFrameView *previous_frame;
-    std::byte reserved_10[0x28];
+    const void *owning_function;
+    const void *owning_object_type;
+    std::uint32_t instruction_pointer;
+    std::uint32_t pad_24;
+    VariableView self;
     std::uint32_t size;
     std::byte reserved_3c[0x04];
 };
 
 static_assert(sizeof(StackFrameView) == 0x40);
 static_assert(offsetof(StackFrameView, previous_frame) == 0x08);
+static_assert(offsetof(StackFrameView, self) == 0x28);
 static_assert(offsetof(StackFrameView, size) == 0x38);
 
 struct StackView {

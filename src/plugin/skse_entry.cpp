@@ -592,6 +592,7 @@ TranslatedEntry GetOrTranslateEntry(const skyrim_wasm::ScriptFunctionView *self)
         self->parameter_count,
         raw_types,
         self->return_type,
+        self->object_name != nullptr ? std::string_view{self->object_name} : std::string_view{},
     };
 
     std::string reject_reason;
@@ -1036,11 +1037,25 @@ template <typename Fn> class MainThreadLambdaTask final : public SKSETaskInterfa
     Fn fn_;
 };
 
+thread_local const G04InvocationContext *t_sync_ctx = nullptr;
+thread_local std::uint32_t t_sync_self_form_id = 0;
+thread_local const void *t_sync_self_obj = nullptr;
+
+const G04InvocationContext *ResolveCtx(void *user_data) noexcept {
+    return user_data != nullptr ? static_cast<const G04InvocationContext *>(user_data) : t_sync_ctx;
+}
+
 template <typename Fn> bool RunMainThreadTask(const G04InvocationContext *ctx, Fn &&fn) {
-    if (ctx == nullptr || g_task_interface == nullptr || g_task_interface->AddTask == nullptr) {
+    if (ctx == nullptr) {
         return false;
     }
     if (ctx->epoch != g_world_epoch.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (GetCurrentThreadId() == g_main_thread_id) {
+        return fn();
+    }
+    if (g_task_interface == nullptr || g_task_interface->AddTask == nullptr) {
         return false;
     }
     std::mutex mtx;
@@ -1103,7 +1118,7 @@ bool G04ReadGlobalI32Callback(void *user_data, std::uint32_t form_id, std::int32
 
 bool G04GetActorValueCallback(void *user_data, std::uint32_t form_id, std::uint32_t av_index,
                               float *out_value) {
-    const auto *ctx = static_cast<const G04InvocationContext *>(user_data);
+    const auto *ctx = ResolveCtx(user_data);
     if (out_value == nullptr) {
         return false;
     }
@@ -1132,7 +1147,7 @@ bool G04GetActorValueCallback(void *user_data, std::uint32_t form_id, std::uint3
 }
 
 bool G04GetRefPosZCallback(void *user_data, std::uint32_t form_id, float *out_value) {
-    const auto *ctx = static_cast<const G04InvocationContext *>(user_data);
+    const auto *ctx = ResolveCtx(user_data);
     if (out_value == nullptr) {
         return false;
     }
@@ -1173,6 +1188,162 @@ void G04NotifyCallback(void *user_data, const char *msg, std::size_t len) {
     char log_msg[256]{};
     std::snprintf(log_msg, sizeof(log_msg), "Skyrim-Wasm: [notify] %s\n", text.c_str());
     WriteLog(log_msg);
+}
+
+bool G08GetSelfFormIdCallback(void *, std::uint32_t *out_form_id) {
+    if (out_form_id == nullptr || t_sync_self_form_id == 0) {
+        return false;
+    }
+    *out_form_id = t_sync_self_form_id;
+    return true;
+}
+
+bool G08ReadGlobalF32Callback(void *user_data, std::uint32_t form_id, float *out_value) {
+    const auto *ctx = ResolveCtx(user_data);
+    if (out_value == nullptr) {
+        return false;
+    }
+    float val = 0.0f;
+    const bool ok = RunMainThreadTask(ctx, [form_id, &val]() -> bool {
+#if defined(SKYRIM_WASM_USE_COMMONLIB)
+        if (auto *global = RE::TESForm::LookupByID<RE::TESGlobal>(form_id)) {
+            val = global->value;
+            return true;
+        }
+#else
+        (void)form_id;
+#endif
+        return false;
+    });
+    *out_value = val;
+    return ok;
+}
+
+bool G08GetQuestStageCallback(void *user_data, std::uint32_t form_id, std::int32_t *out_stage) {
+    const auto *ctx = ResolveCtx(user_data);
+    if (out_stage == nullptr) {
+        return false;
+    }
+    std::int32_t stage = 0;
+    const bool ok = RunMainThreadTask(ctx, [form_id, &stage]() -> bool {
+#if defined(SKYRIM_WASM_USE_COMMONLIB)
+        if (auto *quest = RE::TESForm::LookupByID<RE::TESQuest>(form_id)) {
+            stage = static_cast<std::int32_t>(quest->GetCurrentStageID());
+            return true;
+        }
+#else
+        (void)form_id;
+#endif
+        return false;
+    });
+    *out_stage = stage;
+    return ok;
+}
+
+bool G08IsQuestStageDoneCallback(void *user_data, std::uint32_t form_id, std::int32_t stage_id,
+                                 bool *out_done) {
+    const auto *ctx = ResolveCtx(user_data);
+    if (out_done == nullptr || stage_id < 0 || stage_id > 0xFFFF) {
+        return false;
+    }
+    bool done = false;
+    const bool ok = RunMainThreadTask(ctx, [form_id, stage_id, &done]() -> bool {
+#if defined(SKYRIM_WASM_USE_COMMONLIB)
+        if (auto *quest = RE::TESForm::LookupByID<RE::TESQuest>(form_id)) {
+            if (quest->executedStages != nullptr) {
+                for (const auto &entry : *quest->executedStages) {
+                    if (entry.data.index == static_cast<std::uint16_t>(stage_id) &&
+                        static_cast<bool>(entry)) {
+                        done = true;
+                        break;
+                    }
+                }
+            }
+            return true;
+        }
+#else
+        (void)form_id;
+#endif
+        return false;
+    });
+    *out_done = done;
+    return ok;
+}
+
+bool G08GetMemberFormIdCallback(void *, std::uint32_t member_index, std::uint32_t *out_form_id) {
+    if (out_form_id == nullptr || t_sync_self_obj == nullptr || member_index < 2) {
+        return false;
+    }
+    const auto *var = reinterpret_cast<const skyrim_wasm::VariableView *>(
+        static_cast<const std::byte *>(t_sync_self_obj) + 0x30 +
+        static_cast<std::size_t>(member_index - 2) * sizeof(skyrim_wasm::VariableView));
+    const bool is_object_type =
+        (var->raw_type == 1) || (var->raw_type >= 16 && (var->raw_type & 1ULL) == 0);
+    if (!is_object_type || var->raw_value == 0) {
+        return false;
+    }
+    const auto *obj = reinterpret_cast<const skyrim_wasm::ScriptObjectView *>(var->raw_value);
+    if (obj->handle == 0 || obj->handle == 0x0000FFFF00000000ULL) {
+        return false;
+    }
+    *out_form_id = static_cast<std::uint32_t>(obj->handle & 0xFFFFFFFFULL);
+    return true;
+}
+
+bool G08IsQuestCompletedCallback(void *user_data, std::uint32_t form_id, bool *out_completed) {
+    const auto *ctx = ResolveCtx(user_data);
+    if (out_completed == nullptr) {
+        return false;
+    }
+    bool completed = false;
+    const bool ok = RunMainThreadTask(ctx, [form_id, &completed]() -> bool {
+#if defined(SKYRIM_WASM_USE_COMMONLIB)
+        if (auto *quest = RE::TESForm::LookupByID<RE::TESQuest>(form_id)) {
+            completed = quest->IsCompleted();
+            return true;
+        }
+#else
+        (void)form_id;
+#endif
+        return false;
+    });
+    *out_completed = completed;
+    return ok;
+}
+
+bool G08IsActorOnMountCallback(void *user_data, std::uint32_t form_id, bool *out_on_mount) {
+    const auto *ctx = ResolveCtx(user_data);
+    if (out_on_mount == nullptr) {
+        return false;
+    }
+    bool on_mount = false;
+    const bool ok = RunMainThreadTask(ctx, [form_id, &on_mount]() -> bool {
+#if defined(SKYRIM_WASM_USE_COMMONLIB)
+        if (auto *actor = RE::TESForm::LookupByID<RE::Actor>(form_id)) {
+            on_mount = actor->IsOnMount();
+            return true;
+        }
+#else
+        (void)form_id;
+#endif
+        return false;
+    });
+    *out_on_mount = on_mount;
+    return ok;
+}
+
+skyrim_wasm::runtime::PreparedGuest::HostCallbacks BuildG08HostCallbacks() noexcept {
+    skyrim_wasm::runtime::PreparedGuest::HostCallbacks cb{};
+    cb.get_self_form_id = &G08GetSelfFormIdCallback;
+    cb.read_global_f32 = &G08ReadGlobalF32Callback;
+    cb.get_quest_stage = &G08GetQuestStageCallback;
+    cb.is_quest_stage_done = &G08IsQuestStageDoneCallback;
+    cb.get_actor_value = &G04GetActorValueCallback;
+    cb.get_ref_pos_z = &G04GetRefPosZCallback;
+    cb.get_member_form_id = &G08GetMemberFormIdCallback;
+    cb.is_quest_completed = &G08IsQuestCompletedCallback;
+    cb.is_actor_on_mount = &G08IsActorOnMountCallback;
+    return cb;
 }
 
 void RunG04AsyncWorker(std::shared_ptr<G04InvocationContext> ctx) {
@@ -1611,8 +1782,40 @@ std::uint32_t HookedScriptFunctionCall(skyrim_wasm::ScriptFunctionView *self,
             const auto guest = entry.guest;
             if (guest != nullptr) {
                 try {
+                    std::uint32_t self_form_id = 0;
+                    const void *self_obj = nullptr;
+                    if (stack->top != nullptr && stack->top->self.raw_type != 0 &&
+                        stack->top->self.raw_value != 0) {
+                        const auto *obj = reinterpret_cast<const skyrim_wasm::ScriptObjectView *>(
+                            stack->top->self.raw_value);
+                        self_obj = obj;
+                        if (obj->handle != 0 && obj->handle != 0x0000FFFF00000000ULL) {
+                            self_form_id = static_cast<std::uint32_t>(obj->handle & 0xFFFFFFFFULL);
+                        }
+                    }
+
+                    G04InvocationContext sync_ctx{};
+                    sync_ctx.epoch = g_world_epoch.load(std::memory_order_acquire);
+
+                    struct SyncScope {
+                        const G04InvocationContext *prev_ctx;
+                        std::uint32_t prev_self;
+                        const void *prev_obj;
+
+                        ~SyncScope() {
+                            t_sync_ctx = prev_ctx;
+                            t_sync_self_form_id = prev_self;
+                            t_sync_self_obj = prev_obj;
+                        }
+                    } sync_scope{t_sync_ctx, t_sync_self_form_id, t_sync_self_obj};
+
+                    t_sync_ctx = &sync_ctx;
+                    t_sync_self_form_id = self_form_id;
+                    t_sync_self_obj = self_obj;
+
+                    const auto g08_callbacks = BuildG08HostCallbacks();
                     const auto t_start = std::chrono::steady_clock::now();
-                    const auto timed = guest->invokeScalarTimed(args, return_kind);
+                    const auto timed = guest->invokeScalarTimed(args, return_kind, &g08_callbacks);
                     const auto t_end = std::chrono::steady_clock::now();
                     const auto total_ns = static_cast<std::uint64_t>(
                         std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t_start)

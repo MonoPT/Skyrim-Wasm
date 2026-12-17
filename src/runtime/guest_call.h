@@ -68,13 +68,30 @@ class PreparedGuest {
         bool (*get_ref_pos_z)(void *user_data, uint32_t form_id, float *out_value){nullptr};
         // Optional in-game HUD notification from guest linear memory.
         void (*notify)(void *user_data, const char *msg, size_t len){nullptr};
+        // Optional self FormID lookup for the active Papyrus frame.
+        bool (*get_self_form_id)(void *user_data, uint32_t *out_form_id){nullptr};
+        // Optional TESGlobal float read by FormID.
+        bool (*read_global_f32)(void *user_data, uint32_t form_id, float *out_value){nullptr};
+        // Optional TESQuest current stage read by FormID.
+        bool (*get_quest_stage)(void *user_data, uint32_t form_id, int32_t *out_stage){nullptr};
+        // Optional TESQuest stage-done check by FormID and stage index.
+        bool (*is_quest_stage_done)(void *user_data, uint32_t form_id, int32_t stage,
+                                    bool *out_done){nullptr};
+        // Optional member object FormID lookup on the active Papyrus self object.
+        bool (*get_member_form_id)(void *user_data, uint32_t member_index,
+                                   uint32_t *out_form_id){nullptr};
+        // Optional TESQuest completed check by FormID.
+        bool (*is_quest_completed)(void *user_data, uint32_t form_id, bool *out_completed){nullptr};
+        // Optional Actor mount check by FormID.
+        bool (*is_actor_on_mount)(void *user_data, uint32_t form_id, bool *out_on_mount){nullptr};
     };
 
     // Thread-safe for concurrent callers: each call owns an isolated store and instance.
     int32_t invoke(int32_t input) const;
     TimedResult invokeTimed(int32_t input) const;
     ScalarTimedResult invokeScalarTimed(std::span<const ScalarValue> args,
-                                        ScalarKind expected_return) const;
+                                        ScalarKind expected_return,
+                                        const HostCallbacks *callbacks = nullptr) const;
     int32_t invokeWithHost(int32_t input, const HostCallbacks &callbacks) const;
 
   private:

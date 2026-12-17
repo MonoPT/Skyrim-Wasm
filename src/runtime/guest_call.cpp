@@ -197,6 +197,251 @@ wasm_trap_t *hostReadGlobalI32Callback(void *env, wasmtime_caller_t *, const was
     return nullptr;
 }
 
+wasm_trap_t *hostSelfFormIdCallback(void *env, wasmtime_caller_t *, const wasmtime_val_t *, size_t,
+                                    wasmtime_val_t *results, size_t nresults) {
+    const auto *callbacks = static_cast<const PreparedGuest::HostCallbacks *>(env);
+    if (callbacks == nullptr || callbacks->get_self_form_id == nullptr || nresults < 1) {
+        const char *msg = "invalid get_self_form_id callback";
+        return wasmtime_trap_new(msg, std::strlen(msg));
+    }
+    uint32_t form_id = 0;
+    if (!callbacks->get_self_form_id(callbacks->user_data, &form_id)) {
+        const char *msg = "get_self_form_id failed";
+        return wasmtime_trap_new(msg, std::strlen(msg));
+    }
+    results[0].kind = WASMTIME_I32;
+    results[0].of.i32 = static_cast<int32_t>(form_id);
+    return nullptr;
+}
+
+wasm_trap_t *hostReadGlobalF32Callback(void *env, wasmtime_caller_t *, const wasmtime_val_t *args,
+                                       size_t nargs, wasmtime_val_t *results, size_t nresults) {
+    const auto *callbacks = static_cast<const PreparedGuest::HostCallbacks *>(env);
+    if (callbacks == nullptr || callbacks->read_global_f32 == nullptr || nargs < 1 ||
+        nresults < 1 || args[0].kind != WASMTIME_I32) {
+        const char *msg = "invalid read_global_f32 callback";
+        return wasmtime_trap_new(msg, std::strlen(msg));
+    }
+    float val = 0.0f;
+    if (!callbacks->read_global_f32(callbacks->user_data, static_cast<uint32_t>(args[0].of.i32),
+                                    &val)) {
+        const char *msg = "read_global_f32 failed";
+        return wasmtime_trap_new(msg, std::strlen(msg));
+    }
+    results[0].kind = WASMTIME_F32;
+    results[0].of.f32 = val;
+    return nullptr;
+}
+
+wasm_trap_t *hostGetQuestStageCallback(void *env, wasmtime_caller_t *, const wasmtime_val_t *args,
+                                       size_t nargs, wasmtime_val_t *results, size_t nresults) {
+    const auto *callbacks = static_cast<const PreparedGuest::HostCallbacks *>(env);
+    if (callbacks == nullptr || callbacks->get_quest_stage == nullptr || nargs < 1 ||
+        nresults < 1 || args[0].kind != WASMTIME_I32) {
+        const char *msg = "invalid get_quest_stage callback";
+        return wasmtime_trap_new(msg, std::strlen(msg));
+    }
+    int32_t stage = 0;
+    if (!callbacks->get_quest_stage(callbacks->user_data, static_cast<uint32_t>(args[0].of.i32),
+                                    &stage)) {
+        const char *msg = "get_quest_stage failed";
+        return wasmtime_trap_new(msg, std::strlen(msg));
+    }
+    results[0].kind = WASMTIME_I32;
+    results[0].of.i32 = stage;
+    return nullptr;
+}
+
+wasm_trap_t *hostIsQuestStageDoneCallback(void *env, wasmtime_caller_t *,
+                                          const wasmtime_val_t *args, size_t nargs,
+                                          wasmtime_val_t *results, size_t nresults) {
+    const auto *callbacks = static_cast<const PreparedGuest::HostCallbacks *>(env);
+    if (callbacks == nullptr || callbacks->is_quest_stage_done == nullptr || nargs < 2 ||
+        nresults < 1 || args[0].kind != WASMTIME_I32 || args[1].kind != WASMTIME_I32) {
+        const char *msg = "invalid is_quest_stage_done callback";
+        return wasmtime_trap_new(msg, std::strlen(msg));
+    }
+    bool done = false;
+    if (!callbacks->is_quest_stage_done(callbacks->user_data, static_cast<uint32_t>(args[0].of.i32),
+                                        args[1].of.i32, &done)) {
+        const char *msg = "is_quest_stage_done failed";
+        return wasmtime_trap_new(msg, std::strlen(msg));
+    }
+    results[0].kind = WASMTIME_I32;
+    results[0].of.i32 = done ? 1 : 0;
+    return nullptr;
+}
+
+wasm_trap_t *hostMemberFormIdCallback(void *env, wasmtime_caller_t *, const wasmtime_val_t *args,
+                                      size_t nargs, wasmtime_val_t *results, size_t nresults) {
+    const auto *callbacks = static_cast<const PreparedGuest::HostCallbacks *>(env);
+    if (callbacks == nullptr || callbacks->get_member_form_id == nullptr || nargs < 1 ||
+        nresults < 1 || args[0].kind != WASMTIME_I32) {
+        const char *msg = "invalid get_member_form_id callback";
+        return wasmtime_trap_new(msg, std::strlen(msg));
+    }
+    uint32_t form_id = 0;
+    if (!callbacks->get_member_form_id(callbacks->user_data, static_cast<uint32_t>(args[0].of.i32),
+                                       &form_id)) {
+        const char *msg = "get_member_form_id failed";
+        return wasmtime_trap_new(msg, std::strlen(msg));
+    }
+    results[0].kind = WASMTIME_I32;
+    results[0].of.i32 = static_cast<int32_t>(form_id);
+    return nullptr;
+}
+
+wasm_trap_t *hostIsQuestCompletedCallback(void *env, wasmtime_caller_t *,
+                                          const wasmtime_val_t *args, size_t nargs,
+                                          wasmtime_val_t *results, size_t nresults) {
+    const auto *callbacks = static_cast<const PreparedGuest::HostCallbacks *>(env);
+    if (callbacks == nullptr || callbacks->is_quest_completed == nullptr || nargs < 1 ||
+        nresults < 1 || args[0].kind != WASMTIME_I32) {
+        const char *msg = "invalid is_quest_completed callback";
+        return wasmtime_trap_new(msg, std::strlen(msg));
+    }
+    bool completed = false;
+    if (!callbacks->is_quest_completed(callbacks->user_data, static_cast<uint32_t>(args[0].of.i32),
+                                       &completed)) {
+        const char *msg = "is_quest_completed failed";
+        return wasmtime_trap_new(msg, std::strlen(msg));
+    }
+    results[0].kind = WASMTIME_I32;
+    results[0].of.i32 = completed ? 1 : 0;
+    return nullptr;
+}
+
+wasm_trap_t *hostIsActorOnMountCallback(void *env, wasmtime_caller_t *, const wasmtime_val_t *args,
+                                        size_t nargs, wasmtime_val_t *results, size_t nresults) {
+    const auto *callbacks = static_cast<const PreparedGuest::HostCallbacks *>(env);
+    if (callbacks == nullptr || callbacks->is_actor_on_mount == nullptr || nargs < 1 ||
+        nresults < 1 || args[0].kind != WASMTIME_I32) {
+        const char *msg = "invalid is_actor_on_mount callback";
+        return wasmtime_trap_new(msg, std::strlen(msg));
+    }
+    bool on_mount = false;
+    if (!callbacks->is_actor_on_mount(callbacks->user_data, static_cast<uint32_t>(args[0].of.i32),
+                                      &on_mount)) {
+        const char *msg = "is_actor_on_mount failed";
+        return wasmtime_trap_new(msg, std::strlen(msg));
+    }
+    results[0].kind = WASMTIME_I32;
+    results[0].of.i32 = on_mount ? 1 : 0;
+    return nullptr;
+}
+
+void defineHostCallbacks(wasmtime_linker_t *linker, const PreparedGuest::HostCallbacks &callbacks) {
+    auto *mutable_callbacks = const_cast<PreparedGuest::HostCallbacks *>(&callbacks);
+    if (callbacks.native_read != nullptr) {
+        std::unique_ptr<wasm_functype_t, decltype(&wasm_functype_delete)> ty{
+            wasm_functype_new_0_1(wasm_valtype_new_i32()), wasm_functype_delete};
+        check(wasmtime_linker_define_func(linker, "env", 3, "host_native_read", 16, ty.get(),
+                                          hostNativeReadCallback, mutable_callbacks, nullptr));
+    }
+    if (callbacks.wait_ms != nullptr) {
+        std::unique_ptr<wasm_functype_t, decltype(&wasm_functype_delete)> ty{
+            wasm_functype_new_1_1(wasm_valtype_new_i32(), wasm_valtype_new_i32()),
+            wasm_functype_delete};
+        check(wasmtime_linker_define_func(linker, "env", 3, "host_wait_ms", 12, ty.get(),
+                                          hostWaitMsCallback, mutable_callbacks, nullptr));
+    }
+    if (callbacks.log_msg != nullptr) {
+        wasm_valtype_t *params[2]{wasm_valtype_new_i32(), wasm_valtype_new_i32()};
+        wasm_valtype_vec_t params_vec{};
+        wasm_valtype_vec_new(&params_vec, 2, params);
+        wasm_valtype_vec_t results_vec{};
+        wasm_valtype_vec_new_empty(&results_vec);
+        std::unique_ptr<wasm_functype_t, decltype(&wasm_functype_delete)> ty{
+            wasm_functype_new(&params_vec, &results_vec), wasm_functype_delete};
+        check(wasmtime_linker_define_func(linker, "env", 3, "host_log", 8, ty.get(),
+                                          hostLogCallback, mutable_callbacks, nullptr));
+    }
+    if (callbacks.read_global_i32 != nullptr) {
+        std::unique_ptr<wasm_functype_t, decltype(&wasm_functype_delete)> ty{
+            wasm_functype_new_1_1(wasm_valtype_new_i32(), wasm_valtype_new_i32()),
+            wasm_functype_delete};
+        check(wasmtime_linker_define_func(linker, "env", 3, "host_read_global_i32", 20, ty.get(),
+                                          hostReadGlobalI32Callback, mutable_callbacks, nullptr));
+    }
+    if (callbacks.notify != nullptr) {
+        wasm_valtype_t *params[2]{wasm_valtype_new_i32(), wasm_valtype_new_i32()};
+        wasm_valtype_vec_t params_vec{};
+        wasm_valtype_vec_new(&params_vec, 2, params);
+        wasm_valtype_vec_t results_vec{};
+        wasm_valtype_vec_new_empty(&results_vec);
+        std::unique_ptr<wasm_functype_t, decltype(&wasm_functype_delete)> ty{
+            wasm_functype_new(&params_vec, &results_vec), wasm_functype_delete};
+        check(wasmtime_linker_define_func(linker, "env", 3, "host_notify", 11, ty.get(),
+                                          hostNotifyCallback, mutable_callbacks, nullptr));
+    }
+    if (callbacks.get_actor_value != nullptr) {
+        std::unique_ptr<wasm_functype_t, decltype(&wasm_functype_delete)> ty{
+            wasm_functype_new_2_1(wasm_valtype_new_i32(), wasm_valtype_new_i32(),
+                                  wasm_valtype_new_f32()),
+            wasm_functype_delete};
+        check(wasmtime_linker_define_func(linker, "env", 3, "host_get_actor_value", 20, ty.get(),
+                                          hostGetActorValueCallback, mutable_callbacks, nullptr));
+    }
+    if (callbacks.get_ref_pos_z != nullptr) {
+        std::unique_ptr<wasm_functype_t, decltype(&wasm_functype_delete)> ty{
+            wasm_functype_new_1_1(wasm_valtype_new_i32(), wasm_valtype_new_f32()),
+            wasm_functype_delete};
+        check(wasmtime_linker_define_func(linker, "env", 3, "host_get_ref_pos_z", 18, ty.get(),
+                                          hostGetRefPosZCallback, mutable_callbacks, nullptr));
+    }
+    if (callbacks.get_self_form_id != nullptr) {
+        std::unique_ptr<wasm_functype_t, decltype(&wasm_functype_delete)> ty{
+            wasm_functype_new_0_1(wasm_valtype_new_i32()), wasm_functype_delete};
+        check(wasmtime_linker_define_func(linker, "env", 3, "host_self_form_id", 17, ty.get(),
+                                          hostSelfFormIdCallback, mutable_callbacks, nullptr));
+    }
+    if (callbacks.read_global_f32 != nullptr) {
+        std::unique_ptr<wasm_functype_t, decltype(&wasm_functype_delete)> ty{
+            wasm_functype_new_1_1(wasm_valtype_new_i32(), wasm_valtype_new_f32()),
+            wasm_functype_delete};
+        check(wasmtime_linker_define_func(linker, "env", 3, "host_read_global_f32", 20, ty.get(),
+                                          hostReadGlobalF32Callback, mutable_callbacks, nullptr));
+    }
+    if (callbacks.get_quest_stage != nullptr) {
+        std::unique_ptr<wasm_functype_t, decltype(&wasm_functype_delete)> ty{
+            wasm_functype_new_1_1(wasm_valtype_new_i32(), wasm_valtype_new_i32()),
+            wasm_functype_delete};
+        check(wasmtime_linker_define_func(linker, "env", 3, "host_get_quest_stage", 20, ty.get(),
+                                          hostGetQuestStageCallback, mutable_callbacks, nullptr));
+    }
+    if (callbacks.is_quest_stage_done != nullptr) {
+        std::unique_ptr<wasm_functype_t, decltype(&wasm_functype_delete)> ty{
+            wasm_functype_new_2_1(wasm_valtype_new_i32(), wasm_valtype_new_i32(),
+                                  wasm_valtype_new_i32()),
+            wasm_functype_delete};
+        check(wasmtime_linker_define_func(linker, "env", 3, "host_is_quest_stage_done", 24,
+                                          ty.get(), hostIsQuestStageDoneCallback, mutable_callbacks,
+                                          nullptr));
+    }
+    if (callbacks.get_member_form_id != nullptr) {
+        std::unique_ptr<wasm_functype_t, decltype(&wasm_functype_delete)> ty{
+            wasm_functype_new_1_1(wasm_valtype_new_i32(), wasm_valtype_new_i32()),
+            wasm_functype_delete};
+        check(wasmtime_linker_define_func(linker, "env", 3, "host_member_form_id", 19, ty.get(),
+                                          hostMemberFormIdCallback, mutable_callbacks, nullptr));
+    }
+    if (callbacks.is_quest_completed != nullptr) {
+        std::unique_ptr<wasm_functype_t, decltype(&wasm_functype_delete)> ty{
+            wasm_functype_new_1_1(wasm_valtype_new_i32(), wasm_valtype_new_i32()),
+            wasm_functype_delete};
+        check(wasmtime_linker_define_func(linker, "env", 3, "host_is_quest_completed", 23, ty.get(),
+                                          hostIsQuestCompletedCallback, mutable_callbacks,
+                                          nullptr));
+    }
+    if (callbacks.is_actor_on_mount != nullptr) {
+        std::unique_ptr<wasm_functype_t, decltype(&wasm_functype_delete)> ty{
+            wasm_functype_new_1_1(wasm_valtype_new_i32(), wasm_valtype_new_i32()),
+            wasm_functype_delete};
+        check(wasmtime_linker_define_func(linker, "env", 3, "host_is_actor_on_mount", 22, ty.get(),
+                                          hostIsActorOnMountCallback, mutable_callbacks, nullptr));
+    }
+}
+
 } // namespace
 
 struct GuestCall::State {
@@ -289,8 +534,8 @@ PreparedGuest::TimedResult PreparedGuest::invokeTimed(int32_t input) const {
 }
 
 PreparedGuest::ScalarTimedResult
-PreparedGuest::invokeScalarTimed(std::span<const ScalarValue> args,
-                                 ScalarKind expected_return) const {
+PreparedGuest::invokeScalarTimed(std::span<const ScalarValue> args, ScalarKind expected_return,
+                                 const HostCallbacks *callbacks) const {
     const auto t0 = std::chrono::steady_clock::now();
 
     std::unique_ptr<wasmtime_store_t, decltype(&wasmtime_store_delete)> store{
@@ -301,7 +546,15 @@ PreparedGuest::invokeScalarTimed(std::span<const ScalarValue> args,
 
     wasmtime_instance_t instance{};
     wasm_trap_t *trap = nullptr;
-    check(wasmtime_instance_new(context, state->module.get(), nullptr, 0, &instance, &trap));
+    if (callbacks != nullptr) {
+        std::unique_ptr<wasmtime_linker_t, decltype(&wasmtime_linker_delete)> linker{
+            wasmtime_linker_new(state->engine.get()), wasmtime_linker_delete};
+        defineHostCallbacks(linker.get(), *callbacks);
+        check(wasmtime_linker_instantiate(linker.get(), context, state->module.get(), &instance,
+                                          &trap));
+    } else {
+        check(wasmtime_instance_new(context, state->module.get(), nullptr, 0, &instance, &trap));
+    }
     checkTrap(trap);
 
     wasmtime_extern_t entry{};
@@ -375,68 +628,7 @@ int32_t PreparedGuest::invokeWithHost(int32_t input, const HostCallbacks &callba
 
     std::unique_ptr<wasmtime_linker_t, decltype(&wasmtime_linker_delete)> linker{
         wasmtime_linker_new(state->engine.get()), wasmtime_linker_delete};
-
-    auto *mutable_callbacks = const_cast<HostCallbacks *>(&callbacks);
-    if (callbacks.native_read != nullptr) {
-        std::unique_ptr<wasm_functype_t, decltype(&wasm_functype_delete)> ty{
-            wasm_functype_new_0_1(wasm_valtype_new_i32()), wasm_functype_delete};
-        check(wasmtime_linker_define_func(linker.get(), "env", 3, "host_native_read", 16, ty.get(),
-                                          hostNativeReadCallback, mutable_callbacks, nullptr));
-    }
-    if (callbacks.wait_ms != nullptr) {
-        std::unique_ptr<wasm_functype_t, decltype(&wasm_functype_delete)> ty{
-            wasm_functype_new_1_1(wasm_valtype_new_i32(), wasm_valtype_new_i32()),
-            wasm_functype_delete};
-        check(wasmtime_linker_define_func(linker.get(), "env", 3, "host_wait_ms", 12, ty.get(),
-                                          hostWaitMsCallback, mutable_callbacks, nullptr));
-    }
-    if (callbacks.log_msg != nullptr) {
-        wasm_valtype_t *params[2]{wasm_valtype_new_i32(), wasm_valtype_new_i32()};
-        wasm_valtype_vec_t params_vec{};
-        wasm_valtype_vec_new(&params_vec, 2, params);
-        wasm_valtype_vec_t results_vec{};
-        wasm_valtype_vec_new_empty(&results_vec);
-        std::unique_ptr<wasm_functype_t, decltype(&wasm_functype_delete)> ty{
-            wasm_functype_new(&params_vec, &results_vec), wasm_functype_delete};
-        check(wasmtime_linker_define_func(linker.get(), "env", 3, "host_log", 8, ty.get(),
-                                          hostLogCallback, mutable_callbacks, nullptr));
-    }
-    if (callbacks.read_global_i32 != nullptr) {
-        std::unique_ptr<wasm_functype_t, decltype(&wasm_functype_delete)> ty{
-            wasm_functype_new_1_1(wasm_valtype_new_i32(), wasm_valtype_new_i32()),
-            wasm_functype_delete};
-        check(wasmtime_linker_define_func(linker.get(), "env", 3, "host_read_global_i32", 20,
-                                          ty.get(), hostReadGlobalI32Callback, mutable_callbacks,
-                                          nullptr));
-    }
-    if (callbacks.notify != nullptr) {
-        wasm_valtype_t *params[2]{wasm_valtype_new_i32(), wasm_valtype_new_i32()};
-        wasm_valtype_vec_t params_vec{};
-        wasm_valtype_vec_new(&params_vec, 2, params);
-        wasm_valtype_vec_t results_vec{};
-        wasm_valtype_vec_new_empty(&results_vec);
-        std::unique_ptr<wasm_functype_t, decltype(&wasm_functype_delete)> ty{
-            wasm_functype_new(&params_vec, &results_vec), wasm_functype_delete};
-        check(wasmtime_linker_define_func(linker.get(), "env", 3, "host_notify", 11, ty.get(),
-                                          hostNotifyCallback, mutable_callbacks, nullptr));
-    }
-    if (callbacks.get_actor_value != nullptr) {
-        std::unique_ptr<wasm_functype_t, decltype(&wasm_functype_delete)> ty{
-            wasm_functype_new_2_1(wasm_valtype_new_i32(), wasm_valtype_new_i32(),
-                                  wasm_valtype_new_f32()),
-            wasm_functype_delete};
-        check(wasmtime_linker_define_func(linker.get(), "env", 3, "host_get_actor_value", 20,
-                                          ty.get(), hostGetActorValueCallback, mutable_callbacks,
-                                          nullptr));
-    }
-    if (callbacks.get_ref_pos_z != nullptr) {
-        std::unique_ptr<wasm_functype_t, decltype(&wasm_functype_delete)> ty{
-            wasm_functype_new_1_1(wasm_valtype_new_i32(), wasm_valtype_new_f32()),
-            wasm_functype_delete};
-        check(wasmtime_linker_define_func(linker.get(), "env", 3, "host_get_ref_pos_z", 18,
-                                          ty.get(), hostGetRefPosZCallback, mutable_callbacks,
-                                          nullptr));
-    }
+    defineHostCallbacks(linker.get(), callbacks);
 
     wasmtime_instance_t instance{};
     wasm_trap_t *trap = nullptr;

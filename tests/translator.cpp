@@ -69,6 +69,11 @@ class BitWriter {
         write_bits(local_bits, index);
     }
 
+    void write_member(std::uint8_t member_bits, std::uint32_t index) {
+        write_bits(3, 7);
+        write_bits(member_bits, index);
+    }
+
     void write_int(std::int32_t value) {
         write_bits(3, 3);
         const auto s = static_cast<std::uint32_t>(value);
@@ -629,6 +634,29 @@ bool TestRejections() {
         return false;
     }
 
+    alignas(8) static constexpr char kPropName[] = "MyProp";
+    alignas(8) static constexpr char kMethodName[] = "GetValue";
+    BitWriter call_prop;
+    call_prop.write_opcode(28); // PROPGET "MyProp", local0, local0
+    call_prop.write_string(kPropName);
+    call_prop.write_local(1, 0);
+    call_prop.write_local(1, 0);
+    call_prop.write_opcode(23); // CALLMETHOD local0.GetValue() -> local0 (0 args)
+    call_prop.write_bits(9, 0);
+    call_prop.write_local(1, 0);
+    call_prop.write_string(kMethodName);
+    call_prop.write_local(1, 0);
+    call_prop.write_opcode(26);
+    call_prop.write_local(1, 0);
+    std::string cp_reason;
+    if (!Check(!TranslatePackedFunction({call_prop.position(), 8, 1, 0, call_prop.data(), 1, types},
+                                        &cp_reason)
+                       .has_value() &&
+                   cp_reason.starts_with("unsupported opcode 28 at bit 0"),
+               "PROPGET and CALLMETHOD should decode cleanly and reject at emit")) {
+        return false;
+    }
+
     if (!Check(!TranslatePackedFunction({valid_ret.position(), 8, 1, 0, valid_ret.data(), 2, types})
                     .has_value(),
                "param_count > var_raw_types.size() should be rejected")) {
@@ -996,6 +1024,274 @@ bool TestVoidReturnAndUnusedLocals() {
                  "Void return result mismatch");
 }
 
+bool TestImplicitVoidReturnAndEndJump() {
+    std::string reason;
+    const auto empty_wasm = TranslatePackedFunction(
+        {0, 1, 1, 0, nullptr, 0, std::span<const std::uint64_t>{}, 0}, &reason);
+    if (!Check(empty_wasm.has_value(),
+               ("Empty void function should translate: " + reason).c_str())) {
+        return false;
+    }
+
+    // Void function with JMPF targeting num_instruction_bits and no trailing RETURN.
+    BitWriter bw;
+    bw.write_opcode(22); // JMPF param(0), end
+    bw.write_local(2, 0);
+    const std::uint32_t jmp_patch = bw.position();
+    bw.write_bits(10, 0);
+    bw.write_opcode(1); // IADD local(1), param(0), 1
+    bw.write_local(2, 1);
+    bw.write_local(2, 0);
+    bw.write_int(1);
+    const std::uint32_t end_pos = bw.position();
+    bw.patch_bits(jmp_patch, 10, end_pos);
+
+    const std::array<std::uint64_t, 2> types{kTypeInt, kTypeInt};
+    const auto wasm = TranslatePackedFunction({end_pos, 10, 2, 0, bw.data(), 1, types, 0}, &reason);
+    if (!Check(wasm.has_value(), "Void function with end-target jump should translate")) {
+        return false;
+    }
+
+    const PreparedGuest guest(*wasm);
+    const PreparedGuest::ScalarValue arg{PreparedGuest::ScalarKind::Int, 1};
+    const auto res = guest.invokeScalarTimed(std::span<const PreparedGuest::ScalarValue>{&arg, 1},
+                                             PreparedGuest::ScalarKind::None);
+    if (!Check(res.value.kind == PreparedGuest::ScalarKind::None && res.value.raw_bits == 0,
+               "Implicit void return result mismatch")) {
+        return false;
+    }
+
+    // Non-void function with end-target jump or without trailing RETURN must still be rejected.
+    std::string int_reason;
+    const auto int_wasm =
+        TranslatePackedFunction({end_pos, 10, 2, 0, bw.data(), 1, types, kTypeInt}, &int_reason);
+    if (!Check(!int_wasm.has_value(), "Non-void function with end-target jump must be rejected")) {
+        return false;
+    }
+
+    BitWriter bw_no_ret;
+    bw_no_ret.write_opcode(1); // IADD local(1), param(0), 1
+    bw_no_ret.write_local(2, 1);
+    bw_no_ret.write_local(2, 0);
+    bw_no_ret.write_int(1);
+    std::string no_ret_reason;
+    const auto no_ret_wasm = TranslatePackedFunction(
+        {bw_no_ret.position(), 10, 2, 0, bw_no_ret.data(), 1, types, kTypeInt}, &no_ret_reason);
+    return Check(!no_ret_wasm.has_value() && no_ret_reason == "last instruction is not RETURN",
+                 "Non-void function without trailing RETURN must be rejected");
+}
+
+bool TestSelfCallMethodRoutes() {
+    alignas(4) static constexpr char kSelfStr[] = "self";
+    alignas(4) static constexpr char kGetValueStr[] = "GetValue";
+    alignas(4) static constexpr char kIsStageDoneStr[] = "IsStageDone";
+    alignas(4) static constexpr char kGetActorValueStr[] = "GetActorValue";
+    alignas(4) static constexpr char kHealthStr[] = "Health";
+    alignas(4) static constexpr char kGetPosZStr[] = "GetPositionZ";
+
+    PreparedGuest::HostCallbacks cb{};
+    cb.get_self_form_id = [](void *, std::uint32_t *out) -> bool {
+        *out = 0x1234U;
+        return true;
+    };
+    cb.read_global_f32 = [](void *, std::uint32_t form_id, float *out) -> bool {
+        if (form_id == 0x1234U) {
+            *out = 42.75f;
+            return true;
+        }
+        if (form_id == 0x5678U) {
+            *out = 7.5f;
+            return true;
+        }
+        return false;
+    };
+    cb.is_quest_stage_done = [](void *, std::uint32_t form_id, std::int32_t stage,
+                                bool *out) -> bool {
+        *out = (form_id == 0x1234U && stage == 20);
+        return form_id == 0x1234U;
+    };
+    cb.get_actor_value = [](void *, std::uint32_t form_id, std::uint32_t av, float *out) -> bool {
+        *out = (form_id == 0x1234U && av == 24U) ? 100.5f : 0.0f;
+        return form_id == 0x1234U && av == 24U;
+    };
+    cb.get_ref_pos_z = [](void *, std::uint32_t form_id, float *out) -> bool {
+        *out = (form_id == 0x1234U) ? -143.25f : 0.0f;
+        return form_id == 0x1234U;
+    };
+    cb.get_member_form_id = [](void *, std::uint32_t member_idx, std::uint32_t *out) -> bool {
+        if (member_idx == 22U) {
+            *out = 0x5678U;
+            return true;
+        }
+        if (member_idx == 13U) {
+            *out = 0x9ABCU;
+            return true;
+        }
+        if (member_idx == 2U) {
+            *out = 0xDEF0U;
+            return true;
+        }
+        return false;
+    };
+    cb.is_quest_completed = [](void *, std::uint32_t form_id, bool *out) -> bool {
+        *out = (form_id == 0x9ABCU);
+        return form_id == 0x9ABCU;
+    };
+    cb.is_actor_on_mount = [](void *, std::uint32_t form_id, bool *out) -> bool {
+        *out = false;
+        return form_id == 0xDEF0U;
+    };
+
+    std::string reason;
+    // 1. GlobalVariable.GetValueInt: CALLMETHOD self, "GetValue", temp0(0); CAST out(1), temp0;
+    // RETURN
+    {
+        BitWriter bw;
+        bw.write_opcode(23); // CALLMETHOD
+        bw.write_bits(9, 0);
+        bw.write_string(kGetValueStr);
+        bw.write_string(kSelfStr);
+        bw.write_local(2, 0);
+        bw.write_opcode(14); // CAST out(1), temp0(0)
+        bw.write_local(2, 1);
+        bw.write_local(2, 0);
+        bw.write_opcode(26); // RETURN out(1)
+        bw.write_local(2, 1);
+        const std::array<std::uint64_t, 2> types{kTypeFloat, kTypeInt};
+        const auto wasm = TranslatePackedFunction(
+            {bw.position(), 10, 2, 0, bw.data(), 0, types, kTypeInt, "GlobalVariable"}, &reason);
+        if (!Check(wasm.has_value(), "GlobalVariable.GetValueInt should translate")) {
+            return false;
+        }
+        const PreparedGuest guest(*wasm);
+        const auto res = guest.invokeScalarTimed({}, PreparedGuest::ScalarKind::Int, &cb);
+        if (!Check(static_cast<std::int32_t>(res.value.raw_bits) == 42,
+                   "GlobalVariable.GetValueInt result mismatch")) {
+            return false;
+        }
+    }
+
+    // 2. Quest.GetStageDone: CALLMETHOD "IsStageDone", mem(0) [self], out(1), param(0); RETURN
+    {
+        BitWriter bw;
+        bw.write_opcode(23);
+        bw.write_bits(9, 1);
+        bw.write_string(kIsStageDoneStr);
+        bw.write_member(2, 0);
+        bw.write_local(2, 1);
+        bw.write_local(2, 0);
+        bw.write_opcode(26);
+        bw.write_local(2, 1);
+        const std::array<std::uint64_t, 2> types{kTypeInt, kTypeBool};
+        const auto wasm = TranslatePackedFunction(
+            {bw.position(), 10, 2, 2, bw.data(), 1, types, kTypeBool, "Quest"}, &reason);
+        if (!Check(wasm.has_value(), "Quest.GetStageDone should translate")) {
+            return false;
+        }
+        const PreparedGuest guest(*wasm);
+        const PreparedGuest::ScalarValue s20{PreparedGuest::ScalarKind::Int, 20};
+        const PreparedGuest::ScalarValue s10{PreparedGuest::ScalarKind::Int, 10};
+        const auto r20 = guest.invokeScalarTimed({&s20, 1}, PreparedGuest::ScalarKind::Bool, &cb);
+        const auto r10 = guest.invokeScalarTimed({&s10, 1}, PreparedGuest::ScalarKind::Bool, &cb);
+        if (!Check(r20.value.raw_bits == 1 && r10.value.raw_bits == 0,
+                   "Quest.GetStageDone result mismatch")) {
+            return false;
+        }
+    }
+
+    // 3. Actor.GetActorValue("Health") and ObjectReference.GetPositionZ()
+    {
+        BitWriter bw;
+        bw.write_opcode(23);
+        bw.write_bits(9, 1);
+        bw.write_string(kGetActorValueStr);
+        bw.write_string(kSelfStr);
+        bw.write_local(2, 0);
+        bw.write_string(kHealthStr);
+        bw.write_opcode(23);
+        bw.write_bits(9, 0);
+        bw.write_string(kGetPosZStr);
+        bw.write_string(kSelfStr);
+        bw.write_local(2, 1);
+        bw.write_opcode(2); // FADD out(2), local(0), local(1)
+        bw.write_local(2, 2);
+        bw.write_local(2, 0);
+        bw.write_local(2, 1);
+        bw.write_opcode(26);
+        bw.write_local(2, 2);
+        const std::array<std::uint64_t, 3> types{kTypeFloat, kTypeFloat, kTypeFloat};
+        const auto wasm = TranslatePackedFunction(
+            {bw.position(), 10, 2, 0, bw.data(), 0, types, kTypeFloat, "Actor"}, &reason);
+        if (!Check(wasm.has_value(), "Actor.GetActorValue + GetPositionZ should translate")) {
+            return false;
+        }
+        const PreparedGuest guest(*wasm);
+        const auto res = guest.invokeScalarTimed({}, PreparedGuest::ScalarKind::Float, &cb);
+        float out_f = 0.0f;
+        std::memcpy(&out_f, &res.value.raw_bits, sizeof(out_f));
+        if (!Check(std::fabs(out_f - (100.5f - 143.25f)) < 0.001f,
+                   "Actor.GetActorValue + GetPositionZ result mismatch")) {
+            return false;
+        }
+    }
+
+    // 4. Member object receiver mem(k) calls across GlobalVariable/Quest/Actor
+    {
+        alignas(4) static constexpr char kGetValueIntStr[] = "GetValueInt";
+        alignas(4) static constexpr char kIsCompletedStr[] = "IsCompleted";
+        alignas(4) static constexpr char kIsOnMountStr[] = "IsOnMount";
+
+        BitWriter bw;
+        bw.write_opcode(23); // CALLMETHOD "GetValueInt", mem(22), loc(0)
+        bw.write_bits(9, 0);
+        bw.write_string(kGetValueIntStr);
+        bw.write_member(5, 22);
+        bw.write_local(2, 0);
+        bw.write_opcode(23); // CALLMETHOD "IsCompleted", mem(13), loc(1)
+        bw.write_bits(9, 0);
+        bw.write_string(kIsCompletedStr);
+        bw.write_member(5, 13);
+        bw.write_local(2, 1);
+        bw.write_opcode(23); // CALLMETHOD "IsOnMount", mem(2), loc(2)
+        bw.write_bits(9, 0);
+        bw.write_string(kIsOnMountStr);
+        bw.write_member(5, 2);
+        bw.write_local(2, 2);
+        bw.write_opcode(14); // CAST loc(3), loc(1)
+        bw.write_local(2, 3);
+        bw.write_local(2, 1);
+        bw.write_opcode(1); // IADD loc(0), loc(0), loc(3)
+        bw.write_local(2, 0);
+        bw.write_local(2, 0);
+        bw.write_local(2, 3);
+        bw.write_opcode(14); // CAST loc(3), loc(2)
+        bw.write_local(2, 3);
+        bw.write_local(2, 2);
+        bw.write_opcode(1); // IADD loc(0), loc(0), loc(3)
+        bw.write_local(2, 0);
+        bw.write_local(2, 0);
+        bw.write_local(2, 3);
+        bw.write_opcode(26); // RETURN loc(0)
+        bw.write_local(2, 0);
+
+        const std::array<std::uint64_t, 4> types{kTypeInt, kTypeBool, kTypeBool, kTypeInt};
+        const auto wasm = TranslatePackedFunction(
+            {bw.position(), 10, 2, 5, bw.data(), 0, types, kTypeInt, "Survival_MainScript"},
+            &reason);
+        if (!Check(wasm.has_value(), "Member receiver CALLMETHOD routes should translate")) {
+            return false;
+        }
+        const PreparedGuest guest(*wasm);
+        const auto res = guest.invokeScalarTimed({}, PreparedGuest::ScalarKind::Int, &cb);
+        if (!Check(static_cast<std::int32_t>(res.value.raw_bits) == 8,
+                   "Member receiver CALLMETHOD result mismatch")) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -1004,7 +1300,8 @@ int main() {
             !TestFloatArithmeticAndMultiArg() || !TestNotAndCmpEq() ||
             !TestForwardBranchesIfElseAndLoop() || !TestRejections() || !TestHostCallbacks() ||
             !TestLatentLowering() || !TestIntComparisonsWraparound() ||
-            !TestCastNopAndEarlyReturn() || !TestVoidReturnAndUnusedLocals()) {
+            !TestCastNopAndEarlyReturn() || !TestVoidReturnAndUnusedLocals() ||
+            !TestImplicitVoidReturnAndEndJump() || !TestSelfCallMethodRoutes()) {
             return 1;
         }
         std::puts("Translator checks passed.");
