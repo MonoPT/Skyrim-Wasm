@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <string>
@@ -480,7 +481,12 @@ void AppendSection(std::vector<std::uint8_t> &wasm, std::uint8_t id,
     wasm.insert(wasm.end(), payload.begin(), payload.end());
 }
 
-void EmitRead(std::vector<std::uint8_t> &body, const Operand &op) {
+using RequireImportFn = std::function<std::uint32_t(
+    std::string_view, std::initializer_list<std::uint8_t>, std::optional<std::uint8_t>)>;
+
+void EmitRead(std::vector<std::uint8_t> &body, const Operand &op,
+              std::uint64_t expected_type = kRawTypeInt,
+              const RequireImportFn *require_import = nullptr) {
     switch (op.kind) {
     case ArgKind::kInt:
         body.push_back(0x41); // i32.const
@@ -497,6 +503,18 @@ void EmitRead(std::vector<std::uint8_t> &body, const Operand &op) {
         body.push_back(0x20); // local.get
         AppendUleb128(body, op.local_index);
         break;
+    case ArgKind::kMember:
+        if (require_import != nullptr && op.local_index >= 2) {
+            const std::uint32_t fn_idx =
+                (expected_type == kRawTypeFloat)
+                    ? (*require_import)("host_read_member_f32", {0x7F}, std::uint8_t{0x7D})
+                    : (*require_import)("host_read_member_i32", {0x7F}, std::uint8_t{0x7F});
+            body.push_back(0x41); // i32.const
+            AppendSleb128(body, static_cast<std::int32_t>(op.local_index));
+            body.push_back(0x10);
+            AppendUleb128(body, fn_idx);
+        }
+        break;
     default:
         break;
     }
@@ -504,7 +522,7 @@ void EmitRead(std::vector<std::uint8_t> &body, const Operand &op) {
 
 bool CheckTypedRead(const Operand &op, std::uint64_t expected_type,
                     std::span<const std::uint64_t> var_raw_types,
-                    const std::vector<bool> &initialized) {
+                    const std::vector<bool> &initialized, bool allow_member = false) {
     if (op.kind == ArgKind::kInt) {
         return expected_type == kRawTypeInt;
     }
@@ -513,6 +531,9 @@ bool CheckTypedRead(const Operand &op, std::uint64_t expected_type,
     }
     if (op.kind == ArgKind::kBool) {
         return expected_type == kRawTypeBool;
+    }
+    if (op.kind == ArgKind::kMember) {
+        return allow_member && op.local_index >= 2 && IsSupportedScalarType(expected_type);
     }
     return op.kind == ArgKind::kLocal && op.local_index < var_raw_types.size() &&
            var_raw_types[op.local_index] == expected_type && initialized[op.local_index];
@@ -554,7 +575,8 @@ bool EmitConditionAsI32(std::vector<std::uint8_t> &body, const Operand &cond,
 }
 
 bool EmitInstruction(std::vector<std::uint8_t> &body, const Instruction &ins,
-                     std::span<const std::uint64_t> var_raw_types, std::vector<bool> &initialized) {
+                     std::span<const std::uint64_t> var_raw_types, std::vector<bool> &initialized,
+                     const RequireImportFn *require_import = nullptr) {
     const auto local_count = static_cast<std::uint32_t>(var_raw_types.size());
     auto check_write = [&](const Operand &op, std::uint64_t expected_type) -> bool {
         return op.kind == ArgKind::kLocal && op.local_index < local_count &&
@@ -570,13 +592,16 @@ bool EmitInstruction(std::vector<std::uint8_t> &body, const Instruction &ins,
     case Opcode::kIadd:
     case Opcode::kIsub:
     case Opcode::kImul: {
+        const bool allow_member = (require_import != nullptr);
         if (!check_write(ins.operands[0], kRawTypeInt) ||
-            !CheckTypedRead(ins.operands[1], kRawTypeInt, var_raw_types, initialized) ||
-            !CheckTypedRead(ins.operands[2], kRawTypeInt, var_raw_types, initialized)) {
+            !CheckTypedRead(ins.operands[1], kRawTypeInt, var_raw_types, initialized,
+                            allow_member) ||
+            !CheckTypedRead(ins.operands[2], kRawTypeInt, var_raw_types, initialized,
+                            allow_member)) {
             return false;
         }
-        EmitRead(body, ins.operands[1]);
-        EmitRead(body, ins.operands[2]);
+        EmitRead(body, ins.operands[1], kRawTypeInt, require_import);
+        EmitRead(body, ins.operands[2], kRawTypeInt, require_import);
         switch (ins.opcode) {
         case Opcode::kIadd:
             body.push_back(0x6A);
@@ -596,22 +621,25 @@ bool EmitInstruction(std::vector<std::uint8_t> &body, const Instruction &ins,
         return true;
     }
     case Opcode::kIdiv: {
+        const bool allow_member = (require_import != nullptr);
         if (!check_write(ins.operands[0], kRawTypeInt) ||
-            !CheckTypedRead(ins.operands[1], kRawTypeInt, var_raw_types, initialized) ||
-            !CheckTypedRead(ins.operands[2], kRawTypeInt, var_raw_types, initialized)) {
+            !CheckTypedRead(ins.operands[1], kRawTypeInt, var_raw_types, initialized,
+                            allow_member) ||
+            !CheckTypedRead(ins.operands[2], kRawTypeInt, var_raw_types, initialized,
+                            allow_member)) {
             return false;
         }
         // Guard against division by zero (skip store, matching OpenPapyrus) and INT32_MIN / -1.
-        EmitRead(body, ins.operands[2]);
+        EmitRead(body, ins.operands[2], kRawTypeInt, require_import);
         body.push_back(0x04); // if (right != 0)
         body.push_back(0x40);
 
-        EmitRead(body, ins.operands[1]);
+        EmitRead(body, ins.operands[1], kRawTypeInt, require_import);
         body.push_back(0x41);
         AppendSleb128(body, std::numeric_limits<std::int32_t>::min());
         body.push_back(0x46); // i32.eq
 
-        EmitRead(body, ins.operands[2]);
+        EmitRead(body, ins.operands[2], kRawTypeInt, require_import);
         body.push_back(0x41);
         AppendSleb128(body, -1);
         body.push_back(0x46); // i32.eq
@@ -636,18 +664,21 @@ bool EmitInstruction(std::vector<std::uint8_t> &body, const Instruction &ins,
         return true;
     }
     case Opcode::kImod: {
+        const bool allow_member = (require_import != nullptr);
         if (!check_write(ins.operands[0], kRawTypeInt) ||
-            !CheckTypedRead(ins.operands[1], kRawTypeInt, var_raw_types, initialized) ||
-            !CheckTypedRead(ins.operands[2], kRawTypeInt, var_raw_types, initialized)) {
+            !CheckTypedRead(ins.operands[1], kRawTypeInt, var_raw_types, initialized,
+                            allow_member) ||
+            !CheckTypedRead(ins.operands[2], kRawTypeInt, var_raw_types, initialized,
+                            allow_member)) {
             return false;
         }
         // Guard against division by zero; WASM i32.rem_s(INT32_MIN, -1) evaluates to 0 without
         // trapping.
-        EmitRead(body, ins.operands[2]);
+        EmitRead(body, ins.operands[2], kRawTypeInt, require_import);
         body.push_back(0x04); // if (right != 0)
         body.push_back(0x40);
-        EmitRead(body, ins.operands[1]);
-        EmitRead(body, ins.operands[2]);
+        EmitRead(body, ins.operands[1], kRawTypeInt, require_import);
+        EmitRead(body, ins.operands[2], kRawTypeInt, require_import);
         body.push_back(0x6F); // i32.rem_s
         body.push_back(0x21); // local.set
         AppendUleb128(body, ins.operands[0].local_index);
@@ -658,13 +689,16 @@ bool EmitInstruction(std::vector<std::uint8_t> &body, const Instruction &ins,
     case Opcode::kFadd:
     case Opcode::kFsub:
     case Opcode::kFmul: {
+        const bool allow_member = (require_import != nullptr);
         if (!check_write(ins.operands[0], kRawTypeFloat) ||
-            !CheckTypedRead(ins.operands[1], kRawTypeFloat, var_raw_types, initialized) ||
-            !CheckTypedRead(ins.operands[2], kRawTypeFloat, var_raw_types, initialized)) {
+            !CheckTypedRead(ins.operands[1], kRawTypeFloat, var_raw_types, initialized,
+                            allow_member) ||
+            !CheckTypedRead(ins.operands[2], kRawTypeFloat, var_raw_types, initialized,
+                            allow_member)) {
             return false;
         }
-        EmitRead(body, ins.operands[1]);
-        EmitRead(body, ins.operands[2]);
+        EmitRead(body, ins.operands[1], kRawTypeFloat, require_import);
+        EmitRead(body, ins.operands[2], kRawTypeFloat, require_import);
         switch (ins.opcode) {
         case Opcode::kFadd:
             body.push_back(0x92); // f32.add
@@ -684,20 +718,23 @@ bool EmitInstruction(std::vector<std::uint8_t> &body, const Instruction &ins,
         return true;
     }
     case Opcode::kFdiv: {
+        const bool allow_member = (require_import != nullptr);
         if (!check_write(ins.operands[0], kRawTypeFloat) ||
-            !CheckTypedRead(ins.operands[1], kRawTypeFloat, var_raw_types, initialized) ||
-            !CheckTypedRead(ins.operands[2], kRawTypeFloat, var_raw_types, initialized)) {
+            !CheckTypedRead(ins.operands[1], kRawTypeFloat, var_raw_types, initialized,
+                            allow_member) ||
+            !CheckTypedRead(ins.operands[2], kRawTypeFloat, var_raw_types, initialized,
+                            allow_member)) {
             return false;
         }
         // Match OpenPapyrus: skip store when !(fabs(right) >= FLOAT_MINIMUM).
-        EmitRead(body, ins.operands[2]);
+        EmitRead(body, ins.operands[2], kRawTypeFloat, require_import);
         body.push_back(0x8B); // f32.abs
         AppendF32Const(body, std::bit_cast<std::uint32_t>(kPapyrusFloatMinimum));
         body.push_back(0x60); // f32.ge
         body.push_back(0x04); // if
         body.push_back(0x40);
-        EmitRead(body, ins.operands[1]);
-        EmitRead(body, ins.operands[2]);
+        EmitRead(body, ins.operands[1], kRawTypeFloat, require_import);
+        EmitRead(body, ins.operands[2], kRawTypeFloat, require_import);
         body.push_back(0x95); // f32.div
         body.push_back(0x21); // local.set
         AppendUleb128(body, ins.operands[0].local_index);
@@ -816,12 +853,13 @@ bool EmitInstruction(std::vector<std::uint8_t> &body, const Instruction &ins,
     }
     case Opcode::kIneg: {
         if (!check_write(ins.operands[0], kRawTypeInt) ||
-            !CheckTypedRead(ins.operands[1], kRawTypeInt, var_raw_types, initialized)) {
+            !CheckTypedRead(ins.operands[1], kRawTypeInt, var_raw_types, initialized,
+                            require_import != nullptr)) {
             return false;
         }
         body.push_back(0x41); // i32.const 0
         AppendSleb128(body, 0);
-        EmitRead(body, ins.operands[1]);
+        EmitRead(body, ins.operands[1], kRawTypeInt, require_import);
         body.push_back(0x6B); // i32.sub
         body.push_back(0x21); // local.set
         AppendUleb128(body, ins.operands[0].local_index);
@@ -830,10 +868,11 @@ bool EmitInstruction(std::vector<std::uint8_t> &body, const Instruction &ins,
     }
     case Opcode::kFneg: {
         if (!check_write(ins.operands[0], kRawTypeFloat) ||
-            !CheckTypedRead(ins.operands[1], kRawTypeFloat, var_raw_types, initialized)) {
+            !CheckTypedRead(ins.operands[1], kRawTypeFloat, var_raw_types, initialized,
+                            require_import != nullptr)) {
             return false;
         }
-        EmitRead(body, ins.operands[1]);
+        EmitRead(body, ins.operands[1], kRawTypeFloat, require_import);
         body.push_back(0x8C); // f32.neg
         body.push_back(0x21); // local.set
         AppendUleb128(body, ins.operands[0].local_index);
@@ -879,15 +918,33 @@ bool EmitInstruction(std::vector<std::uint8_t> &body, const Instruction &ins,
         return true;
     }
     case Opcode::kAssign: {
+        if (ins.operands[0].kind == ArgKind::kMember && ins.operands[0].local_index >= 2 &&
+            require_import != nullptr) {
+            const auto src_type = GetOperandType(ins.operands[1], var_raw_types, initialized);
+            if (!src_type.has_value() || !IsSupportedScalarType(*src_type)) {
+                return false;
+            }
+            const std::uint32_t fn_idx =
+                (*src_type == kRawTypeFloat)
+                    ? (*require_import)("host_write_member_f32", {0x7D, 0x7F}, std::nullopt)
+                    : (*require_import)("host_write_member_i32", {0x7F, 0x7F}, std::nullopt);
+            EmitRead(body, ins.operands[1], *src_type, require_import);
+            body.push_back(0x41); // i32.const
+            AppendSleb128(body, static_cast<std::int32_t>(ins.operands[0].local_index));
+            body.push_back(0x10);
+            AppendUleb128(body, fn_idx);
+            return true;
+        }
         if (ins.operands[0].kind != ArgKind::kLocal || ins.operands[0].local_index >= local_count) {
             return false;
         }
         const std::uint64_t dst_type = var_raw_types[ins.operands[0].local_index];
         if (!IsSupportedScalarType(dst_type) ||
-            !CheckTypedRead(ins.operands[1], dst_type, var_raw_types, initialized)) {
+            !CheckTypedRead(ins.operands[1], dst_type, var_raw_types, initialized,
+                            require_import != nullptr)) {
             return false;
         }
-        EmitRead(body, ins.operands[1]);
+        EmitRead(body, ins.operands[1], dst_type, require_import);
         body.push_back(0x21); // local.set
         AppendUleb128(body, ins.operands[0].local_index);
         initialized[ins.operands[0].local_index] = true;
@@ -987,8 +1044,20 @@ std::optional<std::int32_t> LookupActorValueIndex(const char *name) noexcept {
 struct HostImportSpec {
     std::string_view name;
     std::vector<std::uint8_t> params;
-    std::uint8_t result{0x7F};
+    std::optional<std::uint8_t> result;
 };
+
+std::uint32_t Fnv1aLower32(std::string_view s) noexcept {
+    std::uint32_t hash = 2166136261U;
+    for (char ch : s) {
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<char>(ch - 'A' + 'a');
+        }
+        hash ^= static_cast<std::uint8_t>(ch);
+        hash *= 16777619U;
+    }
+    return hash;
+}
 
 } // namespace
 
@@ -1088,8 +1157,9 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
     AppendLocalsHeader(body, fn.var_raw_types, fn.param_count);
 
     std::vector<HostImportSpec> imports;
-    auto require_import = [&](std::string_view name, std::initializer_list<std::uint8_t> params,
-                              std::uint8_t result) -> std::uint32_t {
+    RequireImportFn require_import = [&](std::string_view name,
+                                         std::initializer_list<std::uint8_t> params,
+                                         std::optional<std::uint8_t> result) -> std::uint32_t {
         for (std::size_t i = 0; i < imports.size(); ++i) {
             if (imports[i].name == name) {
                 return static_cast<std::uint32_t>(i);
@@ -1204,6 +1274,14 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
                 AppendUleb128(body, fn_idx);
                 return emit_call_dest(ins.operands[2], kRawTypeBool);
             }
+            if (EqualsIgnoreCase(method, "Start") && ins.call_argc == 0 &&
+                can_write_call_dest(ins.operands[2], kRawTypeBool)) {
+                const std::uint32_t fn_idx = require_import("host_start_quest", {0x7F}, 0x7F);
+                emit_receiver_form_id();
+                body.push_back(0x10);
+                AppendUleb128(body, fn_idx);
+                return emit_call_dest(ins.operands[2], kRawTypeBool);
+            }
         }
 
         // ObjectReference / Actor getters
@@ -1248,6 +1326,49 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
         return false;
     };
 
+    auto emit_prop_get = [&](const Instruction &ins) -> bool {
+        if (ins.operands[0].kind != ArgKind::kString || ins.operands[0].string_value == nullptr) {
+            return false;
+        }
+        const bool is_self_receiver =
+            (ins.operands[1].kind == ArgKind::kMember && ins.operands[1].local_index == 0) ||
+            (ins.operands[1].kind == ArgKind::kString && ins.operands[1].string_value != nullptr &&
+             EqualsIgnoreCase(ins.operands[1].string_value, "self"));
+        const bool is_member_receiver =
+            (ins.operands[1].kind == ArgKind::kMember && ins.operands[1].local_index >= 2);
+        if (!is_self_receiver && !is_member_receiver) {
+            return false;
+        }
+        const Operand &dst = ins.operands[2];
+        if (dst.kind != ArgKind::kLocal || dst.local_index >= fn.var_raw_types.size()) {
+            return false;
+        }
+        const std::uint64_t dst_type = fn.var_raw_types[dst.local_index];
+        if (!IsSupportedScalarType(dst_type)) {
+            return false;
+        }
+        const std::uint32_t prop_hash = Fnv1aLower32(ins.operands[0].string_value);
+        if (is_self_receiver) {
+            body.push_back(0x41); // i32.const 0 (active self object)
+            AppendSleb128(body, 0);
+        } else {
+            const std::uint32_t mem_idx = require_import("host_member_form_id", {0x7F}, 0x7F);
+            body.push_back(0x41);
+            AppendSleb128(body, static_cast<std::int32_t>(ins.operands[1].local_index));
+            body.push_back(0x10);
+            AppendUleb128(body, mem_idx);
+        }
+        body.push_back(0x41); // i32.const prop_hash
+        AppendSleb128(body, static_cast<std::int32_t>(prop_hash));
+        const std::uint32_t fn_idx =
+            (dst_type == kRawTypeFloat)
+                ? require_import("host_prop_get_f32", {0x7F, 0x7F}, std::uint8_t{0x7D})
+                : require_import("host_prop_get_i32", {0x7F, 0x7F}, std::uint8_t{0x7F});
+        body.push_back(0x10);
+        AppendUleb128(body, fn_idx);
+        return emit_call_dest(dst, dst_type);
+    };
+
     std::vector<ControlFrame> control_stack;
     std::size_t next_loop_idx = 0;
 
@@ -1286,11 +1407,11 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
             (void)fail(err_msg);
             return false;
         }
-        if (!CheckTypedRead(op, fn.return_raw_type, fn.var_raw_types, initialized)) {
+        if (!CheckTypedRead(op, fn.return_raw_type, fn.var_raw_types, initialized, true)) {
             (void)fail(err_msg);
             return false;
         }
-        EmitRead(body, op);
+        EmitRead(body, op, fn.return_raw_type, &require_import);
         return true;
     };
 
@@ -1422,6 +1543,9 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
         if (ins.opcode == Opcode::kCallMethod && emit_call_method(ins)) {
             continue;
         }
+        if (ins.opcode == Opcode::kPropGet && emit_prop_get(ins)) {
+            continue;
+        }
 
         if (ins.opcode == Opcode::kCallMethod || ins.opcode == Opcode::kCallParent ||
             ins.opcode == Opcode::kCallStatic || ins.opcode == Opcode::kPropGet ||
@@ -1459,7 +1583,7 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
             return fail(buf);
         }
 
-        if (!EmitInstruction(body, ins, fn.var_raw_types, initialized)) {
+        if (!EmitInstruction(body, ins, fn.var_raw_types, initialized, &require_import)) {
             return fail("invalid instruction operands");
         }
     }
@@ -1498,8 +1622,12 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
         for (const auto p : imp.params) {
             type_section.push_back(p);
         }
-        AppendUleb128(type_section, 1);
-        type_section.push_back(imp.result);
+        if (imp.result.has_value()) {
+            AppendUleb128(type_section, 1);
+            type_section.push_back(*imp.result);
+        } else {
+            AppendUleb128(type_section, 0);
+        }
     }
     AppendSection(wasm, 1, type_section);
 

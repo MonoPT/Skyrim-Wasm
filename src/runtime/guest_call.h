@@ -84,6 +84,19 @@ class PreparedGuest {
         bool (*is_quest_completed)(void *user_data, uint32_t form_id, bool *out_completed){nullptr};
         // Optional Actor mount check by FormID.
         bool (*is_actor_on_mount)(void *user_data, uint32_t form_id, bool *out_on_mount){nullptr};
+        // Optional scalar member read/write on the active Papyrus self object.
+        bool (*read_member_i32)(void *user_data, uint32_t member_index,
+                                int32_t *out_value){nullptr};
+        bool (*read_member_f32)(void *user_data, uint32_t member_index, float *out_value){nullptr};
+        bool (*write_member_i32)(void *user_data, uint32_t member_index, int32_t value){nullptr};
+        bool (*write_member_f32)(void *user_data, uint32_t member_index, float value){nullptr};
+        // Optional auto-property scalar read (obj_form_id == 0 reads from active self object).
+        bool (*prop_get_i32)(void *user_data, uint32_t obj_form_id, uint32_t prop_hash,
+                             int32_t *out_value){nullptr};
+        bool (*prop_get_f32)(void *user_data, uint32_t obj_form_id, uint32_t prop_hash,
+                             float *out_value){nullptr};
+        // Optional TESQuest::Start() by FormID.
+        bool (*start_quest)(void *user_data, uint32_t form_id, bool *out_started){nullptr};
     };
 
     // Thread-safe for concurrent callers: each call owns an isolated store and instance.

@@ -1332,6 +1332,154 @@ bool G08IsActorOnMountCallback(void *user_data, std::uint32_t form_id, bool *out
     return ok;
 }
 
+skyrim_wasm::VariableView *ResolveMemberVar(std::uint32_t member_index) noexcept {
+    if (t_sync_self_obj == nullptr || member_index < 2) {
+        return nullptr;
+    }
+    return reinterpret_cast<skyrim_wasm::VariableView *>(
+        static_cast<std::byte *>(const_cast<void *>(t_sync_self_obj)) + 0x30 +
+        static_cast<std::size_t>(member_index - 2) * sizeof(skyrim_wasm::VariableView));
+}
+
+bool G08ReadMemberI32Callback(void *, std::uint32_t member_index, std::int32_t *out_value) {
+    const auto *var = ResolveMemberVar(member_index);
+    if (var == nullptr || out_value == nullptr ||
+        (var->raw_type != skyrim_wasm::kRawTypeInt && var->raw_type != skyrim_wasm::kRawTypeBool)) {
+        return false;
+    }
+    *out_value = (var->raw_type == skyrim_wasm::kRawTypeBool)
+                     ? ((var->raw_value & 1ULL) != 0 ? 1 : 0)
+                     : static_cast<std::int32_t>(var->raw_value);
+    return true;
+}
+
+bool G08ReadMemberF32Callback(void *, std::uint32_t member_index, float *out_value) {
+    const auto *var = ResolveMemberVar(member_index);
+    if (var == nullptr || out_value == nullptr || var->raw_type != skyrim_wasm::kRawTypeFloat) {
+        return false;
+    }
+    const auto bits = static_cast<std::uint32_t>(var->raw_value);
+    std::memcpy(out_value, &bits, sizeof(bits));
+    return true;
+}
+
+bool G08WriteMemberI32Callback(void *, std::uint32_t member_index, std::int32_t value) {
+    auto *var = ResolveMemberVar(member_index);
+    if (var == nullptr ||
+        (var->raw_type != skyrim_wasm::kRawTypeInt && var->raw_type != skyrim_wasm::kRawTypeBool)) {
+        return false;
+    }
+    var->raw_value = (var->raw_type == skyrim_wasm::kRawTypeBool)
+                         ? (value != 0 ? 1ULL : 0ULL)
+                         : static_cast<std::uint64_t>(static_cast<std::uint32_t>(value));
+    return true;
+}
+
+bool G08WriteMemberF32Callback(void *, std::uint32_t member_index, float value) {
+    auto *var = ResolveMemberVar(member_index);
+    if (var == nullptr || var->raw_type != skyrim_wasm::kRawTypeFloat) {
+        return false;
+    }
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    var->raw_value = static_cast<std::uint64_t>(bits);
+    return true;
+}
+
+std::uint32_t HashPropNameLower(const char *s) noexcept {
+    std::uint32_t hash = 2166136261U;
+    if (s == nullptr) {
+        return hash;
+    }
+    for (const unsigned char *p = reinterpret_cast<const unsigned char *>(s); *p != 0; ++p) {
+        unsigned char ch = *p;
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<unsigned char>(ch - 'A' + 'a');
+        }
+        hash ^= ch;
+        hash *= 16777619U;
+    }
+    return hash;
+}
+
+const skyrim_wasm::VariableView *ResolveAutoPropVar(std::uint32_t obj_form_id,
+                                                    std::uint32_t prop_hash) noexcept {
+#if defined(SKYRIM_WASM_USE_COMMONLIB)
+    if (obj_form_id != 0 || t_sync_self_obj == nullptr) {
+        return nullptr;
+    }
+    const auto *obj = static_cast<const skyrim_wasm::ScriptObjectView *>(t_sync_self_obj);
+    const auto *type_info = static_cast<const RE::BSScript::ObjectTypeInfo *>(obj->type_info);
+    while (type_info != nullptr) {
+        const auto count = type_info->GetNumProperties();
+        const auto *props = type_info->GetPropertyIter();
+        if (props != nullptr) {
+            for (std::uint32_t i = 0; i < count; ++i) {
+                if (HashPropNameLower(props[i].name.c_str()) == prop_hash) {
+                    const std::int32_t auto_idx = props[i].info.autoVarIndex;
+                    if (auto_idx < 0) {
+                        return nullptr;
+                    }
+                    return reinterpret_cast<const skyrim_wasm::VariableView *>(
+                        static_cast<const std::byte *>(t_sync_self_obj) + 0x30 +
+                        static_cast<std::size_t>(auto_idx) * sizeof(skyrim_wasm::VariableView));
+                }
+            }
+        }
+        type_info = type_info->GetParent();
+    }
+#else
+    (void)obj_form_id;
+    (void)prop_hash;
+#endif
+    return nullptr;
+}
+
+bool G08PropGetI32Callback(void *, std::uint32_t obj_form_id, std::uint32_t prop_hash,
+                           std::int32_t *out_value) {
+    const auto *var = ResolveAutoPropVar(obj_form_id, prop_hash);
+    if (var == nullptr || out_value == nullptr ||
+        (var->raw_type != skyrim_wasm::kRawTypeInt && var->raw_type != skyrim_wasm::kRawTypeBool)) {
+        return false;
+    }
+    *out_value = (var->raw_type == skyrim_wasm::kRawTypeBool)
+                     ? ((var->raw_value & 1ULL) != 0 ? 1 : 0)
+                     : static_cast<std::int32_t>(var->raw_value);
+    return true;
+}
+
+bool G08PropGetF32Callback(void *, std::uint32_t obj_form_id, std::uint32_t prop_hash,
+                           float *out_value) {
+    const auto *var = ResolveAutoPropVar(obj_form_id, prop_hash);
+    if (var == nullptr || out_value == nullptr || var->raw_type != skyrim_wasm::kRawTypeFloat) {
+        return false;
+    }
+    const auto bits = static_cast<std::uint32_t>(var->raw_value);
+    std::memcpy(out_value, &bits, sizeof(bits));
+    return true;
+}
+
+bool G08StartQuestCallback(void *user_data, std::uint32_t form_id, bool *out_started) {
+    const auto *ctx = ResolveCtx(user_data);
+    if (out_started == nullptr) {
+        return false;
+    }
+    bool started = false;
+    const bool ok = RunMainThreadTask(ctx, [form_id, &started]() -> bool {
+#if defined(SKYRIM_WASM_USE_COMMONLIB)
+        if (auto *quest = RE::TESForm::LookupByID<RE::TESQuest>(form_id)) {
+            started = quest->Start();
+            return true;
+        }
+#else
+        (void)form_id;
+#endif
+        return false;
+    });
+    *out_started = started;
+    return ok;
+}
+
 skyrim_wasm::runtime::PreparedGuest::HostCallbacks BuildG08HostCallbacks() noexcept {
     skyrim_wasm::runtime::PreparedGuest::HostCallbacks cb{};
     cb.get_self_form_id = &G08GetSelfFormIdCallback;
@@ -1343,6 +1491,13 @@ skyrim_wasm::runtime::PreparedGuest::HostCallbacks BuildG08HostCallbacks() noexc
     cb.get_member_form_id = &G08GetMemberFormIdCallback;
     cb.is_quest_completed = &G08IsQuestCompletedCallback;
     cb.is_actor_on_mount = &G08IsActorOnMountCallback;
+    cb.read_member_i32 = &G08ReadMemberI32Callback;
+    cb.read_member_f32 = &G08ReadMemberF32Callback;
+    cb.write_member_i32 = &G08WriteMemberI32Callback;
+    cb.write_member_f32 = &G08WriteMemberF32Callback;
+    cb.prop_get_i32 = &G08PropGetI32Callback;
+    cb.prop_get_f32 = &G08PropGetF32Callback;
+    cb.start_quest = &G08StartQuestCallback;
     return cb;
 }
 

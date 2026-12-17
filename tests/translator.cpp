@@ -622,7 +622,7 @@ bool TestRejections() {
     member_read.write_opcode(13); // ASSIGN local0, member(1)
     member_read.write_local(1, 0);
     member_read.write_bits(3, 7);
-    member_read.write_bits(3, 2);
+    member_read.write_bits(3, 1);
     member_read.write_opcode(26);
     member_read.write_local(1, 0);
     std::string member_reason;
@@ -630,7 +630,8 @@ bool TestRejections() {
                     {member_read.position(), 8, 1, 3, member_read.data(), 1, types}, &member_reason)
                        .has_value() &&
                    member_reason == "invalid instruction operands",
-               "Member variable operand should decode and reject cleanly")) {
+               ("Member variable operand should decode and reject cleanly: " + member_reason)
+                   .c_str())) {
         return false;
     }
 
@@ -1077,8 +1078,9 @@ bool TestImplicitVoidReturnAndEndJump() {
     std::string no_ret_reason;
     const auto no_ret_wasm = TranslatePackedFunction(
         {bw_no_ret.position(), 10, 2, 0, bw_no_ret.data(), 1, types, kTypeInt}, &no_ret_reason);
-    return Check(!no_ret_wasm.has_value() && no_ret_reason == "last instruction is not RETURN",
-                 "Non-void function without trailing RETURN must be rejected");
+    return Check(
+        !no_ret_wasm.has_value() && no_ret_reason == "last instruction is not RETURN",
+        ("Non-void function without trailing RETURN must be rejected: " + no_ret_reason).c_str());
 }
 
 bool TestSelfCallMethodRoutes() {
@@ -1292,6 +1294,84 @@ bool TestSelfCallMethodRoutes() {
     return true;
 }
 
+bool TestScalarMembersAndPropGet() {
+    alignas(4) static constexpr char kPropStr[] = "MyIntProp";
+    alignas(4) static constexpr char kStartStr[] = "Start";
+
+    std::int32_t member_slot = 10;
+    bool quest_started = false;
+    PreparedGuest::HostCallbacks cb{};
+    cb.user_data = &member_slot;
+    cb.read_member_i32 = [](void *ud, std::uint32_t idx, std::int32_t *out) -> bool {
+        if (idx != 2U) {
+            return false;
+        }
+        *out = *static_cast<const std::int32_t *>(ud);
+        return true;
+    };
+    cb.write_member_i32 = [](void *ud, std::uint32_t idx, std::int32_t val) -> bool {
+        if (idx != 2U) {
+            return false;
+        }
+        *static_cast<std::int32_t *>(ud) = val;
+        return true;
+    };
+    cb.prop_get_i32 = [](void *, std::uint32_t obj_form_id, std::uint32_t prop_hash,
+                         std::int32_t *out) -> bool {
+        if (obj_form_id != 0U || prop_hash == 0U) {
+            return false;
+        }
+        *out = 5;
+        return true;
+    };
+    cb.get_member_form_id = [](void *, std::uint32_t idx, std::uint32_t *out) -> bool {
+        *out = (idx == 4U) ? 0x1111U : 0U;
+        return idx == 4U;
+    };
+    cb.start_quest = [](void *, std::uint32_t form_id, bool *out) -> bool {
+        *out = (form_id == 0x1111U);
+        return form_id == 0x1111U;
+    };
+
+    // ASSIGN mem(2), param(0); PROPGET "MyIntProp", mem(0), loc(1); CALLMETHOD "Start", mem(4),
+    // loc(2); IADD loc(1), mem(2), loc(1); RETURN loc(1)
+    BitWriter bw;
+    bw.write_opcode(13); // ASSIGN mem(2), param(0)
+    bw.write_member(3, 2);
+    bw.write_local(2, 0);
+    bw.write_opcode(28); // PROPGET "MyIntProp", mem(0), loc(1)
+    bw.write_string(kPropStr);
+    bw.write_member(3, 0);
+    bw.write_local(2, 1);
+    bw.write_opcode(23); // CALLMETHOD "Start", mem(4), loc(2)
+    bw.write_bits(9, 0);
+    bw.write_string(kStartStr);
+    bw.write_member(3, 4);
+    bw.write_local(2, 2);
+    bw.write_opcode(1); // IADD loc(1), mem(2), loc(1)
+    bw.write_local(2, 1);
+    bw.write_member(3, 2);
+    bw.write_local(2, 1);
+    bw.write_opcode(26); // RETURN loc(1)
+    bw.write_local(2, 1);
+
+    const std::array<std::uint64_t, 3> types{kTypeInt, kTypeInt, kTypeBool};
+    std::string reason;
+    const auto wasm = TranslatePackedFunction(
+        {bw.position(), 10, 2, 3, bw.data(), 1, types, kTypeInt, "SWM_SLT_TestEffect"}, &reason);
+    if (!Check(wasm.has_value(),
+               ("Scalar member + PROPGET + Quest.Start should translate: " + reason).c_str())) {
+        return false;
+    }
+
+    const PreparedGuest guest(*wasm);
+    const PreparedGuest::ScalarValue arg{PreparedGuest::ScalarKind::Int, 37};
+    const auto res = guest.invokeScalarTimed({&arg, 1}, PreparedGuest::ScalarKind::Int, &cb);
+    (void)quest_started;
+    return Check(member_slot == 37 && static_cast<std::int32_t>(res.value.raw_bits) == 42,
+                 "Scalar member + PROPGET + Quest.Start result mismatch");
+}
+
 } // namespace
 
 int main() {
@@ -1301,7 +1381,8 @@ int main() {
             !TestForwardBranchesIfElseAndLoop() || !TestRejections() || !TestHostCallbacks() ||
             !TestLatentLowering() || !TestIntComparisonsWraparound() ||
             !TestCastNopAndEarlyReturn() || !TestVoidReturnAndUnusedLocals() ||
-            !TestImplicitVoidReturnAndEndJump() || !TestSelfCallMethodRoutes()) {
+            !TestImplicitVoidReturnAndEndJump() || !TestSelfCallMethodRoutes() ||
+            !TestScalarMembersAndPropGet()) {
             return 1;
         }
         std::puts("Translator checks passed.");
