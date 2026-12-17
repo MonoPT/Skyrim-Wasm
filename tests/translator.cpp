@@ -610,11 +610,11 @@ bool TestRejections() {
     BitWriter valid_ret;
     valid_ret.write_opcode(26);
     valid_ret.write_local(1, 0);
-    const std::array<std::uint64_t, 2> bad_types{kTypeInt, kTypeString};
+    const std::array<std::uint64_t, 2> bad_types{kTypeInt, 9ULL};
     if (!Check(!TranslatePackedFunction(
                     {valid_ret.position(), 8, 1, 0, valid_ret.data(), 2, bad_types})
                     .has_value(),
-               "String parameter should be rejected")) {
+               "Unsupported parameter raw type should be rejected")) {
         return false;
     }
 
@@ -696,20 +696,6 @@ bool TestRejections() {
             !TranslatePackedFunction({uninit_if.position(), 8, 1, 0, uninit_if.data(), 1, two_ints})
                  .has_value(),
             "Reading local initialized only in then-branch should be rejected")) {
-        return false;
-    }
-
-    // Reject backward conditional jump.
-    BitWriter back_jmpf;
-    const std::uint32_t start_pos = back_jmpf.position();
-    back_jmpf.write_opcode(22); // JMPF local0, start_pos
-    back_jmpf.write_local(1, 0);
-    back_jmpf.write_bits(8, start_pos);
-    back_jmpf.write_opcode(26);
-    back_jmpf.write_local(1, 0);
-    if (!Check(!TranslatePackedFunction({back_jmpf.position(), 8, 1, 0, back_jmpf.data(), 1, types})
-                    .has_value(),
-               "Backward conditional jump should be rejected")) {
         return false;
     }
 
@@ -1062,11 +1048,14 @@ bool TestImplicitVoidReturnAndEndJump() {
         return false;
     }
 
-    // Non-void function with end-target jump or without trailing RETURN must still be rejected.
+    // Non-void function with end-target jump synthesizes default return; without trailing RETURN is
+    // rejected.
     std::string int_reason;
     const auto int_wasm =
         TranslatePackedFunction({end_pos, 10, 2, 0, bw.data(), 1, types, kTypeInt}, &int_reason);
-    if (!Check(!int_wasm.has_value(), "Non-void function with end-target jump must be rejected")) {
+    if (!Check(
+            int_wasm.has_value(),
+            ("Non-void function with end-target jump should translate: " + int_reason).c_str())) {
         return false;
     }
 
@@ -1372,6 +1361,902 @@ bool TestScalarMembersAndPropGet() {
                  "Scalar member + PROPGET + Quest.Start result mismatch");
 }
 
+bool TestGenericNativeCallFallback() {
+    struct MockState {
+        bool saw_static_ini{false};
+        bool saw_static_trace{false};
+        bool saw_method_self{false};
+        bool saw_method_member{false};
+        std::int32_t trace_arg1{-1};
+    } state;
+
+    PreparedGuest::HostCallbacks cb{};
+    cb.user_data = &state;
+    cb.call_native_static =
+        [](void *user_data, const char *class_name, size_t class_len, const char *fn_name,
+           size_t fn_len, std::span<const PreparedGuest::NativeArg> args,
+           PreparedGuest::ScalarKind ret_kind, std::uint32_t *out_raw_bits) -> bool {
+        auto *st = static_cast<MockState *>(user_data);
+        const std::string_view cls(class_name, class_len);
+        const std::string_view fn(fn_name, fn_len);
+        if (cls == "Utility" && fn == "GetINIFloat" && args.size() == 1 &&
+            args[0].kind == PreparedGuest::NativeArg::Kind::String &&
+            std::string_view(args[0].str_ptr, args[0].str_len) == "fMaxTime" &&
+            ret_kind == PreparedGuest::ScalarKind::Float) {
+            st->saw_static_ini = true;
+            const float val = 12.5f;
+            std::memcpy(out_raw_bits, &val, sizeof(val));
+            return true;
+        }
+        if (cls == "Debug" && fn == "Trace" && args.size() == 2 &&
+            args[0].kind == PreparedGuest::NativeArg::Kind::String &&
+            std::string_view(args[0].str_ptr, args[0].str_len) == "hello" &&
+            args[1].kind == PreparedGuest::NativeArg::Kind::Int &&
+            ret_kind == PreparedGuest::ScalarKind::None) {
+            st->saw_static_trace = true;
+            st->trace_arg1 = static_cast<std::int32_t>(args[1].raw_bits);
+            *out_raw_bits = 0;
+            return true;
+        }
+        return false;
+    };
+    cb.call_native_method =
+        [](void *user_data, std::int32_t receiver_kind, std::uint32_t member_index,
+           const char *fn_name, size_t fn_len, std::span<const PreparedGuest::NativeArg> args,
+           PreparedGuest::ScalarKind ret_kind, std::uint32_t *out_raw_bits) -> bool {
+        auto *st = static_cast<MockState *>(user_data);
+        const std::string_view fn(fn_name, fn_len);
+        if (receiver_kind == 0 && fn == "RegisterForSingleUpdate" && args.size() == 1 &&
+            args[0].kind == PreparedGuest::NativeArg::Kind::Float &&
+            ret_kind == PreparedGuest::ScalarKind::None) {
+            st->saw_method_self = true;
+            *out_raw_bits = 0;
+            return true;
+        }
+        if (receiver_kind == 1 && member_index == 2 && fn == "IsSneaking" && args.empty() &&
+            ret_kind == PreparedGuest::ScalarKind::Bool) {
+            st->saw_method_member = true;
+            *out_raw_bits = 1;
+            return true;
+        }
+        return false;
+    };
+
+    BitWriter bw;
+    // CALLSTATIC Utility.GetINIFloat("fMaxTime") -> loc(1)
+    bw.write_opcode(25);
+    bw.write_bits(9, 1);
+    bw.write_string("Utility");
+    bw.write_string("GetINIFloat");
+    bw.write_local(2, 1);
+    bw.write_string("fMaxTime");
+
+    // CALLSTATIC Debug.Trace("hello", loc(0)) -> none
+    bw.write_opcode(25);
+    bw.write_bits(9, 2);
+    bw.write_string("Debug");
+    bw.write_string("Trace");
+    bw.write_none();
+    bw.write_string("hello");
+    bw.write_local(2, 0);
+
+    // CALLMETHOD self.RegisterForSingleUpdate(1.5) -> none
+    bw.write_opcode(23);
+    bw.write_bits(9, 1);
+    bw.write_string("RegisterForSingleUpdate");
+    bw.write_member(3, 0);
+    bw.write_none();
+    bw.write_float(1.5f);
+
+    // CALLMETHOD mem(2).IsSneaking() -> loc(2)
+    bw.write_opcode(23);
+    bw.write_bits(9, 0);
+    bw.write_string("IsSneaking");
+    bw.write_member(3, 2);
+    bw.write_local(2, 2);
+
+    // RETURN loc(1) (Float)
+    bw.write_opcode(26);
+    bw.write_local(2, 1);
+
+    const std::array<std::uint64_t, 3> types{kTypeInt, kTypeFloat, kTypeBool};
+
+    // Filter rejection check
+    std::string reject_filter_reason;
+    const auto rejected = TranslatePackedFunction(
+        {bw.position(), 10, 2, 3, bw.data(), 1, types, kTypeFloat, "TestScript"},
+        &reject_filter_reason,
+        [](void *, const skyrim_wasm::runtime::NativeCallQuery &) -> bool { return false; });
+    if (!Check(!rejected.has_value(), "NativeCallFilter returning false must reject")) {
+        return false;
+    }
+
+    std::string reason;
+    const auto wasm = TranslatePackedFunction(
+        {bw.position(), 10, 2, 3, bw.data(), 1, types, kTypeFloat, "TestScript"}, &reason);
+    if (!Check(wasm.has_value(),
+               ("Generic native call fallback should translate: " + reason).c_str())) {
+        return false;
+    }
+
+    const PreparedGuest guest(*wasm);
+    const PreparedGuest::ScalarValue arg{PreparedGuest::ScalarKind::Int, 99};
+    const auto res = guest.invokeScalarTimed({&arg, 1}, PreparedGuest::ScalarKind::Float, &cb);
+    float ret_f = 0.0f;
+    std::memcpy(&ret_f, &res.value.raw_bits, sizeof(ret_f));
+    return Check(state.saw_static_ini && state.saw_static_trace && state.saw_method_self &&
+                     state.saw_method_member && state.trace_arg1 == 99 && ret_f == 12.5f,
+                 "Generic native call fallback execution mismatch");
+}
+
+bool TestStrCatMemberArgsAndCallParent() {
+    struct MockState {
+        std::string traced_msg;
+        float ini_val{0.0f};
+        bool saw_parent{false};
+    } state;
+
+    PreparedGuest::HostCallbacks cb{};
+    cb.user_data = &state;
+    cb.read_member_f32 = [](void *, std::uint32_t member_index, float *out_value) -> bool {
+        if (member_index != 2 || out_value == nullptr) {
+            return false;
+        }
+        *out_value = 3.25f;
+        return true;
+    };
+    cb.call_native_static =
+        [](void *user_data, const char *class_name, size_t class_len, const char *fn_name,
+           size_t fn_len, std::span<const PreparedGuest::NativeArg> args,
+           PreparedGuest::ScalarKind ret_kind, std::uint32_t *out_raw_bits) -> bool {
+        auto *st = static_cast<MockState *>(user_data);
+        const std::string_view cls(class_name, class_len);
+        const std::string_view fn(fn_name, fn_len);
+        if (cls == "Utility" && fn == "SetINIFloat" && args.size() == 2 &&
+            args[0].kind == PreparedGuest::NativeArg::Kind::String &&
+            args[1].kind == PreparedGuest::NativeArg::Kind::Float &&
+            ret_kind == PreparedGuest::ScalarKind::None) {
+            std::memcpy(&st->ini_val, &args[1].raw_bits, sizeof(float));
+            *out_raw_bits = 0;
+            return true;
+        }
+        if (cls == "Debug" && fn == "Trace" && args.size() == 2 &&
+            args[0].kind == PreparedGuest::NativeArg::Kind::String &&
+            ret_kind == PreparedGuest::ScalarKind::None) {
+            st->traced_msg.assign(args[0].str_ptr, args[0].str_len);
+            *out_raw_bits = 0;
+            return true;
+        }
+        return false;
+    };
+    cb.call_native_method =
+        [](void *user_data, std::int32_t receiver_kind, std::uint32_t, const char *fn_name,
+           size_t fn_len, std::span<const PreparedGuest::NativeArg> args,
+           PreparedGuest::ScalarKind ret_kind, std::uint32_t *out_raw_bits) -> bool {
+        auto *st = static_cast<MockState *>(user_data);
+        if (receiver_kind == 2 && std::string_view(fn_name, fn_len) == "ParentPing" &&
+            args.empty() && ret_kind == PreparedGuest::ScalarKind::Int) {
+            st->saw_parent = true;
+            *out_raw_bits = 7;
+            return true;
+        }
+        return false;
+    };
+
+    BitWriter bw;
+    // CAST loc(1) = (string)loc(0)
+    bw.write_opcode(14);
+    bw.write_local(2, 1);
+    bw.write_local(2, 0);
+
+    // STRCAT loc(1) = "val=" + loc(1)
+    bw.write_opcode(27);
+    bw.write_local(2, 1);
+    bw.write_string("val=");
+    bw.write_local(2, 1);
+
+    // CALLSTATIC Debug.Trace(loc(1), 0) -> none
+    bw.write_opcode(25);
+    bw.write_bits(9, 2);
+    bw.write_string("Debug");
+    bw.write_string("Trace");
+    bw.write_none();
+    bw.write_local(2, 1);
+    bw.write_int(0);
+
+    // CALLSTATIC Utility.SetINIFloat("fVal", mem(2)) -> none
+    bw.write_opcode(25);
+    bw.write_bits(9, 2);
+    bw.write_string("Utility");
+    bw.write_string("SetINIFloat");
+    bw.write_none();
+    bw.write_string("fVal");
+    bw.write_member(3, 2);
+
+    // CALLPARENT ParentPing() -> loc(3)
+    bw.write_opcode(24);
+    bw.write_bits(9, 0);
+    bw.write_string("ParentPing");
+    bw.write_local(2, 3);
+
+    // RETURN loc(3)
+    bw.write_opcode(26);
+    bw.write_local(2, 3);
+
+    constexpr std::uint64_t kTypeString = 2;
+    const std::array<std::uint64_t, 4> types{kTypeInt, kTypeString, kTypeFloat, kTypeInt};
+    const std::array<std::uint64_t, 1> mem_types{kTypeFloat};
+    std::string reason;
+    const auto wasm = TranslatePackedFunction(
+        {bw.position(), 10, 2, 3, bw.data(), 1, types, kTypeInt, "ChildScript", mem_types},
+        &reason);
+    if (!Check(wasm.has_value(),
+               ("STRCAT + mem(k) args + CALLPARENT should translate: " + reason).c_str())) {
+        return false;
+    }
+
+    const PreparedGuest guest(*wasm);
+    const PreparedGuest::ScalarValue arg{PreparedGuest::ScalarKind::Int, 42};
+    const auto res = guest.invokeScalarTimed({&arg, 1}, PreparedGuest::ScalarKind::Int, &cb);
+    return Check(state.traced_msg == "val=42" && state.ini_val == 3.25f && state.saw_parent &&
+                     static_cast<std::int32_t>(res.value.raw_bits) == 7,
+                 "STRCAT + mem(k) args + CALLPARENT execution mismatch");
+}
+
+bool TestStringPropGetAndMemberStringArg() {
+    struct MockState {
+        std::string combined;
+        std::string ini_key;
+    } state;
+
+    PreparedGuest::HostCallbacks cb{};
+    cb.user_data = &state;
+    cb.prop_get_str = [](void *, std::uint32_t obj_form_id, std::uint32_t prop_hash, char *out_buf,
+                         size_t out_cap, size_t *out_len) -> bool {
+        if (obj_form_id != 0 || prop_hash == 0 || out_cap < 8) {
+            return false;
+        }
+        const std::string_view val = "HUD Menu";
+        std::memcpy(out_buf, val.data(), val.size());
+        *out_len = val.size();
+        return true;
+    };
+    cb.read_member_str = [](void *, std::uint32_t member_index, char *out_buf, size_t out_cap,
+                            size_t *out_len) -> bool {
+        if (member_index != 2 || out_cap < 8) {
+            return false;
+        }
+        const std::string_view val = "fMyIni";
+        std::memcpy(out_buf, val.data(), val.size());
+        *out_len = val.size();
+        return true;
+    };
+    cb.call_native_static =
+        [](void *user_data, const char *class_name, size_t class_len, const char *fn_name,
+           size_t fn_len, std::span<const PreparedGuest::NativeArg> args,
+           PreparedGuest::ScalarKind ret_kind, std::uint32_t *out_raw_bits) -> bool {
+        auto *st = static_cast<MockState *>(user_data);
+        const std::string_view cls(class_name, class_len);
+        const std::string_view fn(fn_name, fn_len);
+        if (cls == "Debug" && fn == "Trace" && args.size() == 2 &&
+            args[0].kind == PreparedGuest::NativeArg::Kind::String &&
+            ret_kind == PreparedGuest::ScalarKind::None) {
+            st->combined.assign(args[0].str_ptr, args[0].str_len);
+            *out_raw_bits = 0;
+            return true;
+        }
+        if (cls == "Utility" && fn == "SetINIFloat" && args.size() == 2 &&
+            args[0].kind == PreparedGuest::NativeArg::Kind::String &&
+            ret_kind == PreparedGuest::ScalarKind::None) {
+            st->ini_key.assign(args[0].str_ptr, args[0].str_len);
+            *out_raw_bits = 0;
+            return true;
+        }
+        return false;
+    };
+
+    BitWriter bw;
+    // PROPGET loc(1) = self.HUD_MENU
+    bw.write_opcode(28);
+    bw.write_string("HUD_MENU");
+    bw.write_member(3, 0);
+    bw.write_local(2, 1);
+
+    // STRCAT loc(1) = loc(1) + ":ok"
+    bw.write_opcode(27);
+    bw.write_local(2, 1);
+    bw.write_local(2, 1);
+    bw.write_string(":ok");
+
+    // CALLSTATIC Debug.Trace(loc(1), 0) -> none
+    bw.write_opcode(25);
+    bw.write_bits(9, 2);
+    bw.write_string("Debug");
+    bw.write_string("Trace");
+    bw.write_none();
+    bw.write_local(2, 1);
+    bw.write_int(0);
+
+    // CALLSTATIC Utility.SetINIFloat(mem(2), 1.0) -> none
+    bw.write_opcode(25);
+    bw.write_bits(9, 2);
+    bw.write_string("Utility");
+    bw.write_string("SetINIFloat");
+    bw.write_none();
+    bw.write_member(3, 2);
+    bw.write_float(1.0f);
+
+    // RETURN loc(0)
+    bw.write_opcode(26);
+    bw.write_local(2, 0);
+
+    constexpr std::uint64_t kTypeString = 2;
+    const std::array<std::uint64_t, 3> types{kTypeInt, kTypeString, kTypeString};
+    const std::array<std::uint64_t, 1> mem_types{kTypeString};
+    std::string reason;
+    const auto wasm = TranslatePackedFunction(
+        {bw.position(), 10, 2, 3, bw.data(), 1, types, kTypeInt, "WidgetScript", mem_types},
+        &reason);
+    if (!Check(wasm.has_value(),
+               ("String PROPGET + mem(k) string arg should translate: " + reason).c_str())) {
+        return false;
+    }
+
+    const PreparedGuest guest(*wasm);
+    const PreparedGuest::ScalarValue arg{PreparedGuest::ScalarKind::Int, 11};
+    const auto res = guest.invokeScalarTimed({&arg, 1}, PreparedGuest::ScalarKind::Int, &cb);
+    return Check(state.combined == "HUD Menu:ok" && state.ini_key == "fMyIni" &&
+                     static_cast<std::int32_t>(res.value.raw_bits) == 11,
+                 "String PROPGET + mem(k) string arg execution mismatch");
+}
+
+bool TestArraysAndMemberStringStrCat() {
+    struct MockState {
+        std::vector<std::int32_t> int_arr;
+        std::vector<std::string> mem_str_arr{"a", "b"};
+        std::string traced;
+    } state;
+
+    PreparedGuest::HostCallbacks cb{};
+    cb.user_data = &state;
+    cb.read_member_str = [](void *, std::uint32_t member_index, char *out_buf, size_t out_cap,
+                            size_t *out_len) -> bool {
+        if (member_index != 2 || out_cap < 8) {
+            return false;
+        }
+        const std::string_view val = "root:";
+        std::memcpy(out_buf, val.data(), val.size());
+        *out_len = val.size();
+        return true;
+    };
+    cb.array_create = [](void *user_data, std::uint32_t elem_raw_type, std::int32_t length,
+                         std::int32_t *out_handle) -> bool {
+        auto *st = static_cast<MockState *>(user_data);
+        if (elem_raw_type != 3 || length < 0) {
+            return false;
+        }
+        st->int_arr.assign(static_cast<std::size_t>(length), 0);
+        *out_handle = 1;
+        return true;
+    };
+    cb.array_length = [](void *user_data, std::int32_t handle, std::int32_t *out_len) -> bool {
+        auto *st = static_cast<MockState *>(user_data);
+        if (handle == 1) {
+            *out_len = static_cast<std::int32_t>(st->int_arr.size());
+            return true;
+        }
+        if (handle == -3) {
+            *out_len = static_cast<std::int32_t>(st->mem_str_arr.size());
+            return true;
+        }
+        return false;
+    };
+    cb.array_set = [](void *user_data, std::int32_t handle, std::int32_t index,
+                      PreparedGuest::ScalarKind elem_kind, std::uint32_t raw_bits) -> bool {
+        auto *st = static_cast<MockState *>(user_data);
+        if (handle != 1 || elem_kind != PreparedGuest::ScalarKind::Int || index < 0 ||
+            static_cast<std::size_t>(index) >= st->int_arr.size()) {
+            return false;
+        }
+        st->int_arr[static_cast<std::size_t>(index)] = static_cast<std::int32_t>(raw_bits);
+        return true;
+    };
+    cb.array_get = [](void *user_data, std::int32_t handle, std::int32_t index,
+                      PreparedGuest::ScalarKind elem_kind, std::uint32_t *out_bits) -> bool {
+        auto *st = static_cast<MockState *>(user_data);
+        if (handle != 1 || elem_kind != PreparedGuest::ScalarKind::Int || index < 0 ||
+            static_cast<std::size_t>(index) >= st->int_arr.size()) {
+            return false;
+        }
+        *out_bits = static_cast<std::uint32_t>(st->int_arr[static_cast<std::size_t>(index)]);
+        return true;
+    };
+    cb.array_get_str = [](void *user_data, std::int32_t handle, std::int32_t index, char *out_buf,
+                          size_t out_cap, size_t *out_len) -> bool {
+        auto *st = static_cast<MockState *>(user_data);
+        if (handle != -3 || index < 0 ||
+            static_cast<std::size_t>(index) >= st->mem_str_arr.size()) {
+            return false;
+        }
+        const auto &s = st->mem_str_arr[static_cast<std::size_t>(index)];
+        if (s.size() > out_cap) {
+            return false;
+        }
+        std::memcpy(out_buf, s.data(), s.size());
+        *out_len = s.size();
+        return true;
+    };
+    cb.array_set_str = [](void *user_data, std::int32_t handle, std::int32_t index,
+                          const char *str_ptr, size_t str_len) -> bool {
+        auto *st = static_cast<MockState *>(user_data);
+        if (handle != -3 || index < 0 ||
+            static_cast<std::size_t>(index) >= st->mem_str_arr.size()) {
+            return false;
+        }
+        st->mem_str_arr[static_cast<std::size_t>(index)].assign(str_ptr, str_len);
+        return true;
+    };
+    cb.call_native_static =
+        [](void *user_data, const char *class_name, size_t class_len, const char *fn_name,
+           size_t fn_len, std::span<const PreparedGuest::NativeArg> args,
+           PreparedGuest::ScalarKind ret_kind, std::uint32_t *out_raw_bits) -> bool {
+        auto *st = static_cast<MockState *>(user_data);
+        if (std::string_view(class_name, class_len) == "Debug" &&
+            std::string_view(fn_name, fn_len) == "Trace" && args.size() == 2 &&
+            args[0].kind == PreparedGuest::NativeArg::Kind::String &&
+            ret_kind == PreparedGuest::ScalarKind::None) {
+            st->traced.assign(args[0].str_ptr, args[0].str_len);
+            *out_raw_bits = 0;
+            return true;
+        }
+        return false;
+    };
+
+    BitWriter bw;
+    // ARRAY_CREATE loc(1) = new Int[3]
+    bw.write_opcode(30);
+    bw.write_local(3, 1);
+    bw.write_int(3);
+
+    // ARRAY_SET_ELEMENT loc(1)[1] = 25
+    bw.write_opcode(33);
+    bw.write_local(3, 1);
+    bw.write_int(1);
+    bw.write_int(25);
+
+    // ARRAY_GET_ELEMENT loc(4) = loc(1)[1]
+    bw.write_opcode(32);
+    bw.write_local(3, 4);
+    bw.write_local(3, 1);
+    bw.write_int(1);
+
+    // ARRAY_LENGTH loc(5) = mem(3).Length
+    bw.write_opcode(31);
+    bw.write_local(3, 5);
+    bw.write_member(3, 3);
+
+    // ARRAY_GET_ELEMENT loc(6) = mem(3)[1]
+    bw.write_opcode(32);
+    bw.write_local(3, 6);
+    bw.write_member(3, 3);
+    bw.write_int(1);
+
+    // STRCAT loc(6) = mem(2) + loc(6)
+    bw.write_opcode(27);
+    bw.write_local(3, 6);
+    bw.write_member(3, 2);
+    bw.write_local(3, 6);
+
+    // ARRAY_SET_ELEMENT mem(3)[0] = loc(6)
+    bw.write_opcode(33);
+    bw.write_member(3, 3);
+    bw.write_int(0);
+    bw.write_local(3, 6);
+
+    // CALLSTATIC Debug.Trace(loc(6), 0)
+    bw.write_opcode(25);
+    bw.write_bits(9, 2);
+    bw.write_string("Debug");
+    bw.write_string("Trace");
+    bw.write_none();
+    bw.write_local(3, 6);
+    bw.write_int(0);
+
+    // IADD loc(4) = loc(4) + loc(5)
+    bw.write_opcode(1);
+    bw.write_local(3, 4);
+    bw.write_local(3, 4);
+    bw.write_local(3, 5);
+
+    // RETURN loc(4)
+    bw.write_opcode(26);
+    bw.write_local(3, 4);
+
+    constexpr std::uint64_t kTypeString = 2;
+    constexpr std::uint64_t kTypeStringArray = 12;
+    constexpr std::uint64_t kTypeIntArray = 13;
+    const std::array<std::uint64_t, 7> types{kTypeInt, kTypeIntArray, kTypeString, kTypeStringArray,
+                                             kTypeInt, kTypeInt,      kTypeString};
+    const std::array<std::uint64_t, 2> mem_types{kTypeString, kTypeStringArray};
+    std::string reason;
+    const auto wasm = TranslatePackedFunction(
+        {bw.position(), 10, 3, 3, bw.data(), 1, types, kTypeInt, "WidgetScript", mem_types},
+        &reason);
+    if (!Check(wasm.has_value(),
+               ("Arrays + mem(k) string STRCAT should translate: " + reason).c_str())) {
+        return false;
+    }
+
+    const PreparedGuest guest(*wasm);
+    const PreparedGuest::ScalarValue arg{PreparedGuest::ScalarKind::Int, 1};
+    const auto res = guest.invokeScalarTimed({&arg, 1}, PreparedGuest::ScalarKind::Int, &cb);
+    return Check(state.traced == "root:b" && state.mem_str_arr[0] == "root:b" &&
+                     static_cast<std::int32_t>(res.value.raw_bits) == 27,
+                 "Arrays + mem(k) string STRCAT execution mismatch");
+}
+
+bool TestStringParamsAndReturn() {
+    // Function String Greet(String name) -> "hi:" + name
+    BitWriter bw;
+    bw.write_opcode(27); // STRCAT local1, "hi:", local0
+    bw.write_local(1, 1);
+    bw.write_string("hi:");
+    bw.write_local(1, 0);
+    bw.write_opcode(26); // RETURN local1
+    bw.write_local(1, 1);
+
+    const std::array<std::uint64_t, 2> types{kTypeString, kTypeString};
+    std::string reason;
+    const auto wasm = TranslatePackedFunction(
+        {bw.position(), 8, 1, 0, bw.data(), 1, types, kTypeString}, &reason);
+    if (!Check(wasm.has_value(), ("String param/return should translate: " + reason).c_str())) {
+        return false;
+    }
+    const PreparedGuest guest(*wasm);
+    PreparedGuest::ScalarValue arg{};
+    arg.kind = PreparedGuest::ScalarKind::String;
+    arg.str_value = "Dovahkiin";
+    const auto res = guest.invokeScalarTimed({&arg, 1}, PreparedGuest::ScalarKind::String);
+    return Check(res.value.str_value == "hi:Dovahkiin", "String param/return mismatch");
+}
+
+bool TestObjectHandlesCastPropSetAndArrayFind() {
+    // Function Int Check(Object obj):
+    //   if obj == None -> PropSet(self, "Flag", 0); return -1
+    //   Cast obj -> String s; PropSet(obj, "Label", s)
+    //   Int[] arr = new Int[3]; arr[0]=10; arr[1]=20; arr[2]=10
+    //   return arr.RFind(10, -1)  -> 2
+    struct ObjState {
+        std::int32_t prop_handle{0};
+        std::string prop_name;
+        std::string prop_str;
+        std::vector<std::int32_t> arr;
+    } state{};
+
+    PreparedGuest::HostCallbacks cb{};
+    cb.user_data = &state;
+    cb.obj_to_str = [](void *, std::int32_t h, char *buf, std::size_t cap,
+                       std::size_t *len) -> bool {
+        const std::string s = "Obj#" + std::to_string(h);
+        if (s.size() > cap) {
+            return false;
+        }
+        std::memcpy(buf, s.data(), s.size());
+        *len = s.size();
+        return true;
+    };
+    cb.prop_set = [](void *ud, std::int32_t obj_h, const char *p, std::size_t plen,
+                     PreparedGuest::ScalarKind kind, std::uint32_t, const char *sp,
+                     std::size_t slen) -> bool {
+        auto *st = static_cast<ObjState *>(ud);
+        st->prop_handle = obj_h;
+        st->prop_name.assign(p, plen);
+        if (kind == PreparedGuest::ScalarKind::String && sp != nullptr) {
+            st->prop_str.assign(sp, slen);
+        }
+        return true;
+    };
+    cb.array_create = [](void *ud, std::uint32_t, std::int32_t len, std::int32_t *out) -> bool {
+        static_cast<ObjState *>(ud)->arr.assign(static_cast<std::size_t>(len), 0);
+        *out = 1;
+        return true;
+    };
+    cb.array_set = [](void *ud, std::int32_t, std::int32_t idx, PreparedGuest::ScalarKind,
+                      std::uint32_t bits) -> bool {
+        static_cast<ObjState *>(ud)->arr[static_cast<std::size_t>(idx)] =
+            static_cast<std::int32_t>(bits);
+        return true;
+    };
+    cb.array_find = [](void *ud, std::int32_t, PreparedGuest::ScalarKind, std::uint32_t bits,
+                       std::int32_t start, bool reverse, std::int32_t *out) -> bool {
+        const auto &a = static_cast<ObjState *>(ud)->arr;
+        const auto target = static_cast<std::int32_t>(bits);
+        const auto len = static_cast<std::int32_t>(a.size());
+        std::int32_t i = (start < 0) ? (reverse ? len - 1 : 0) : start;
+        const std::int32_t step = reverse ? -1 : 1;
+        *out = -1;
+        for (; i >= 0 && i < len; i += step) {
+            if (a[static_cast<std::size_t>(i)] == target) {
+                *out = i;
+                return true;
+            }
+        }
+        return true;
+    };
+
+    BitWriter bw;
+    // 0: CMP_EQ local1(Bool), local0(Object), none
+    bw.write_opcode(15);
+    bw.write_local(3, 1);
+    bw.write_local(3, 0);
+    bw.write_none();
+    // 1: JMPF local1 -> 3
+    bw.write_opcode(22);
+    bw.write_local(3, 1);
+    const std::uint32_t jmp_non_null = bw.position();
+    bw.write_bits(8, 0);
+    // 2: RETURN -1
+    bw.write_opcode(26);
+    bw.write_int(-1);
+    bw.patch_bits(jmp_non_null, 8, bw.position());
+    // 3: CAST local2(String), local0(Object)
+    bw.write_opcode(14);
+    bw.write_local(3, 2);
+    bw.write_local(3, 0);
+    // 4: PROPSET "Label", local0(Object), local2(String)
+    bw.write_opcode(29);
+    bw.write_string("Label");
+    bw.write_local(3, 0);
+    bw.write_local(3, 2);
+    // 5: ARRAY_CREATE local3(Int[]), 3
+    bw.write_opcode(30);
+    bw.write_local(3, 3);
+    bw.write_int(3);
+    // 6: ARRAY_SETELEMENT local3, 0, 10
+    bw.write_opcode(33);
+    bw.write_local(3, 3);
+    bw.write_int(0);
+    bw.write_int(10);
+    // 7: ARRAY_SETELEMENT local3, 1, 20
+    bw.write_opcode(33);
+    bw.write_local(3, 3);
+    bw.write_int(1);
+    bw.write_int(20);
+    // 8: ARRAY_SETELEMENT local3, 2, 10
+    bw.write_opcode(33);
+    bw.write_local(3, 3);
+    bw.write_int(2);
+    bw.write_int(10);
+    // 9: ARRAY_RFINDELEMENT local3, local4(Int), 10, -1
+    bw.write_opcode(35);
+    bw.write_local(3, 3);
+    bw.write_local(3, 4);
+    bw.write_int(10);
+    bw.write_int(-1);
+    // 10: RETURN local4
+    bw.write_opcode(26);
+    bw.write_local(3, 4);
+
+    const std::array<std::uint64_t, 5> types{1ULL, kTypeBool, kTypeString, 13ULL, kTypeInt};
+    std::string reason;
+    const auto wasm =
+        TranslatePackedFunction({bw.position(), 8, 3, 0, bw.data(), 1, types, kTypeInt}, &reason);
+    if (!Check(wasm.has_value(),
+               ("Object + Cast + PropSet + RFind should translate: " + reason).c_str())) {
+        return false;
+    }
+
+    const PreparedGuest guest(*wasm);
+    const PreparedGuest::ScalarValue none_arg{PreparedGuest::ScalarKind::Object, 0};
+    const auto r0 = guest.invokeScalarTimed({&none_arg, 1}, PreparedGuest::ScalarKind::Int, &cb);
+    if (!Check(static_cast<std::int32_t>(r0.value.raw_bits) == -1,
+               "Object == None branch mismatch")) {
+        return false;
+    }
+    const PreparedGuest::ScalarValue obj_arg{PreparedGuest::ScalarKind::Object, 7};
+    const auto r1 = guest.invokeScalarTimed({&obj_arg, 1}, PreparedGuest::ScalarKind::Int, &cb);
+    return Check(static_cast<std::int32_t>(r1.value.raw_bits) == 2 && state.prop_handle == 7 &&
+                     state.prop_name == "Label" && state.prop_str == "Obj#7",
+                 "Object + Cast + PropSet + RFind execution mismatch");
+}
+
+bool TestUnstructuredCfgRelooper() {
+    // Do-while loop using a backward JMPT + early break out of loop:
+    //   acc = 0; i = 0;
+    //   loop:
+    //     acc += i; i += 1;
+    //     if (acc >= 6) goto done;  // forward jump out of loop (unstructured)
+    //     if (i < n) goto loop;     // backward JMPT
+    //   done: return acc;
+    BitWriter bw;
+    // 0: ASSIGN acc(local1), 0
+    bw.write_opcode(13);
+    bw.write_local(2, 1);
+    bw.write_int(0);
+    // 1: ASSIGN i(local2), 0
+    bw.write_opcode(13);
+    bw.write_local(2, 2);
+    bw.write_int(0);
+
+    const std::uint32_t loop_bit = bw.position();
+    // 2: IADD acc, acc, i
+    bw.write_opcode(1);
+    bw.write_local(2, 1);
+    bw.write_local(2, 1);
+    bw.write_local(2, 2);
+    // 3: IADD i, i, 1
+    bw.write_opcode(1);
+    bw.write_local(2, 2);
+    bw.write_local(2, 2);
+    bw.write_int(1);
+    // 4: CMP_GTE cond(local3), acc, 6
+    bw.write_opcode(19);
+    bw.write_local(2, 3);
+    bw.write_local(2, 1);
+    bw.write_int(6);
+    // 5: JMPT cond, done (early break!)
+    bw.write_opcode(21);
+    bw.write_local(2, 3);
+    const std::uint32_t break_patch = bw.position();
+    bw.write_bits(8, 0);
+    // 6: CMP_LT cond(local3), i, n(local0)
+    bw.write_opcode(16);
+    bw.write_local(2, 3);
+    bw.write_local(2, 2);
+    bw.write_local(2, 0);
+    // 7: JMPT cond, loop (backward conditional jump!)
+    bw.write_opcode(21);
+    bw.write_local(2, 3);
+    bw.write_bits(8, loop_bit);
+
+    const std::uint32_t done_bit = bw.position();
+    bw.patch_bits(break_patch, 8, done_bit);
+    // 8: RETURN acc
+    bw.write_opcode(26);
+    bw.write_local(2, 1);
+
+    const std::array<std::uint64_t, 4> types{kTypeInt, kTypeInt, kTypeInt, kTypeBool};
+    std::string reason;
+    const auto wasm =
+        TranslatePackedFunction({bw.position(), 8, 2, 0, bw.data(), 1, types, kTypeInt}, &reason);
+    if (!Check(wasm.has_value(), ("Unstructured CFG should translate: " + reason).c_str())) {
+        return false;
+    }
+
+    const PreparedGuest guest(*wasm);
+    // n=3 -> 0+1+2 = 3 (<6)
+    const PreparedGuest::ScalarValue arg3{PreparedGuest::ScalarKind::Int, 3};
+    const auto r3 = guest.invokeScalarTimed({&arg3, 1}, PreparedGuest::ScalarKind::Int);
+    if (!Check(static_cast<std::int32_t>(r3.value.raw_bits) == 3,
+               "Unstructured CFG n=3 mismatch")) {
+        return false;
+    }
+    // n=10 -> 0+1+2+3 = 6 (>=6, breaks early!)
+    const PreparedGuest::ScalarValue arg10{PreparedGuest::ScalarKind::Int, 10};
+    const auto r10 = guest.invokeScalarTimed({&arg10, 1}, PreparedGuest::ScalarKind::Int);
+    return Check(static_cast<std::int32_t>(r10.value.raw_bits) == 6,
+                 "Unstructured CFG n=10 early-break mismatch");
+}
+
+bool TestResumableSuspendAndResume() {
+    // Function Int SumSuspended(Int n):
+    //   acc = 0; i = 0
+    //   while (i < n):
+    //     tmp = Helper.Compute(i)  // suspending call!
+    //     acc = acc + tmp
+    //     i = i + 1
+    //   return acc
+    struct SuspendState {
+        bool active{false};
+        std::string fn_name;
+        std::int32_t arg0{0};
+        std::int32_t dst_local{-1};
+    } st{};
+
+    PreparedGuest::HostCallbacks cb{};
+    cb.user_data = &st;
+    cb.suspend_call = [](void *ud, bool, std::int32_t, std::uint32_t, const char *, std::size_t,
+                         const char *fn_ptr, std::size_t fn_len,
+                         std::span<const PreparedGuest::NativeArg> args, PreparedGuest::ScalarKind,
+                         std::int32_t dst_local) -> bool {
+        auto *s = static_cast<SuspendState *>(ud);
+        s->active = true;
+        s->fn_name.assign(fn_ptr, fn_len);
+        s->arg0 = args.empty() ? 0 : static_cast<std::int32_t>(args[0].raw_bits);
+        s->dst_local = dst_local;
+        return true;
+    };
+
+    BitWriter bw;
+    // 0: ASSIGN acc(1), 0
+    bw.write_opcode(13);
+    bw.write_local(3, 1);
+    bw.write_int(0);
+    // 1: ASSIGN i(2), 0
+    bw.write_opcode(13);
+    bw.write_local(3, 2);
+    bw.write_int(0);
+
+    const std::uint32_t loop_bit = bw.position();
+    // 2: CMP_LT cond(3), i(2), n(0)
+    bw.write_opcode(16);
+    bw.write_local(3, 3);
+    bw.write_local(3, 2);
+    bw.write_local(3, 0);
+    // 3: JMPF cond(3) -> done
+    bw.write_opcode(22);
+    bw.write_local(3, 3);
+    const std::uint32_t exit_patch = bw.position();
+    bw.write_bits(10, 0);
+    // 4: CALLSTATIC "Helper", "Compute", tmp(4), argc=1, i(2)
+    bw.write_opcode(25);
+    bw.write_bits(9, 1);
+    bw.write_string("Helper");
+    bw.write_string("Compute");
+    bw.write_local(3, 4);
+    bw.write_local(3, 2);
+    // 5: IADD acc(1), acc(1), tmp(4)
+    bw.write_opcode(1);
+    bw.write_local(3, 1);
+    bw.write_local(3, 1);
+    bw.write_local(3, 4);
+    // 6: IADD i(2), i(2), 1
+    bw.write_opcode(1);
+    bw.write_local(3, 2);
+    bw.write_local(3, 2);
+    bw.write_int(1);
+    // 7: JMP loop_bit
+    bw.write_opcode(20);
+    bw.write_bits(10, loop_bit);
+
+    bw.patch_bits(exit_patch, 10, bw.position());
+    // 8: RETURN acc(1)
+    bw.write_opcode(26);
+    bw.write_local(3, 1);
+
+    const std::array<std::uint64_t, 5> types{kTypeInt, kTypeInt, kTypeInt, kTypeBool, kTypeInt};
+    std::string reason;
+    const auto reject_sync = [](void *, const skyrim_wasm::runtime::NativeCallQuery &) {
+        return false;
+    };
+    const auto plan = skyrim_wasm::runtime::TranslateResumableFunction(
+        {bw.position(), 10, 3, 0, bw.data(), 1, types, kTypeInt}, &reason, reject_sync);
+    if (!Check(plan.has_value(), ("Resumable function should translate: " + reason).c_str())) {
+        return false;
+    }
+
+    const PreparedGuest guest(plan->wasm);
+    std::vector<std::uint8_t> mem;
+    const PreparedGuest::ScalarValue init_arg{PreparedGuest::ScalarKind::Int, 2};
+    PreparedGuest::ScalarValue out_ret{};
+
+    // Step 0 -> suspends on Helper.Compute(0)
+    int32_t status = guest.invokeResumableStep(mem, plan->state_ptr, {&init_arg, 1}, -1, nullptr,
+                                               PreparedGuest::ScalarKind::Int, out_ret, &cb);
+    if (!Check(status == 1 && st.active && st.fn_name == "Compute" && st.arg0 == 0,
+               "Resumable step 0 should suspend on Compute(0)")) {
+        return false;
+    }
+
+    // Resume with 10 -> suspends on Helper.Compute(1)
+    st.active = false;
+    const PreparedGuest::ScalarValue r0{PreparedGuest::ScalarKind::Int, 10};
+    status = guest.invokeResumableStep(mem, plan->state_ptr, {}, st.dst_local, &r0,
+                                       PreparedGuest::ScalarKind::Int, out_ret, &cb);
+    if (!Check(status == 1 && st.active && st.fn_name == "Compute" && st.arg0 == 1,
+               "Resumable step 1 should suspend on Compute(1)")) {
+        return false;
+    }
+
+    // Resume with 20 -> completes with 10 + 20 = 30
+    st.active = false;
+    const PreparedGuest::ScalarValue r1{PreparedGuest::ScalarKind::Int, 20};
+    status = guest.invokeResumableStep(mem, plan->state_ptr, {}, st.dst_local, &r1,
+                                       PreparedGuest::ScalarKind::Int, out_ret, &cb);
+    return Check(status == 0 && static_cast<std::int32_t>(out_ret.raw_bits) == 30,
+                 "Resumable completion value mismatch");
+}
+
 } // namespace
 
 int main() {
@@ -1382,7 +2267,11 @@ int main() {
             !TestLatentLowering() || !TestIntComparisonsWraparound() ||
             !TestCastNopAndEarlyReturn() || !TestVoidReturnAndUnusedLocals() ||
             !TestImplicitVoidReturnAndEndJump() || !TestSelfCallMethodRoutes() ||
-            !TestScalarMembersAndPropGet()) {
+            !TestScalarMembersAndPropGet() || !TestGenericNativeCallFallback() ||
+            !TestStrCatMemberArgsAndCallParent() || !TestStringPropGetAndMemberStringArg() ||
+            !TestArraysAndMemberStringStrCat() || !TestStringParamsAndReturn() ||
+            !TestObjectHandlesCastPropSetAndArrayFind() || !TestUnstructuredCfgRelooper() ||
+            !TestResumableSuspendAndResume()) {
             return 1;
         }
         std::puts("Translator checks passed.");

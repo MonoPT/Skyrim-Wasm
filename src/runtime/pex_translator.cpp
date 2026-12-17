@@ -17,9 +17,17 @@ namespace skyrim_wasm::runtime {
 namespace {
 
 constexpr std::uint64_t kRawTypeNone = 0;
+constexpr std::uint64_t kRawTypeObject = 1;
+constexpr std::uint64_t kRawTypeString = 2;
 constexpr std::uint64_t kRawTypeInt = 3;
 constexpr std::uint64_t kRawTypeFloat = 4;
 constexpr std::uint64_t kRawTypeBool = 5;
+constexpr std::uint64_t kRawTypeNoneArray = 10;
+constexpr std::uint64_t kRawTypeObjectArray = 11;
+constexpr std::uint64_t kRawTypeStringArray = 12;
+constexpr std::uint64_t kRawTypeIntArray = 13;
+constexpr std::uint64_t kRawTypeFloatArray = 14;
+constexpr std::uint64_t kRawTypeBoolArray = 15;
 
 constexpr float kPapyrusFloatMinimum = 0.0001f;
 
@@ -51,8 +59,15 @@ enum class Opcode : std::uint8_t {
     kCallParent = 24,
     kCallStatic = 25,
     kReturn = 26,
+    kStrCat = 27,
     kPropGet = 28,
     kPropSet = 29,
+    kArrayCreate = 30,
+    kArrayLength = 31,
+    kArrayGetElement = 32,
+    kArraySetElement = 33,
+    kArrayFindElement = 34,
+    kArrayRFindElement = 35,
 };
 
 enum class ArgKind : std::uint8_t {
@@ -77,11 +92,12 @@ struct Operand {
 struct Instruction {
     std::uint32_t bit_offset{0};
     Opcode opcode{Opcode::kNop};
-    std::array<Operand, 3> operands{};
+    std::array<Operand, 4> operands{};
     std::uint32_t operand_count{0};
     std::uint32_t jump_bit_target{0};
     std::uint32_t jump_index{0};
     Operand call_arg0{};
+    std::vector<Operand> call_args{};
     std::uint32_t call_argc{0};
 };
 
@@ -130,6 +146,42 @@ class BitReader {
 
 bool IsSupportedScalarType(std::uint64_t raw_type) noexcept {
     return raw_type == kRawTypeInt || raw_type == kRawTypeFloat || raw_type == kRawTypeBool;
+}
+
+bool IsObjectRawType(std::uint64_t raw_type) noexcept {
+    return raw_type == kRawTypeObject || (raw_type >= 16 && (raw_type & 1ULL) == 0ULL);
+}
+
+bool IsArrayRawType(std::uint64_t raw_type) noexcept {
+    return (raw_type >= kRawTypeNoneArray && raw_type <= kRawTypeBoolArray) ||
+           (raw_type >= 16 && (raw_type & 1ULL) == 1ULL);
+}
+
+bool IsSupportedValueType(std::uint64_t raw_type) noexcept {
+    return IsSupportedScalarType(raw_type) || raw_type == kRawTypeString ||
+           IsObjectRawType(raw_type) || IsArrayRawType(raw_type);
+}
+
+std::uint64_t ArrayElementRawType(std::uint64_t array_raw_type) noexcept {
+    if (array_raw_type >= kRawTypeNoneArray && array_raw_type <= kRawTypeBoolArray) {
+        return array_raw_type - kRawTypeNoneArray;
+    }
+    if (array_raw_type >= 16 && (array_raw_type & 1ULL) == 1ULL) {
+        return kRawTypeObject;
+    }
+    return kRawTypeNone;
+}
+
+std::optional<std::uint64_t> GetMemberRawType(const PackedFunctionView &fn,
+                                              std::uint32_t member_index) noexcept {
+    if (member_index < 2) {
+        return std::nullopt;
+    }
+    const std::size_t idx = static_cast<std::size_t>(member_index - 2);
+    if (idx < fn.member_raw_types.size()) {
+        return fn.member_raw_types[idx];
+    }
+    return std::nullopt;
 }
 
 std::uint8_t WasmValType(std::uint64_t raw_type) noexcept {
@@ -340,6 +392,7 @@ bool DecodeInstructions(const PackedFunctionView &fn, std::vector<Instruction> &
                 }
             }
             ins.call_argc = static_cast<std::uint32_t>(argc_raw);
+            ins.call_args.reserve(ins.call_argc);
             for (std::uint32_t a = 0; a < ins.call_argc; ++a) {
                 Operand arg{};
                 if (!ReadOperand(reader, fn.local_var_bit_count, fn.member_var_bit_count, arg)) {
@@ -348,16 +401,40 @@ bool DecodeInstructions(const PackedFunctionView &fn, std::vector<Instruction> &
                 if (a == 0) {
                     ins.call_arg0 = arg;
                 }
+                ins.call_args.push_back(arg);
             }
             break;
         }
+        case Opcode::kStrCat:
         case Opcode::kPropGet:
         case Opcode::kPropSet:
+        case Opcode::kArrayGetElement:
+        case Opcode::kArraySetElement:
             ins.operand_count = 3;
             for (std::uint32_t i = 0; i < 3; ++i) {
                 if (!ReadOperand(reader, fn.local_var_bit_count, fn.member_var_bit_count,
                                  ins.operands[i])) {
-                    return fail("bad property operand");
+                    return fail("bad 3-arg string/property/array operand");
+                }
+            }
+            break;
+        case Opcode::kArrayCreate:
+        case Opcode::kArrayLength:
+            ins.operand_count = 2;
+            for (std::uint32_t i = 0; i < 2; ++i) {
+                if (!ReadOperand(reader, fn.local_var_bit_count, fn.member_var_bit_count,
+                                 ins.operands[i])) {
+                    return fail("bad 2-arg array operand");
+                }
+            }
+            break;
+        case Opcode::kArrayFindElement:
+        case Opcode::kArrayRFindElement:
+            ins.operand_count = 4;
+            for (std::uint32_t i = 0; i < 4; ++i) {
+                if (!ReadOperand(reader, fn.local_var_bit_count, fn.member_var_bit_count,
+                                 ins.operands[i])) {
+                    return fail("bad 4-arg array find operand");
                 }
             }
             break;
@@ -392,23 +469,35 @@ bool DecodeInstructions(const PackedFunctionView &fn, std::vector<Instruction> &
         return fail("empty stream");
     }
 
-    bool needs_implicit_return = (out.back().opcode != Opcode::kReturn);
-    if (!needs_implicit_return) {
-        for (const auto &ins : out) {
-            if ((ins.opcode == Opcode::kJmp || ins.opcode == Opcode::kJmpT ||
-                 ins.opcode == Opcode::kJmpF) &&
-                ins.jump_bit_target == fn.num_instruction_bits) {
-                needs_implicit_return = true;
-                break;
-            }
+    bool has_end_jump = false;
+    for (const auto &ins : out) {
+        if ((ins.opcode == Opcode::kJmp || ins.opcode == Opcode::kJmpT ||
+             ins.opcode == Opcode::kJmpF) &&
+            ins.jump_bit_target == fn.num_instruction_bits) {
+            has_end_jump = true;
+            break;
         }
     }
-    if (fn.return_raw_type == kRawTypeNone && needs_implicit_return) {
+    const bool needs_implicit_return =
+        (fn.return_raw_type == kRawTypeNone && out.back().opcode != Opcode::kReturn) ||
+        has_end_jump;
+    if (needs_implicit_return) {
         Instruction ret{};
         ret.bit_offset = fn.num_instruction_bits;
         ret.opcode = Opcode::kReturn;
         ret.operand_count = 1;
-        ret.operands[0].kind = ArgKind::kNone;
+        if (fn.return_raw_type == kRawTypeInt) {
+            ret.operands[0].kind = ArgKind::kInt;
+            ret.operands[0].int_value = 0;
+        } else if (fn.return_raw_type == kRawTypeFloat) {
+            ret.operands[0].kind = ArgKind::kFloat;
+            ret.operands[0].float_bits = 0;
+        } else if (fn.return_raw_type == kRawTypeBool) {
+            ret.operands[0].kind = ArgKind::kBool;
+            ret.operands[0].bool_value = false;
+        } else {
+            ret.operands[0].kind = ArgKind::kNone;
+        }
         out.push_back(ret);
     }
 
@@ -499,16 +588,26 @@ void EmitRead(std::vector<std::uint8_t> &body, const Operand &op,
         body.push_back(0x41); // i32.const
         AppendSleb128(body, op.bool_value ? 1 : 0);
         break;
+    case ArgKind::kNone:
+        body.push_back(0x41); // i32.const 0
+        AppendSleb128(body, 0);
+        break;
     case ArgKind::kLocal:
         body.push_back(0x20); // local.get
         AppendUleb128(body, op.local_index);
         break;
     case ArgKind::kMember:
         if (require_import != nullptr && op.local_index >= 2) {
-            const std::uint32_t fn_idx =
-                (expected_type == kRawTypeFloat)
-                    ? (*require_import)("host_read_member_f32", {0x7F}, std::uint8_t{0x7D})
-                    : (*require_import)("host_read_member_i32", {0x7F}, std::uint8_t{0x7F});
+            std::uint32_t fn_idx = 0;
+            if (expected_type == kRawTypeFloat) {
+                fn_idx = (*require_import)("host_read_member_f32", {0x7F}, std::uint8_t{0x7D});
+            } else if (expected_type == kRawTypeString) {
+                fn_idx = (*require_import)("host_read_member_str", {0x7F}, std::uint8_t{0x7F});
+            } else if (IsObjectRawType(expected_type)) {
+                fn_idx = (*require_import)("host_read_member_obj", {0x7F}, std::uint8_t{0x7F});
+            } else {
+                fn_idx = (*require_import)("host_read_member_i32", {0x7F}, std::uint8_t{0x7F});
+            }
             body.push_back(0x41); // i32.const
             AppendSleb128(body, static_cast<std::int32_t>(op.local_index));
             body.push_back(0x10);
@@ -523,6 +622,10 @@ void EmitRead(std::vector<std::uint8_t> &body, const Operand &op,
 bool CheckTypedRead(const Operand &op, std::uint64_t expected_type,
                     std::span<const std::uint64_t> var_raw_types,
                     const std::vector<bool> &initialized, bool allow_member = false) {
+    if (op.kind == ArgKind::kNone) {
+        return expected_type == kRawTypeString || IsObjectRawType(expected_type) ||
+               IsArrayRawType(expected_type);
+    }
     if (op.kind == ArgKind::kInt) {
         return expected_type == kRawTypeInt;
     }
@@ -533,16 +636,22 @@ bool CheckTypedRead(const Operand &op, std::uint64_t expected_type,
         return expected_type == kRawTypeBool;
     }
     if (op.kind == ArgKind::kMember) {
-        return allow_member && op.local_index >= 2 && IsSupportedScalarType(expected_type);
+        return allow_member && op.local_index >= 2 && IsSupportedValueType(expected_type) &&
+               !IsArrayRawType(expected_type);
     }
     return op.kind == ArgKind::kLocal && op.local_index < var_raw_types.size() &&
-           var_raw_types[op.local_index] == expected_type && initialized[op.local_index];
+           (var_raw_types[op.local_index] == expected_type ||
+            (IsObjectRawType(expected_type) && IsObjectRawType(var_raw_types[op.local_index]))) &&
+           initialized[op.local_index];
 }
 
 std::optional<std::uint64_t> GetOperandType(const Operand &op,
                                             std::span<const std::uint64_t> var_raw_types,
-                                            const std::vector<bool> &initialized) {
+                                            const std::vector<bool> &initialized,
+                                            const PackedFunctionView *fn_view = nullptr) {
     switch (op.kind) {
+    case ArgKind::kNone:
+        return kRawTypeNone;
     case ArgKind::kInt:
         return kRawTypeInt;
     case ArgKind::kFloat:
@@ -554,6 +663,11 @@ std::optional<std::uint64_t> GetOperandType(const Operand &op,
             return var_raw_types[op.local_index];
         }
         return std::nullopt;
+    case ArgKind::kMember:
+        if (fn_view != nullptr) {
+            return GetMemberRawType(*fn_view, op.local_index);
+        }
+        return std::nullopt;
     default:
         return std::nullopt;
     }
@@ -561,22 +675,29 @@ std::optional<std::uint64_t> GetOperandType(const Operand &op,
 
 bool EmitConditionAsI32(std::vector<std::uint8_t> &body, const Operand &cond,
                         std::span<const std::uint64_t> var_raw_types,
-                        const std::vector<bool> &initialized) {
-    const auto type = GetOperandType(cond, var_raw_types, initialized);
+                        const std::vector<bool> &initialized,
+                        const PackedFunctionView *fn_view = nullptr,
+                        const RequireImportFn *require_import = nullptr) {
+    const auto type = GetOperandType(cond, var_raw_types, initialized, fn_view);
     if (!type.has_value()) {
         return false;
     }
-    EmitRead(body, cond);
+    EmitRead(body, cond, *type, require_import);
     if (*type == kRawTypeFloat) {
         AppendF32Const(body, std::bit_cast<std::uint32_t>(0.0f));
         body.push_back(0x5C); // f32.ne
+    } else if (*type != kRawTypeInt && *type != kRawTypeBool) {
+        body.push_back(0x41); // i32.const 0
+        body.push_back(0x00);
+        body.push_back(0x47); // i32.ne
     }
     return true;
 }
 
 bool EmitInstruction(std::vector<std::uint8_t> &body, const Instruction &ins,
                      std::span<const std::uint64_t> var_raw_types, std::vector<bool> &initialized,
-                     const RequireImportFn *require_import = nullptr) {
+                     const RequireImportFn *require_import = nullptr,
+                     const PackedFunctionView *fn_view = nullptr) {
     const auto local_count = static_cast<std::uint32_t>(var_raw_types.size());
     auto check_write = [&](const Operand &op, std::uint64_t expected_type) -> bool {
         return op.kind == ArgKind::kLocal && op.local_index < local_count &&
@@ -746,11 +867,11 @@ bool EmitInstruction(std::vector<std::uint8_t> &body, const Instruction &ins,
         if (!check_cmp_write(ins.operands[0])) {
             return false;
         }
-        const auto src_type = GetOperandType(ins.operands[1], var_raw_types, initialized);
+        const auto src_type = GetOperandType(ins.operands[1], var_raw_types, initialized, fn_view);
         if (!src_type.has_value()) {
             return false;
         }
-        EmitRead(body, ins.operands[1]);
+        EmitRead(body, ins.operands[1], *src_type, require_import);
         if (*src_type == kRawTypeFloat) {
             AppendF32Const(body, std::bit_cast<std::uint32_t>(0.0f));
             body.push_back(0x5B); // f32.eq (0.0f / -0.0f -> 1, non-zero / NaN -> 0)
@@ -766,14 +887,29 @@ bool EmitInstruction(std::vector<std::uint8_t> &body, const Instruction &ins,
         if (!check_cmp_write(ins.operands[0])) {
             return false;
         }
-        const auto left_type = GetOperandType(ins.operands[1], var_raw_types, initialized);
-        const auto right_type = GetOperandType(ins.operands[2], var_raw_types, initialized);
-        if (!left_type.has_value() || !right_type.has_value() || *left_type != *right_type) {
+        const auto left_type = GetOperandType(ins.operands[1], var_raw_types, initialized, fn_view);
+        const auto right_type =
+            GetOperandType(ins.operands[2], var_raw_types, initialized, fn_view);
+        if (!left_type.has_value() || !right_type.has_value()) {
             return false;
         }
-        EmitRead(body, ins.operands[1]);
-        EmitRead(body, ins.operands[2]);
-        if (*left_type == kRawTypeFloat) {
+        const bool same_scalar_or_obj =
+            (*left_type == *right_type &&
+             (IsSupportedScalarType(*left_type) || IsObjectRawType(*left_type))) ||
+            (IsObjectRawType(*left_type) && IsObjectRawType(*right_type));
+        const bool is_handle_none_cmp =
+            ((*left_type == kRawTypeNone &&
+              (IsObjectRawType(*right_type) || IsArrayRawType(*right_type) ||
+               *right_type == kRawTypeString)) ||
+             (*right_type == kRawTypeNone &&
+              (IsObjectRawType(*left_type) || IsArrayRawType(*left_type) ||
+               *left_type == kRawTypeString)));
+        if (!same_scalar_or_obj && !is_handle_none_cmp) {
+            return false;
+        }
+        EmitRead(body, ins.operands[1], *left_type, require_import);
+        EmitRead(body, ins.operands[2], *right_type, require_import);
+        if (*left_type == kRawTypeFloat && *right_type == kRawTypeFloat) {
             // OpenPapyrus CompareVariables: fabs(left - right) <= FLOAT_MINIMUM.
             body.push_back(0x93); // f32.sub
             body.push_back(0x8B); // f32.abs
@@ -886,11 +1022,18 @@ bool EmitInstruction(std::vector<std::uint8_t> &body, const Instruction &ins,
             return false;
         }
         const std::uint64_t dst_type = var_raw_types[ins.operands[0].local_index];
-        if (!IsSupportedScalarType(dst_type)) {
-            return false;
-        }
         const auto src_type = GetOperandType(ins.operands[1], var_raw_types, initialized);
         if (!src_type.has_value()) {
+            return false;
+        }
+        if (IsObjectRawType(dst_type) && (*src_type == kRawTypeNone || *src_type == dst_type)) {
+            EmitRead(body, ins.operands[1]);
+            body.push_back(0x21); // local.set
+            AppendUleb128(body, ins.operands[0].local_index);
+            initialized[ins.operands[0].local_index] = true;
+            return true;
+        }
+        if (!IsSupportedScalarType(dst_type)) {
             return false;
         }
         EmitRead(body, ins.operands[1]);
@@ -901,7 +1044,9 @@ bool EmitInstruction(std::vector<std::uint8_t> &body, const Instruction &ins,
             } else if (*src_type == kRawTypeFloat && dst_type == kRawTypeInt) {
                 body.push_back(0xFC); // i32.trunc_sat_f32_s
                 body.push_back(0x00);
-            } else if (*src_type == kRawTypeInt && dst_type == kRawTypeBool) {
+            } else if ((*src_type == kRawTypeInt || IsObjectRawType(*src_type) ||
+                        *src_type == kRawTypeString || IsArrayRawType(*src_type)) &&
+                       dst_type == kRawTypeBool) {
                 body.push_back(0x41); // i32.const 0
                 body.push_back(0x00);
                 body.push_back(0x47); // i32.ne
@@ -921,16 +1066,30 @@ bool EmitInstruction(std::vector<std::uint8_t> &body, const Instruction &ins,
         if (ins.operands[0].kind == ArgKind::kMember && ins.operands[0].local_index >= 2 &&
             require_import != nullptr) {
             const auto src_type = GetOperandType(ins.operands[1], var_raw_types, initialized);
-            if (!src_type.has_value() || !IsSupportedScalarType(*src_type)) {
+            if (!src_type.has_value() ||
+                (!IsSupportedScalarType(*src_type) && *src_type != kRawTypeString &&
+                 !IsObjectRawType(*src_type))) {
                 return false;
             }
-            const std::uint32_t fn_idx =
-                (*src_type == kRawTypeFloat)
-                    ? (*require_import)("host_write_member_f32", {0x7D, 0x7F}, std::nullopt)
-                    : (*require_import)("host_write_member_i32", {0x7F, 0x7F}, std::nullopt);
-            EmitRead(body, ins.operands[1], *src_type, require_import);
-            body.push_back(0x41); // i32.const
-            AppendSleb128(body, static_cast<std::int32_t>(ins.operands[0].local_index));
+            std::uint32_t fn_idx = 0;
+            if (*src_type == kRawTypeFloat) {
+                fn_idx = (*require_import)("host_write_member_f32", {0x7D, 0x7F}, std::nullopt);
+            } else if (*src_type == kRawTypeString) {
+                fn_idx = (*require_import)("host_write_member_str", {0x7F, 0x7F}, std::nullopt);
+            } else if (IsObjectRawType(*src_type)) {
+                fn_idx = (*require_import)("host_write_member_obj", {0x7F, 0x7F}, std::nullopt);
+            } else {
+                fn_idx = (*require_import)("host_write_member_i32", {0x7F, 0x7F}, std::nullopt);
+            }
+            if (*src_type == kRawTypeString || IsObjectRawType(*src_type)) {
+                body.push_back(0x41); // i32.const member_index
+                AppendSleb128(body, static_cast<std::int32_t>(ins.operands[0].local_index));
+                EmitRead(body, ins.operands[1], *src_type, require_import);
+            } else {
+                EmitRead(body, ins.operands[1], *src_type, require_import);
+                body.push_back(0x41); // i32.const member_index
+                AppendSleb128(body, static_cast<std::int32_t>(ins.operands[0].local_index));
+            }
             body.push_back(0x10);
             AppendUleb128(body, fn_idx);
             return true;
@@ -939,7 +1098,7 @@ bool EmitInstruction(std::vector<std::uint8_t> &body, const Instruction &ins,
             return false;
         }
         const std::uint64_t dst_type = var_raw_types[ins.operands[0].local_index];
-        if (!IsSupportedScalarType(dst_type) ||
+        if (!IsSupportedValueType(dst_type) ||
             !CheckTypedRead(ins.operands[1], dst_type, var_raw_types, initialized,
                             require_import != nullptr)) {
             return false;
@@ -977,7 +1136,8 @@ struct ControlFrame {
 };
 
 void AppendLocalsHeader(std::vector<std::uint8_t> &body,
-                        std::span<const std::uint64_t> var_raw_types, std::uint16_t param_count) {
+                        std::span<const std::uint64_t> var_raw_types, std::uint16_t param_count,
+                        std::uint32_t extra_i32_locals = 0) {
     std::vector<std::pair<std::uint32_t, std::uint8_t>> local_groups;
     for (std::size_t i = param_count; i < var_raw_types.size(); ++i) {
         const std::uint8_t vt = WasmValType(var_raw_types[i]);
@@ -985,6 +1145,13 @@ void AppendLocalsHeader(std::vector<std::uint8_t> &body,
             ++local_groups.back().first;
         } else {
             local_groups.emplace_back(1, vt);
+        }
+    }
+    if (extra_i32_locals > 0) {
+        if (!local_groups.empty() && local_groups.back().second == 0x7F) {
+            local_groups.back().first += extra_i32_locals;
+        } else {
+            local_groups.emplace_back(extra_i32_locals, 0x7F);
         }
     }
     AppendUleb128(body, static_cast<std::uint32_t>(local_groups.size()));
@@ -1061,8 +1228,54 @@ std::uint32_t Fnv1aLower32(std::string_view s) noexcept {
 
 } // namespace
 
-std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFunctionView &fn,
-                                                                 std::string *reject_reason) {
+std::optional<ConstReturnValue> TryDecodeConstReturn(const PackedFunctionView &fn) {
+    if (fn.instructions == nullptr || fn.num_instruction_bits < 9) {
+        return std::nullopt;
+    }
+    BitReader reader(fn.instructions, fn.num_instruction_bits);
+    std::uint64_t op_raw = 0;
+    if (!reader.read_bits(6, op_raw) || op_raw != static_cast<std::uint64_t>(Opcode::kReturn)) {
+        return std::nullopt;
+    }
+    Operand op{};
+    if (!ReadOperand(reader, fn.local_var_bit_count, fn.member_var_bit_count, op)) {
+        return std::nullopt;
+    }
+    ConstReturnValue res{};
+    switch (op.kind) {
+    case ArgKind::kString:
+        res.raw_type = kRawTypeString;
+        res.string_value = op.string_value != nullptr ? op.string_value : "";
+        return res;
+    case ArgKind::kInt:
+        res.raw_type = kRawTypeInt;
+        res.int_value = op.int_value;
+        return res;
+    case ArgKind::kFloat:
+        res.raw_type = kRawTypeFloat;
+        res.float_bits = op.float_bits;
+        return res;
+    case ArgKind::kBool:
+        res.raw_type = kRawTypeBool;
+        res.bool_value = op.bool_value;
+        return res;
+    case ArgKind::kMember:
+        if (op.local_index < 2) {
+            return std::nullopt;
+        }
+        res.is_member = true;
+        res.member_index = op.local_index;
+        return res;
+    default:
+        return std::nullopt;
+    }
+}
+
+std::optional<std::vector<std::uint8_t>> TranslatePackedInternal(const PackedFunctionView &orig_fn,
+                                                                 std::string *reject_reason,
+                                                                 NativeCallFilter native_filter,
+                                                                 void *native_filter_user_data,
+                                                                 bool resumable_mode) {
     auto fail = [&](const char *msg) -> std::optional<std::vector<std::uint8_t>> {
         if (reject_reason != nullptr) {
             *reject_reason = msg;
@@ -1070,19 +1283,20 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
         return std::nullopt;
     };
 
-    if (fn.var_raw_types.size() > 256 || fn.param_count > fn.var_raw_types.size() ||
-        (fn.return_raw_type != kRawTypeNone && !IsSupportedScalarType(fn.return_raw_type))) {
+    if (orig_fn.var_raw_types.size() > 256 || orig_fn.param_count > orig_fn.var_raw_types.size() ||
+        (orig_fn.return_raw_type != kRawTypeNone &&
+         !IsSupportedValueType(orig_fn.return_raw_type))) {
         return fail("unsupported signature or variable count");
     }
 
-    for (std::size_t i = 0; i < fn.param_count; ++i) {
-        if (!IsSupportedScalarType(fn.var_raw_types[i])) {
+    for (std::size_t i = 0; i < orig_fn.param_count; ++i) {
+        if (!IsSupportedValueType(orig_fn.var_raw_types[i])) {
             return fail("unsupported parameter type");
         }
     }
 
     std::vector<Instruction> insns;
-    if (!DecodeInstructions(fn, insns, reject_reason)) {
+    if (!DecodeInstructions(orig_fn, insns, reject_reason)) {
         return std::nullopt;
     }
 
@@ -1090,60 +1304,100 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
         return fail("last instruction is not RETURN");
     }
 
+    std::vector<std::uint64_t> shifted_vars;
+    std::vector<std::string_view> shifted_type_names;
+    PackedFunctionView fn = orig_fn;
+    const std::uint32_t orig_local_count = static_cast<std::uint32_t>(orig_fn.var_raw_types.size());
+    if (resumable_mode) {
+        shifted_vars.reserve(orig_fn.var_raw_types.size() + 1);
+        shifted_vars.push_back(kRawTypeInt); // local 0 = state_ptr
+        shifted_vars.insert(shifted_vars.end(), orig_fn.var_raw_types.begin(),
+                            orig_fn.var_raw_types.end());
+        shifted_type_names.reserve(orig_fn.var_type_names.size() + 1);
+        shifted_type_names.emplace_back();
+        shifted_type_names.insert(shifted_type_names.end(), orig_fn.var_type_names.begin(),
+                                  orig_fn.var_type_names.end());
+        fn.var_raw_types = shifted_vars;
+        fn.var_type_names = shifted_type_names;
+        fn.param_count = 1;
+        for (auto &ins : insns) {
+            for (std::uint32_t k = 0; k < ins.operand_count; ++k) {
+                if (ins.operands[k].kind == ArgKind::kLocal) {
+                    ++ins.operands[k].local_index;
+                }
+            }
+            if (ins.call_arg0.kind == ArgKind::kLocal) {
+                ++ins.call_arg0.local_index;
+            }
+            for (auto &arg : ins.call_args) {
+                if (arg.kind == ArgKind::kLocal) {
+                    ++arg.local_index;
+                }
+            }
+        }
+    }
+
     const auto insn_count = static_cast<std::uint32_t>(insns.size());
     std::vector<LoopInfo> loops;
     std::vector<bool> is_loop_exit_cond(insn_count, false);
+    bool try_structured = !resumable_mode;
 
     for (std::uint32_t idx = 0; idx < insn_count; ++idx) {
         const auto &ins = insns[idx];
         if ((ins.opcode == Opcode::kJmpT || ins.opcode == Opcode::kJmpF) && ins.jump_index <= idx) {
-            return fail("backward conditional jump");
+            try_structured = false;
+            break;
         }
         if (ins.opcode == Opcode::kJmp && ins.jump_index <= idx) {
             if (ins.jump_index == idx) {
-                return fail("self-loop JMP");
+                try_structured = false;
+                break;
             }
             loops.push_back(LoopInfo{ins.jump_index, idx, 0});
         }
     }
 
-    // Sort loops by start ascending, then back descending (outermost first).
-    std::sort(loops.begin(), loops.end(), [](const LoopInfo &a, const LoopInfo &b) {
-        if (a.start != b.start) {
-            return a.start < b.start;
-        }
-        return a.back > b.back;
-    });
-
-    // Validate loop nesting and match each loop's exit conditional branch.
-    for (std::size_t i = 0; i < loops.size(); ++i) {
-        for (std::size_t j = i + 1; j < loops.size(); ++j) {
-            const bool disjoint = loops[i].back < loops[j].start;
-            const bool nested = loops[j].back < loops[i].back;
-            if (!disjoint && !nested) {
-                return fail("overlapping loops");
+    if (try_structured) {
+        // Sort loops by start ascending, then back descending (outermost first).
+        std::sort(loops.begin(), loops.end(), [](const LoopInfo &a, const LoopInfo &b) {
+            if (a.start != b.start) {
+                return a.start < b.start;
             }
-        }
-    }
+            return a.back > b.back;
+        });
 
-    // Match innermost loops first so inner exit branches are claimed before outer loops.
-    for (std::size_t i = loops.size(); i > 0; --i) {
-        auto &loop = loops[i - 1];
-        const std::uint32_t exit_target = loop.back + 1;
-        bool found = false;
-        for (std::uint32_t idx = loop.start; idx < loop.back; ++idx) {
-            if ((insns[idx].opcode == Opcode::kJmpF || insns[idx].opcode == Opcode::kJmpT) &&
-                !is_loop_exit_cond[idx] && insns[idx].jump_index == exit_target) {
-                if (found) {
-                    return fail("multiple loop exit branches");
+        // Validate loop nesting and match each loop's exit conditional branch.
+        for (std::size_t i = 0; i < loops.size() && try_structured; ++i) {
+            for (std::size_t j = i + 1; j < loops.size(); ++j) {
+                const bool disjoint = loops[i].back < loops[j].start;
+                const bool nested = loops[j].back < loops[i].back;
+                if (!disjoint && !nested) {
+                    try_structured = false;
+                    break;
                 }
-                loop.exit_cond = idx;
-                is_loop_exit_cond[idx] = true;
-                found = true;
             }
         }
-        if (!found) {
-            return fail("missing loop exit branch");
+
+        // Match innermost loops first so inner exit branches are claimed before outer loops.
+        for (std::size_t i = loops.size(); i > 0 && try_structured; --i) {
+            auto &loop = loops[i - 1];
+            const std::uint32_t exit_target = loop.back + 1;
+            bool found = false;
+            for (std::uint32_t idx = loop.start; idx < loop.back; ++idx) {
+                if ((insns[idx].opcode == Opcode::kJmpF || insns[idx].opcode == Opcode::kJmpT) &&
+                    !is_loop_exit_cond[idx] && insns[idx].jump_index == exit_target) {
+                    if (found) {
+                        try_structured = false;
+                        break;
+                    }
+                    loop.exit_cond = idx;
+                    is_loop_exit_cond[idx] = true;
+                    found = true;
+                }
+            }
+            if (!found) {
+                try_structured = false;
+            }
         }
     }
 
@@ -1154,8 +1408,6 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
     }
 
     std::vector<std::uint8_t> body;
-    AppendLocalsHeader(body, fn.var_raw_types, fn.param_count);
-
     std::vector<HostImportSpec> imports;
     RequireImportFn require_import = [&](std::string_view name,
                                          std::initializer_list<std::uint8_t> params,
@@ -1178,7 +1430,10 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
     };
 
     auto emit_call_dest = [&](const Operand &dst, std::uint64_t expected_type) -> bool {
-        if (dst.kind == ArgKind::kNone) {
+        if (dst.kind == ArgKind::kNone ||
+            (expected_type == kRawTypeNone && dst.kind == ArgKind::kLocal &&
+             dst.local_index < fn.var_raw_types.size() &&
+             fn.var_raw_types[dst.local_index] == kRawTypeNone)) {
             body.push_back(0x1A); // drop
             return true;
         }
@@ -1326,6 +1581,525 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
         return false;
     };
 
+    constexpr std::uint32_t kNativeArgsBase = 0;
+    const std::uint32_t kStringPoolBase = resumable_mode ? 2560U : 1028U;
+    constexpr std::uint32_t kStringPoolLimit = 32768;
+    std::vector<std::uint8_t> string_pool;
+    bool uses_native_call_memory = resumable_mode || (fn.return_raw_type == kRawTypeString);
+    for (std::size_t i = 0; i < fn.param_count; ++i) {
+        if (fn.var_raw_types[i] == kRawTypeString) {
+            uses_native_call_memory = true;
+            break;
+        }
+    }
+    const bool initial_uses_mem = uses_native_call_memory;
+
+    auto intern_string = [&](std::string_view text, std::uint32_t &out_ptr,
+                             std::uint32_t &out_len) -> bool {
+        if (text.size() > 4096 ||
+            kStringPoolBase + string_pool.size() + text.size() + 1 > kStringPoolLimit) {
+            return false;
+        }
+        out_ptr = kStringPoolBase + static_cast<std::uint32_t>(string_pool.size());
+        out_len = static_cast<std::uint32_t>(text.size());
+        string_pool.insert(string_pool.end(), text.begin(), text.end());
+        string_pool.push_back(0);
+        return true;
+    };
+
+    auto can_read_string_operand = [&](const Operand &op) -> bool {
+        if (op.kind == ArgKind::kNone) {
+            return true;
+        }
+        if (op.kind == ArgKind::kString && op.string_value != nullptr) {
+            return true;
+        }
+        if (op.kind == ArgKind::kMember) {
+            return GetMemberRawType(fn, op.local_index) == kRawTypeString;
+        }
+        return op.kind == ArgKind::kLocal && op.local_index < fn.var_raw_types.size() &&
+               fn.var_raw_types[op.local_index] == kRawTypeString && initialized[op.local_index];
+    };
+
+    auto emit_string_handle = [&](const Operand &op) -> bool {
+        if (op.kind == ArgKind::kNone) {
+            body.push_back(0x41); // i32.const 0
+            AppendSleb128(body, 0);
+            return true;
+        }
+        if (op.kind == ArgKind::kString && op.string_value != nullptr) {
+            const std::string_view sv(op.string_value);
+            if (sv.empty()) {
+                body.push_back(0x41);
+                AppendSleb128(body, 0);
+                return true;
+            }
+            uses_native_call_memory = true;
+            std::uint32_t ptr = 0;
+            std::uint32_t len = 0;
+            if (!intern_string(sv, ptr, len)) {
+                return false;
+            }
+            const std::int32_t handle = static_cast<std::int32_t>((ptr << 16U) | len);
+            body.push_back(0x41);
+            AppendSleb128(body, handle);
+            return true;
+        }
+        if (op.kind == ArgKind::kMember && GetMemberRawType(fn, op.local_index) == kRawTypeString) {
+            uses_native_call_memory = true;
+            const std::uint32_t fn_idx = require_import("host_read_member_str", {0x7F}, 0x7F);
+            body.push_back(0x41);
+            AppendSleb128(body, static_cast<std::int32_t>(op.local_index));
+            body.push_back(0x10);
+            AppendUleb128(body, fn_idx);
+            return true;
+        }
+        if (op.kind == ArgKind::kLocal && op.local_index < fn.var_raw_types.size() &&
+            fn.var_raw_types[op.local_index] == kRawTypeString && initialized[op.local_index]) {
+            body.push_back(0x20); // local.get
+            AppendUleb128(body, op.local_index);
+            return true;
+        }
+        return false;
+    };
+
+    auto get_array_elem_type = [&](const Operand &op) -> std::optional<std::uint64_t> {
+        if (op.kind == ArgKind::kNone) {
+            return kRawTypeNone;
+        }
+        if (op.kind == ArgKind::kLocal && op.local_index < fn.var_raw_types.size() &&
+            initialized[op.local_index] && IsArrayRawType(fn.var_raw_types[op.local_index])) {
+            return ArrayElementRawType(fn.var_raw_types[op.local_index]);
+        }
+        if (op.kind == ArgKind::kMember) {
+            const auto mt = GetMemberRawType(fn, op.local_index);
+            if (mt.has_value() && IsArrayRawType(*mt)) {
+                return ArrayElementRawType(*mt);
+            }
+        }
+        return std::nullopt;
+    };
+
+    auto emit_array_handle = [&](const Operand &op) -> bool {
+        if (op.kind == ArgKind::kNone) {
+            body.push_back(0x41);
+            AppendSleb128(body, 0);
+            return true;
+        }
+        if (op.kind == ArgKind::kLocal && op.local_index < fn.var_raw_types.size() &&
+            initialized[op.local_index] && IsArrayRawType(fn.var_raw_types[op.local_index])) {
+            body.push_back(0x20); // local.get
+            AppendUleb128(body, op.local_index);
+            return true;
+        }
+        if (op.kind == ArgKind::kMember) {
+            const auto mt = GetMemberRawType(fn, op.local_index);
+            if (mt.has_value() && IsArrayRawType(*mt)) {
+                body.push_back(0x41);
+                AppendSleb128(body, -static_cast<std::int32_t>(op.local_index));
+                return true;
+            }
+        }
+        return false;
+    };
+
+    auto emit_native_call = [&](const Instruction &ins, bool is_static, bool is_parent,
+                                bool suspend_mode = false,
+                                std::uint32_t next_block_id = 0) -> bool {
+        if (ins.call_argc > 32) {
+            return false;
+        }
+        std::string_view class_name;
+        std::string_view fn_name;
+        bool receiver_is_self = false;
+        bool is_local_receiver = false;
+        std::uint32_t member_index = 0;
+
+        if (is_static) {
+            if (ins.operands[0].kind != ArgKind::kString ||
+                ins.operands[0].string_value == nullptr ||
+                ins.operands[1].kind != ArgKind::kString ||
+                ins.operands[1].string_value == nullptr) {
+                return false;
+            }
+            class_name = ins.operands[0].string_value;
+            fn_name = ins.operands[1].string_value;
+        } else if (is_parent) {
+            if (ins.operands[0].kind != ArgKind::kString ||
+                ins.operands[0].string_value == nullptr) {
+                return false;
+            }
+            fn_name = ins.operands[0].string_value;
+            receiver_is_self = true;
+            class_name = fn.object_name;
+        } else {
+            if (ins.operands[0].kind != ArgKind::kString ||
+                ins.operands[0].string_value == nullptr) {
+                return false;
+            }
+            fn_name = ins.operands[0].string_value;
+            receiver_is_self =
+                (ins.operands[1].kind == ArgKind::kMember && ins.operands[1].local_index == 0) ||
+                (ins.operands[1].kind == ArgKind::kString &&
+                 ins.operands[1].string_value != nullptr &&
+                 EqualsIgnoreCase(ins.operands[1].string_value, "self"));
+            const bool is_member_receiver =
+                (ins.operands[1].kind == ArgKind::kMember && ins.operands[1].local_index >= 2);
+            is_local_receiver = (ins.operands[1].kind == ArgKind::kLocal &&
+                                 ins.operands[1].local_index < fn.var_raw_types.size() &&
+                                 initialized[ins.operands[1].local_index] &&
+                                 IsObjectRawType(fn.var_raw_types[ins.operands[1].local_index]));
+            if (!receiver_is_self && !is_member_receiver && !is_local_receiver) {
+                return false;
+            }
+            if (receiver_is_self) {
+                class_name = fn.object_name;
+            } else if (is_local_receiver &&
+                       ins.operands[1].local_index < fn.var_type_names.size()) {
+                class_name = fn.var_type_names[ins.operands[1].local_index];
+            }
+            member_index =
+                (is_member_receiver || is_local_receiver) ? ins.operands[1].local_index : 0U;
+        }
+
+        // Validate destination type (None, or supported value local).
+        const Operand &dst = is_parent ? ins.operands[1] : ins.operands[2];
+        std::uint64_t ret_raw_type = kRawTypeNone;
+        std::uint32_t ret_kind = 3; // ScalarKind::None
+        if (dst.kind == ArgKind::kNone ||
+            (dst.kind == ArgKind::kLocal && dst.local_index < fn.var_raw_types.size() &&
+             fn.var_raw_types[dst.local_index] == kRawTypeNone)) {
+            ret_raw_type = kRawTypeNone;
+            ret_kind = 3;
+        } else if (dst.kind == ArgKind::kLocal && dst.local_index < fn.var_raw_types.size() &&
+                   IsSupportedValueType(fn.var_raw_types[dst.local_index])) {
+            ret_raw_type = fn.var_raw_types[dst.local_index];
+            if (ret_raw_type == kRawTypeInt) {
+                ret_kind = 0;
+            } else if (ret_raw_type == kRawTypeFloat) {
+                ret_kind = 1;
+            } else if (ret_raw_type == kRawTypeBool) {
+                ret_kind = 2;
+            } else if (ret_raw_type == kRawTypeString) {
+                ret_kind = 4;
+            } else if (IsObjectRawType(ret_raw_type)) {
+                ret_kind = 5;
+            } else {
+                ret_kind = 6; // Array
+            }
+        } else {
+            return false;
+        }
+
+        // Validate all call arguments before emitting any code.
+        for (std::uint32_t a = 0; a < ins.call_argc; ++a) {
+            const Operand &arg = ins.call_args[a];
+            switch (arg.kind) {
+            case ArgKind::kNone:
+            case ArgKind::kInt:
+            case ArgKind::kFloat:
+            case ArgKind::kBool:
+                break;
+            case ArgKind::kString:
+                if (arg.string_value == nullptr) {
+                    return false;
+                }
+                break;
+            case ArgKind::kLocal:
+                if (arg.local_index >= fn.var_raw_types.size() || !initialized[arg.local_index] ||
+                    !IsSupportedValueType(fn.var_raw_types[arg.local_index])) {
+                    return false;
+                }
+                break;
+            case ArgKind::kMember: {
+                const auto mt = GetMemberRawType(fn, arg.local_index);
+                if (!mt.has_value() || !IsSupportedValueType(*mt) || IsArrayRawType(*mt)) {
+                    return false;
+                }
+                break;
+            }
+            default:
+                return false;
+            }
+        }
+
+        if (!suspend_mode && native_filter != nullptr) {
+            NativeCallQuery query{};
+            query.is_static = is_static;
+            query.is_parent = is_parent;
+            query.class_name = class_name;
+            query.member_index = member_index;
+            query.receiver_is_self = receiver_is_self;
+            query.fn_name = fn_name;
+            if (!native_filter(native_filter_user_data, query)) {
+                return false;
+            }
+        }
+
+        uses_native_call_memory = true;
+
+        std::uint32_t class_ptr = 0;
+        std::uint32_t class_len = 0;
+        if (is_static && !intern_string(class_name, class_ptr, class_len)) {
+            return false;
+        }
+        std::uint32_t fn_ptr = 0;
+        std::uint32_t fn_len = 0;
+        if (!intern_string(fn_name, fn_ptr, fn_len)) {
+            return false;
+        }
+
+        auto emit_i32_store = [&](std::uint32_t offset, auto &&emit_value) {
+            body.push_back(0x41); // i32.const 0 (kNativeArgsBase)
+            AppendSleb128(body, static_cast<std::int32_t>(kNativeArgsBase));
+            emit_value();
+            body.push_back(0x36); // i32.store
+            body.push_back(0x02); // align=4
+            AppendUleb128(body, offset);
+        };
+
+        for (std::uint32_t a = 0; a < ins.call_argc; ++a) {
+            const Operand &arg = ins.call_args[a];
+            const std::uint32_t slot = a * 16U;
+            std::uint32_t arg_kind = 3;
+            std::uint32_t str_ptr = 0;
+            std::uint32_t str_len = 0;
+            if (arg.kind == ArgKind::kInt) {
+                arg_kind = 0;
+            } else if (arg.kind == ArgKind::kFloat) {
+                arg_kind = 1;
+            } else if (arg.kind == ArgKind::kBool) {
+                arg_kind = 2;
+            } else if (arg.kind == ArgKind::kString) {
+                arg_kind = 4;
+                if (!intern_string(arg.string_value, str_ptr, str_len)) {
+                    return false;
+                }
+            } else if (arg.kind == ArgKind::kLocal || arg.kind == ArgKind::kMember) {
+                const std::uint64_t vt =
+                    (arg.kind == ArgKind::kLocal)
+                        ? fn.var_raw_types[arg.local_index]
+                        : GetMemberRawType(fn, arg.local_index).value_or(kRawTypeNone);
+                if (vt == kRawTypeInt) {
+                    arg_kind = 0;
+                } else if (vt == kRawTypeFloat) {
+                    arg_kind = 1;
+                } else if (vt == kRawTypeBool) {
+                    arg_kind = 2;
+                } else if (vt == kRawTypeString) {
+                    arg_kind = 4;
+                } else if (IsObjectRawType(vt)) {
+                    arg_kind = 5;
+                } else {
+                    arg_kind = 6; // Array
+                }
+            }
+
+            emit_i32_store(slot + 0U, [&]() {
+                body.push_back(0x41);
+                AppendSleb128(body, static_cast<std::int32_t>(arg_kind));
+            });
+            emit_i32_store(slot + 4U, [&]() {
+                if (arg.kind == ArgKind::kInt) {
+                    body.push_back(0x41);
+                    AppendSleb128(body, arg.int_value);
+                } else if (arg.kind == ArgKind::kFloat) {
+                    body.push_back(0x41);
+                    AppendSleb128(body, static_cast<std::int32_t>(arg.float_bits));
+                } else if (arg.kind == ArgKind::kBool) {
+                    body.push_back(0x41);
+                    AppendSleb128(body, arg.bool_value ? 1 : 0);
+                } else if (arg.kind == ArgKind::kString) {
+                    body.push_back(0x41);
+                    AppendSleb128(body, static_cast<std::int32_t>(str_ptr));
+                } else if (arg.kind == ArgKind::kLocal) {
+                    EmitRead(body, arg);
+                    const std::uint64_t vt = fn.var_raw_types[arg.local_index];
+                    if (vt == kRawTypeFloat) {
+                        body.push_back(0xBC); // i32.reinterpret_f32
+                    } else if (vt == kRawTypeString) {
+                        body.push_back(0x41);
+                        AppendSleb128(body, 16);
+                        body.push_back(0x76); // i32.shr_u
+                    }
+                } else if (arg.kind == ArgKind::kMember) {
+                    const std::uint64_t vt =
+                        GetMemberRawType(fn, arg.local_index).value_or(kRawTypeNone);
+                    if (vt == kRawTypeString) {
+                        const std::uint32_t fn_idx =
+                            require_import("host_read_member_str", {0x7F}, 0x7F);
+                        body.push_back(0x41);
+                        AppendSleb128(body, static_cast<std::int32_t>(arg.local_index));
+                        body.push_back(0x10);
+                        AppendUleb128(body, fn_idx);
+                        body.push_back(0x41);
+                        AppendSleb128(body, 16);
+                        body.push_back(0x76); // i32.shr_u
+                    } else {
+                        EmitRead(body, arg, vt, &require_import);
+                        if (vt == kRawTypeFloat) {
+                            body.push_back(0xBC); // i32.reinterpret_f32
+                        } else if (vt == kRawTypeBool) {
+                            body.push_back(0x41);
+                            AppendSleb128(body, 0);
+                            body.push_back(0x47); // i32.ne
+                        }
+                    }
+                } else {
+                    body.push_back(0x41);
+                    AppendSleb128(body, 0);
+                }
+            });
+            emit_i32_store(slot + 8U, [&]() {
+                const bool is_local_str = arg.kind == ArgKind::kLocal &&
+                                          fn.var_raw_types[arg.local_index] == kRawTypeString;
+                const bool is_member_str = arg.kind == ArgKind::kMember &&
+                                           GetMemberRawType(fn, arg.local_index) == kRawTypeString;
+                if (is_local_str || is_member_str) {
+                    if (arg.kind == ArgKind::kLocal) {
+                        EmitRead(body, arg);
+                    } else {
+                        const std::uint32_t fn_idx =
+                            require_import("host_read_member_str", {0x7F}, 0x7F);
+                        body.push_back(0x41);
+                        AppendSleb128(body, static_cast<std::int32_t>(arg.local_index));
+                        body.push_back(0x10);
+                        AppendUleb128(body, fn_idx);
+                    }
+                    body.push_back(0x41);
+                    AppendSleb128(body, 0xFFFF);
+                    body.push_back(0x71); // i32.and
+                } else {
+                    body.push_back(0x41);
+                    AppendSleb128(body, static_cast<std::int32_t>(str_len));
+                }
+            });
+        }
+
+        if (suspend_mode) {
+            const std::uint32_t fn_idx = require_import(
+                "host_suspend_call",
+                {0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F}, std::nullopt);
+            const std::int32_t orig_dst_local =
+                (dst.kind == ArgKind::kLocal && dst.local_index >= 1)
+                    ? static_cast<std::int32_t>(dst.local_index - 1U)
+                    : -1;
+            body.push_back(0x41);
+            AppendSleb128(body, is_static ? 1 : 0);
+            body.push_back(0x41);
+            AppendSleb128(body,
+                          is_parent ? 2 : (receiver_is_self ? 0 : (is_local_receiver ? 3 : 1)));
+            if (is_local_receiver) {
+                body.push_back(0x20); // local.get receiver object handle
+                AppendUleb128(body, member_index);
+            } else {
+                body.push_back(0x41);
+                AppendSleb128(body, static_cast<std::int32_t>(member_index));
+            }
+            body.push_back(0x41);
+            AppendSleb128(body, static_cast<std::int32_t>(class_ptr));
+            body.push_back(0x41);
+            AppendSleb128(body, static_cast<std::int32_t>(class_len));
+            body.push_back(0x41);
+            AppendSleb128(body, static_cast<std::int32_t>(fn_ptr));
+            body.push_back(0x41);
+            AppendSleb128(body, static_cast<std::int32_t>(fn_len));
+            body.push_back(0x41);
+            AppendSleb128(body, static_cast<std::int32_t>(kNativeArgsBase));
+            body.push_back(0x41);
+            AppendSleb128(body, static_cast<std::int32_t>(ins.call_argc));
+            body.push_back(0x41);
+            AppendSleb128(body, static_cast<std::int32_t>(ret_kind));
+            body.push_back(0x41);
+            AppendSleb128(body, orig_dst_local);
+            body.push_back(0x10);
+            AppendUleb128(body, fn_idx);
+
+            // Save next_block_id into state_ptr[0], orig_dst_local into state_ptr[8], and locals.
+            body.push_back(0x20); // local.get 0 (state_ptr)
+            AppendUleb128(body, 0);
+            body.push_back(0x41);
+            AppendSleb128(body, static_cast<std::int32_t>(next_block_id));
+            body.push_back(0x36); // i32.store offset=0
+            body.push_back(0x02);
+            AppendUleb128(body, 0);
+
+            body.push_back(0x20);
+            AppendUleb128(body, 0);
+            body.push_back(0x41);
+            AppendSleb128(body, orig_dst_local);
+            body.push_back(0x36); // i32.store offset=8
+            body.push_back(0x02);
+            AppendUleb128(body, 8);
+
+            for (std::uint32_t li = 0; li < orig_local_count; ++li) {
+                body.push_back(0x20);
+                AppendUleb128(body, 0);
+                body.push_back(0x20);
+                AppendUleb128(body, li + 1U);
+                const bool is_f32 = (orig_fn.var_raw_types[li] == kRawTypeFloat);
+                body.push_back(is_f32 ? 0x38 : 0x36); // f32.store / i32.store
+                body.push_back(0x02);
+                AppendUleb128(body, 12U + li * 4U);
+            }
+            body.push_back(0x41); // i32.const 1 (SUSPENDED)
+            AppendSleb128(body, 1);
+            body.push_back(0x0F); // return
+            return true;
+        }
+
+        if (is_static) {
+            const std::uint32_t fn_idx = require_import(
+                "host_call_native_static", {0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F}, 0x7F);
+            body.push_back(0x41);
+            AppendSleb128(body, static_cast<std::int32_t>(class_ptr));
+            body.push_back(0x41);
+            AppendSleb128(body, static_cast<std::int32_t>(class_len));
+            body.push_back(0x41);
+            AppendSleb128(body, static_cast<std::int32_t>(fn_ptr));
+            body.push_back(0x41);
+            AppendSleb128(body, static_cast<std::int32_t>(fn_len));
+            body.push_back(0x41);
+            AppendSleb128(body, static_cast<std::int32_t>(kNativeArgsBase));
+            body.push_back(0x41);
+            AppendSleb128(body, static_cast<std::int32_t>(ins.call_argc));
+            body.push_back(0x41);
+            AppendSleb128(body, static_cast<std::int32_t>(ret_kind));
+            body.push_back(0x10);
+            AppendUleb128(body, fn_idx);
+        } else {
+            const std::uint32_t fn_idx = require_import(
+                "host_call_native_method", {0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F}, 0x7F);
+            body.push_back(0x41);
+            AppendSleb128(body,
+                          is_parent ? 2 : (receiver_is_self ? 0 : (is_local_receiver ? 3 : 1)));
+            if (is_local_receiver) {
+                body.push_back(0x20); // local.get receiver object handle
+                AppendUleb128(body, member_index);
+            } else {
+                body.push_back(0x41);
+                AppendSleb128(body, static_cast<std::int32_t>(member_index));
+            }
+            body.push_back(0x41);
+            AppendSleb128(body, static_cast<std::int32_t>(fn_ptr));
+            body.push_back(0x41);
+            AppendSleb128(body, static_cast<std::int32_t>(fn_len));
+            body.push_back(0x41);
+            AppendSleb128(body, static_cast<std::int32_t>(kNativeArgsBase));
+            body.push_back(0x41);
+            AppendSleb128(body, static_cast<std::int32_t>(ins.call_argc));
+            body.push_back(0x41);
+            AppendSleb128(body, static_cast<std::int32_t>(ret_kind));
+            body.push_back(0x10);
+            AppendUleb128(body, fn_idx);
+        }
+
+        if (ret_raw_type == kRawTypeFloat) {
+            body.push_back(0xBE); // f32.reinterpret_i32
+        }
+        return emit_call_dest(dst, ret_raw_type);
+    };
+
     auto emit_prop_get = [&](const Instruction &ins) -> bool {
         if (ins.operands[0].kind != ArgKind::kString || ins.operands[0].string_value == nullptr) {
             return false;
@@ -1344,8 +2118,23 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
             return false;
         }
         const std::uint64_t dst_type = fn.var_raw_types[dst.local_index];
-        if (!IsSupportedScalarType(dst_type)) {
+        if (!IsSupportedScalarType(dst_type) && dst_type != kRawTypeString &&
+            !IsObjectRawType(dst_type)) {
             return false;
+        }
+        if (native_filter != nullptr) {
+            NativeCallQuery query{};
+            query.is_prop_get = true;
+            query.class_name = is_self_receiver ? fn.object_name : std::string_view{};
+            query.member_index = is_member_receiver ? ins.operands[1].local_index : 0U;
+            query.receiver_is_self = is_self_receiver;
+            query.fn_name = ins.operands[0].string_value;
+            if (!native_filter(native_filter_user_data, query)) {
+                return false;
+            }
+        }
+        if (dst_type == kRawTypeString) {
+            uses_native_call_memory = true;
         }
         const std::uint32_t prop_hash = Fnv1aLower32(ins.operands[0].string_value);
         if (is_self_receiver) {
@@ -1360,10 +2149,16 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
         }
         body.push_back(0x41); // i32.const prop_hash
         AppendSleb128(body, static_cast<std::int32_t>(prop_hash));
-        const std::uint32_t fn_idx =
-            (dst_type == kRawTypeFloat)
-                ? require_import("host_prop_get_f32", {0x7F, 0x7F}, std::uint8_t{0x7D})
-                : require_import("host_prop_get_i32", {0x7F, 0x7F}, std::uint8_t{0x7F});
+        std::uint32_t fn_idx = 0;
+        if (dst_type == kRawTypeString) {
+            fn_idx = require_import("host_prop_get_str", {0x7F, 0x7F}, std::uint8_t{0x7F});
+        } else if (IsObjectRawType(dst_type)) {
+            fn_idx = require_import("host_prop_get_obj", {0x7F, 0x7F}, std::uint8_t{0x7F});
+        } else if (dst_type == kRawTypeFloat) {
+            fn_idx = require_import("host_prop_get_f32", {0x7F, 0x7F}, std::uint8_t{0x7D});
+        } else {
+            fn_idx = require_import("host_prop_get_i32", {0x7F, 0x7F}, std::uint8_t{0x7F});
+        }
         body.push_back(0x10);
         AppendUleb128(body, fn_idx);
         return emit_call_dest(dst, dst_type);
@@ -1415,136 +2210,567 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
         return true;
     };
 
-    for (std::uint32_t idx = 0; idx + 1 < insn_count; ++idx) {
-        close_ended_ifs(idx);
-
-        // Open any LoopFrames starting at idx.
-        while (next_loop_idx < loops.size() && loops[next_loop_idx].start == idx) {
-            const auto &loop = loops[next_loop_idx];
-            if (loop.back > max_nested_target()) {
-                return fail("loop crosses enclosing branch");
+    auto emit_non_branch_insn = [&](const Instruction &ins) -> bool {
+        if (ins.opcode == Opcode::kStrCat) {
+            if (ins.operands[0].kind != ArgKind::kLocal ||
+                ins.operands[0].local_index >= local_count ||
+                fn.var_raw_types[ins.operands[0].local_index] != kRawTypeString ||
+                !can_read_string_operand(ins.operands[1]) ||
+                !can_read_string_operand(ins.operands[2])) {
+                (void)fail("invalid STRCAT operands");
+                return false;
             }
-            body.push_back(0x02); // block
-            body.push_back(0x40); // void
-            body.push_back(0x03); // loop
-            body.push_back(0x40); // void
-            ControlFrame frame{};
-            frame.kind = ControlFrame::Kind::kLoop;
-            frame.end_index = loop.back;
-            frame.loop_start = loop.start;
-            frame.loop_exit_cond = loop.exit_cond;
-            control_stack.push_back(std::move(frame));
-            ++next_loop_idx;
+            uses_native_call_memory = true;
+            const std::uint32_t fn_idx = require_import("host_strcat", {0x7F, 0x7F}, 0x7F);
+            if (!emit_string_handle(ins.operands[1]) || !emit_string_handle(ins.operands[2])) {
+                (void)fail("string pool exhausted in STRCAT");
+                return false;
+            }
+            body.push_back(0x10);
+            AppendUleb128(body, fn_idx);
+            body.push_back(0x21); // local.set
+            AppendUleb128(body, ins.operands[0].local_index);
+            initialized[ins.operands[0].local_index] = true;
+            return true;
         }
 
-        const auto &ins = insns[idx];
+        if (ins.opcode == Opcode::kAssign && ins.operands[0].kind == ArgKind::kLocal &&
+            ins.operands[0].local_index < local_count &&
+            fn.var_raw_types[ins.operands[0].local_index] == kRawTypeString) {
+            if (!can_read_string_operand(ins.operands[1]) || !emit_string_handle(ins.operands[1])) {
+                (void)fail("invalid string ASSIGN");
+                return false;
+            }
+            body.push_back(0x21); // local.set
+            AppendUleb128(body, ins.operands[0].local_index);
+            initialized[ins.operands[0].local_index] = true;
+            return true;
+        }
 
-        // Loop exit conditional branch.
-        if (is_loop_exit_cond[idx]) {
-            // Find the enclosing loop whose exit_cond == idx.
-            std::uint32_t depth = 0;
-            bool matched_loop = false;
-            for (std::size_t k = control_stack.size(); k > 0; --k) {
-                auto &frame = control_stack[k - 1];
-                if (frame.kind == ControlFrame::Kind::kLoop && frame.loop_exit_cond == idx) {
-                    frame.before_init = initialized;
-                    matched_loop = true;
-                    break;
+        if (ins.opcode == Opcode::kCast && ins.operands[0].kind == ArgKind::kLocal &&
+            ins.operands[0].local_index < local_count &&
+            fn.var_raw_types[ins.operands[0].local_index] == kRawTypeString) {
+            const auto src_type = GetOperandType(ins.operands[1], fn.var_raw_types, initialized);
+            if (!src_type.has_value()) {
+                (void)fail("invalid CAST to string");
+                return false;
+            }
+            uses_native_call_memory = true;
+            if (*src_type == kRawTypeInt) {
+                const std::uint32_t fn_idx = require_import("host_i32_to_str", {0x7F}, 0x7F);
+                EmitRead(body, ins.operands[1]);
+                body.push_back(0x10);
+                AppendUleb128(body, fn_idx);
+            } else if (*src_type == kRawTypeFloat) {
+                const std::uint32_t fn_idx = require_import("host_f32_to_str", {0x7D}, 0x7F);
+                EmitRead(body, ins.operands[1]);
+                body.push_back(0x10);
+                AppendUleb128(body, fn_idx);
+            } else if (*src_type == kRawTypeBool) {
+                std::uint32_t t_ptr = 0;
+                std::uint32_t t_len = 0;
+                std::uint32_t f_ptr = 0;
+                std::uint32_t f_len = 0;
+                if (!intern_string("True", t_ptr, t_len) || !intern_string("False", f_ptr, f_len)) {
+                    (void)fail("string pool exhausted in bool CAST");
+                    return false;
                 }
-                depth += (frame.kind == ControlFrame::Kind::kLoop) ? 2U : 1U;
+                EmitRead(body, ins.operands[1]);
+                body.push_back(0x04); // if (result i32)
+                body.push_back(0x7F);
+                body.push_back(0x41);
+                AppendSleb128(body, static_cast<std::int32_t>((t_ptr << 16U) | t_len));
+                body.push_back(0x05); // else
+                body.push_back(0x41);
+                AppendSleb128(body, static_cast<std::int32_t>((f_ptr << 16U) | f_len));
+                body.push_back(0x0B); // end
+            } else if (IsObjectRawType(*src_type)) {
+                const std::uint32_t fn_idx = require_import("host_obj_to_str", {0x7F}, 0x7F);
+                EmitRead(body, ins.operands[1]);
+                body.push_back(0x10);
+                AppendUleb128(body, fn_idx);
+            } else {
+                (void)fail("unsupported CAST to string");
+                return false;
             }
-            if (!matched_loop) {
-                return fail("unmatched loop exit branch");
-            }
-            if (!EmitConditionAsI32(body, ins.operands[0], fn.var_raw_types, initialized)) {
-                return fail("invalid loop condition operand");
-            }
-            if (ins.opcode == Opcode::kJmpF) {
-                body.push_back(0x45); // i32.eqz
-            }
-            body.push_back(0x0D); // br_if (loop block is at depth + 1)
-            AppendUleb128(body, depth + 1);
-            continue;
+            body.push_back(0x21); // local.set
+            AppendUleb128(body, ins.operands[0].local_index);
+            initialized[ins.operands[0].local_index] = true;
+            return true;
         }
 
-        // Loop back-edge JMP.
-        if (ins.opcode == Opcode::kJmp && ins.jump_index < idx) {
-            if (control_stack.empty() || control_stack.back().kind != ControlFrame::Kind::kLoop ||
-                control_stack.back().end_index != idx) {
-                return fail("unstructured loop back edge");
+        if (ins.opcode == Opcode::kCast && ins.operands[0].kind == ArgKind::kLocal &&
+            ins.operands[0].local_index < local_count &&
+            IsObjectRawType(fn.var_raw_types[ins.operands[0].local_index])) {
+            const auto src_type = GetOperandType(ins.operands[1], fn.var_raw_types, initialized);
+            const std::uint64_t dst_type = fn.var_raw_types[ins.operands[0].local_index];
+            if (src_type.has_value() && IsObjectRawType(*src_type) && *src_type != dst_type &&
+                ins.operands[0].local_index < fn.var_type_names.size() &&
+                !fn.var_type_names[ins.operands[0].local_index].empty()) {
+                uses_native_call_memory = true;
+                std::uint32_t t_ptr = 0;
+                std::uint32_t t_len = 0;
+                if (!intern_string(fn.var_type_names[ins.operands[0].local_index], t_ptr, t_len)) {
+                    (void)fail("string pool exhausted in object CAST");
+                    return false;
+                }
+                const std::uint32_t fn_idx =
+                    require_import("host_obj_cast", {0x7F, 0x7F, 0x7F}, 0x7F);
+                EmitRead(body, ins.operands[1]);
+                body.push_back(0x41);
+                AppendSleb128(body, static_cast<std::int32_t>(t_ptr));
+                body.push_back(0x41);
+                AppendSleb128(body, static_cast<std::int32_t>(t_len));
+                body.push_back(0x10);
+                AppendUleb128(body, fn_idx);
+                body.push_back(0x21); // local.set
+                AppendUleb128(body, ins.operands[0].local_index);
+                initialized[ins.operands[0].local_index] = true;
+                return true;
             }
-            initialized = std::move(control_stack.back().before_init);
-            control_stack.pop_back();
-            body.push_back(0x0C); // br 0 (continue loop)
-            AppendUleb128(body, 0);
-            body.push_back(0x0B); // end loop
-            body.push_back(0x0B); // end block
-            continue;
         }
 
-        // Forward JMPT / JMPF (structured if).
-        if (ins.opcode == Opcode::kJmpT || ins.opcode == Opcode::kJmpF) {
-            const std::uint32_t target = ins.jump_index;
-            if (target > max_nested_target()) {
-                return fail("non-nested forward branch");
+        if (ins.opcode == Opcode::kArrayCreate) {
+            if (ins.operands[0].kind != ArgKind::kLocal ||
+                ins.operands[0].local_index >= local_count ||
+                !IsArrayRawType(fn.var_raw_types[ins.operands[0].local_index]) ||
+                !CheckTypedRead(ins.operands[1], kRawTypeInt, fn.var_raw_types, initialized,
+                                true)) {
+                (void)fail("invalid ARRAY_CREATE operands");
+                return false;
             }
-            if (!EmitConditionAsI32(body, ins.operands[0], fn.var_raw_types, initialized)) {
-                return fail("invalid branch condition operand");
+            const std::uint64_t elem_type =
+                ArrayElementRawType(fn.var_raw_types[ins.operands[0].local_index]);
+            if (elem_type != kRawTypeString && !IsSupportedScalarType(elem_type) &&
+                !IsObjectRawType(elem_type)) {
+                (void)fail("unsupported ARRAY_CREATE element type");
+                return false;
             }
-            if (target == idx + 1) {
-                body.push_back(0x1A); // drop degenerate condition
-                continue;
-            }
-            if (ins.opcode == Opcode::kJmpT) {
-                body.push_back(0x45); // i32.eqz (enter `if` when false)
-            }
-            body.push_back(0x04); // if
-            body.push_back(0x40); // void
-            ControlFrame frame{};
-            frame.kind = ControlFrame::Kind::kIf;
-            frame.end_index = target;
-            frame.in_else = false;
-            frame.before_init = initialized;
-            control_stack.push_back(std::move(frame));
-            continue;
+            const std::uint32_t fn_idx =
+                require_import("host_array_create", {0x7F, 0x7F}, std::uint8_t{0x7F});
+            body.push_back(0x41);
+            AppendSleb128(body, static_cast<std::int32_t>(elem_type));
+            EmitRead(body, ins.operands[1], kRawTypeInt, &require_import);
+            body.push_back(0x10);
+            AppendUleb128(body, fn_idx);
+            body.push_back(0x21); // local.set
+            AppendUleb128(body, ins.operands[0].local_index);
+            initialized[ins.operands[0].local_index] = true;
+            return true;
         }
 
-        // Forward JMP (must be the `else` jump at the end of a `then` block).
-        if (ins.opcode == Opcode::kJmp) {
-            const std::uint32_t target = ins.jump_index;
-            if (control_stack.empty() || control_stack.back().kind != ControlFrame::Kind::kIf ||
-                control_stack.back().in_else || control_stack.back().end_index != idx + 1) {
-                return fail("unstructured forward JMP");
+        if (ins.opcode == Opcode::kArrayLength) {
+            if (ins.operands[0].kind != ArgKind::kLocal ||
+                ins.operands[0].local_index >= local_count ||
+                fn.var_raw_types[ins.operands[0].local_index] != kRawTypeInt ||
+                !get_array_elem_type(ins.operands[1]).has_value()) {
+                (void)fail("invalid ARRAY_LENGTH operands");
+                return false;
             }
-            std::uint32_t parent_limit = insn_count;
-            if (control_stack.size() >= 2) {
-                parent_limit = control_stack[control_stack.size() - 2].end_index;
+            const std::uint32_t fn_idx =
+                require_import("host_array_length", {0x7F}, std::uint8_t{0x7F});
+            if (!emit_array_handle(ins.operands[1])) {
+                (void)fail("invalid ARRAY_LENGTH source");
+                return false;
             }
-            if (target > parent_limit) {
-                return fail("non-nested else branch");
-            }
-            auto &top = control_stack.back();
-            body.push_back(0x05); // else
-            top.in_else = true;
-            top.then_end_init = std::move(initialized);
-            initialized = top.before_init;
-            top.end_index = target;
-            continue;
+            body.push_back(0x10);
+            AppendUleb128(body, fn_idx);
+            body.push_back(0x21); // local.set
+            AppendUleb128(body, ins.operands[0].local_index);
+            initialized[ins.operands[0].local_index] = true;
+            return true;
         }
 
-        if (ins.opcode == Opcode::kReturn) {
-            if (!emit_return_value(ins.operands[0], "invalid early RETURN operand")) {
-                return std::nullopt;
+        if (ins.opcode == Opcode::kArrayGetElement) {
+            const auto arr_elem = get_array_elem_type(ins.operands[1]);
+            if (ins.operands[0].kind != ArgKind::kLocal ||
+                ins.operands[0].local_index >= local_count || !arr_elem.has_value() ||
+                !CheckTypedRead(ins.operands[2], kRawTypeInt, fn.var_raw_types, initialized,
+                                true)) {
+                (void)fail("invalid ARRAY_GET_ELEMENT operands");
+                return false;
             }
-            body.push_back(0x0F); // return
-            continue;
+            const std::uint64_t dst_type = fn.var_raw_types[ins.operands[0].local_index];
+            if ((dst_type != *arr_elem &&
+                 !(IsObjectRawType(dst_type) && IsObjectRawType(*arr_elem))) ||
+                (dst_type != kRawTypeString && !IsSupportedScalarType(dst_type) &&
+                 !IsObjectRawType(dst_type))) {
+                (void)fail("unsupported ARRAY_GET_ELEMENT type");
+                return false;
+            }
+            if (dst_type == kRawTypeString) {
+                uses_native_call_memory = true;
+                const std::uint32_t fn_idx =
+                    require_import("host_array_get_str", {0x7F, 0x7F}, std::uint8_t{0x7F});
+                if (!emit_array_handle(ins.operands[1])) {
+                    (void)fail("invalid ARRAY_GET_ELEMENT source");
+                    return false;
+                }
+                EmitRead(body, ins.operands[2], kRawTypeInt, &require_import);
+                body.push_back(0x10);
+                AppendUleb128(body, fn_idx);
+            } else {
+                const std::uint32_t fn_idx =
+                    require_import("host_array_get_i32", {0x7F, 0x7F, 0x7F}, std::uint8_t{0x7F});
+                if (!emit_array_handle(ins.operands[1])) {
+                    (void)fail("invalid ARRAY_GET_ELEMENT source");
+                    return false;
+                }
+                EmitRead(body, ins.operands[2], kRawTypeInt, &require_import);
+                const std::int32_t elem_kind =
+                    (dst_type == kRawTypeInt)
+                        ? 0
+                        : ((dst_type == kRawTypeFloat) ? 1 : (IsObjectRawType(dst_type) ? 5 : 2));
+                body.push_back(0x41);
+                AppendSleb128(body, elem_kind);
+                body.push_back(0x10);
+                AppendUleb128(body, fn_idx);
+                if (dst_type == kRawTypeFloat) {
+                    body.push_back(0xBE); // f32.reinterpret_i32
+                }
+            }
+            body.push_back(0x21); // local.set
+            AppendUleb128(body, ins.operands[0].local_index);
+            initialized[ins.operands[0].local_index] = true;
+            return true;
         }
 
-        if (ins.opcode == Opcode::kCallMethod && emit_call_method(ins)) {
-            continue;
+        if (ins.opcode == Opcode::kArraySetElement) {
+            const auto arr_elem = get_array_elem_type(ins.operands[0]);
+            if (!arr_elem.has_value() || !CheckTypedRead(ins.operands[1], kRawTypeInt,
+                                                         fn.var_raw_types, initialized, true)) {
+                (void)fail("invalid ARRAY_SET_ELEMENT operands");
+                return false;
+            }
+            const std::uint64_t elem_type = *arr_elem;
+            if (elem_type == kRawTypeString) {
+                if (!can_read_string_operand(ins.operands[2])) {
+                    (void)fail("invalid ARRAY_SET_ELEMENT string value");
+                    return false;
+                }
+                uses_native_call_memory = true;
+                const std::uint32_t fn_idx = require_import(
+                    "host_array_set_str", {0x7F, 0x7F, 0x7F, 0x7F}, std::uint8_t{0x7F});
+                body.push_back(0x41); // i32.const 1020 (scratch handle slot)
+                AppendSleb128(body, 1020);
+                if (!emit_string_handle(ins.operands[2])) {
+                    (void)fail("invalid ARRAY_SET_ELEMENT string handle");
+                    return false;
+                }
+                body.push_back(0x36); // i32.store
+                body.push_back(0x02);
+                AppendUleb128(body, 0);
+
+                if (!emit_array_handle(ins.operands[0])) {
+                    (void)fail("invalid ARRAY_SET_ELEMENT target");
+                    return false;
+                }
+                EmitRead(body, ins.operands[1], kRawTypeInt, &require_import);
+                body.push_back(0x41); // ptr = load(1020) >> 16
+                AppendSleb128(body, 1020);
+                body.push_back(0x28); // i32.load
+                body.push_back(0x02);
+                AppendUleb128(body, 0);
+                body.push_back(0x41);
+                AppendSleb128(body, 16);
+                body.push_back(0x76); // i32.shr_u
+
+                body.push_back(0x41); // len = load(1020) & 0xFFFF
+                AppendSleb128(body, 1020);
+                body.push_back(0x28); // i32.load
+                body.push_back(0x02);
+                AppendUleb128(body, 0);
+                body.push_back(0x41);
+                AppendSleb128(body, 0xFFFF);
+                body.push_back(0x71); // i32.and
+
+                body.push_back(0x10);
+                AppendUleb128(body, fn_idx);
+                body.push_back(0x1A); // drop
+                return true;
+            } else if (IsSupportedScalarType(elem_type) || IsObjectRawType(elem_type)) {
+                if (!CheckTypedRead(ins.operands[2], elem_type, fn.var_raw_types, initialized,
+                                    true)) {
+                    (void)fail("invalid ARRAY_SET_ELEMENT scalar/object value");
+                    return false;
+                }
+                const std::uint32_t fn_idx = require_import(
+                    "host_array_set_i32", {0x7F, 0x7F, 0x7F, 0x7F}, std::uint8_t{0x7F});
+                if (!emit_array_handle(ins.operands[0])) {
+                    (void)fail("invalid ARRAY_SET_ELEMENT target");
+                    return false;
+                }
+                EmitRead(body, ins.operands[1], kRawTypeInt, &require_import);
+                const std::int32_t elem_kind =
+                    (elem_type == kRawTypeInt)
+                        ? 0
+                        : ((elem_type == kRawTypeFloat) ? 1 : (IsObjectRawType(elem_type) ? 5 : 2));
+                body.push_back(0x41);
+                AppendSleb128(body, elem_kind);
+                EmitRead(body, ins.operands[2], elem_type, &require_import);
+                if (elem_type == kRawTypeFloat) {
+                    body.push_back(0xBC); // i32.reinterpret_f32
+                } else if (elem_type == kRawTypeBool) {
+                    body.push_back(0x41);
+                    AppendSleb128(body, 0);
+                    body.push_back(0x47); // i32.ne
+                }
+                body.push_back(0x10);
+                AppendUleb128(body, fn_idx);
+                body.push_back(0x1A); // drop
+                return true;
+            } else {
+                (void)fail("unsupported ARRAY_SET_ELEMENT type");
+                return false;
+            }
+        }
+
+        if (ins.opcode == Opcode::kArrayFindElement || ins.opcode == Opcode::kArrayRFindElement) {
+            const auto arr_elem = get_array_elem_type(ins.operands[0]);
+            if (!arr_elem.has_value() || ins.operands[1].kind != ArgKind::kLocal ||
+                ins.operands[1].local_index >= local_count ||
+                fn.var_raw_types[ins.operands[1].local_index] != kRawTypeInt ||
+                !CheckTypedRead(ins.operands[3], kRawTypeInt, fn.var_raw_types, initialized,
+                                true)) {
+                (void)fail("invalid ARRAY_FINDELEMENT operands");
+                return false;
+            }
+            const bool reverse = (ins.opcode == Opcode::kArrayRFindElement);
+            const std::uint64_t elem_type = *arr_elem;
+            if (elem_type == kRawTypeString) {
+                if (!can_read_string_operand(ins.operands[2])) {
+                    (void)fail("invalid ARRAY_FINDELEMENT string needle");
+                    return false;
+                }
+                uses_native_call_memory = true;
+                const std::uint32_t fn_idx = require_import(
+                    "host_array_find_str", {0x7F, 0x7F, 0x7F, 0x7F, 0x7F}, std::uint8_t{0x7F});
+                body.push_back(0x41);
+                AppendSleb128(body, 1020);
+                if (!emit_string_handle(ins.operands[2])) {
+                    (void)fail("invalid ARRAY_FINDELEMENT string needle");
+                    return false;
+                }
+                body.push_back(0x36); // i32.store
+                body.push_back(0x02);
+                AppendUleb128(body, 0);
+
+                if (!emit_array_handle(ins.operands[0])) {
+                    (void)fail("invalid ARRAY_FINDELEMENT source");
+                    return false;
+                }
+                body.push_back(0x41); // ptr = load(1020) >> 16
+                AppendSleb128(body, 1020);
+                body.push_back(0x28);
+                body.push_back(0x02);
+                AppendUleb128(body, 0);
+                body.push_back(0x41);
+                AppendSleb128(body, 16);
+                body.push_back(0x76); // i32.shr_u
+
+                body.push_back(0x41); // len = load(1020) & 0xFFFF
+                AppendSleb128(body, 1020);
+                body.push_back(0x28);
+                body.push_back(0x02);
+                AppendUleb128(body, 0);
+                body.push_back(0x41);
+                AppendSleb128(body, 0xFFFF);
+                body.push_back(0x71); // i32.and
+
+                EmitRead(body, ins.operands[3], kRawTypeInt, &require_import);
+                body.push_back(0x41);
+                AppendSleb128(body, reverse ? 1 : 0);
+                body.push_back(0x10);
+                AppendUleb128(body, fn_idx);
+                body.push_back(0x21); // local.set
+                AppendUleb128(body, ins.operands[1].local_index);
+                initialized[ins.operands[1].local_index] = true;
+                return true;
+            }
+            if (!IsSupportedScalarType(elem_type) && !IsObjectRawType(elem_type)) {
+                (void)fail("unsupported ARRAY_FINDELEMENT element type");
+                return false;
+            }
+            if (!CheckTypedRead(ins.operands[2], elem_type, fn.var_raw_types, initialized, true)) {
+                (void)fail("invalid ARRAY_FINDELEMENT needle");
+                return false;
+            }
+            const std::uint32_t fn_idx = require_import(
+                "host_array_find", {0x7F, 0x7F, 0x7F, 0x7F, 0x7F}, std::uint8_t{0x7F});
+            if (!emit_array_handle(ins.operands[0])) {
+                (void)fail("invalid ARRAY_FINDELEMENT source");
+                return false;
+            }
+            const std::int32_t elem_kind =
+                (elem_type == kRawTypeInt)
+                    ? 0
+                    : ((elem_type == kRawTypeFloat) ? 1 : (IsObjectRawType(elem_type) ? 5 : 2));
+            body.push_back(0x41);
+            AppendSleb128(body, elem_kind);
+            EmitRead(body, ins.operands[2], elem_type, &require_import);
+            if (elem_type == kRawTypeFloat) {
+                body.push_back(0xBC); // i32.reinterpret_f32
+            } else if (elem_type == kRawTypeBool) {
+                body.push_back(0x41);
+                AppendSleb128(body, 0);
+                body.push_back(0x47); // i32.ne
+            }
+            EmitRead(body, ins.operands[3], kRawTypeInt, &require_import);
+            body.push_back(0x41);
+            AppendSleb128(body, reverse ? 1 : 0);
+            body.push_back(0x10);
+            AppendUleb128(body, fn_idx);
+            body.push_back(0x21); // local.set
+            AppendUleb128(body, ins.operands[1].local_index);
+            initialized[ins.operands[1].local_index] = true;
+            return true;
+        }
+
+        if (ins.opcode == Opcode::kCallMethod &&
+            (emit_call_method(ins) || emit_native_call(ins, false, false))) {
+            return true;
+        }
+        if (ins.opcode == Opcode::kCallParent && emit_native_call(ins, false, true)) {
+            return true;
+        }
+        if (ins.opcode == Opcode::kCallStatic && emit_native_call(ins, true, false)) {
+            return true;
         }
         if (ins.opcode == Opcode::kPropGet && emit_prop_get(ins)) {
-            continue;
+            return true;
+        }
+        if (ins.opcode == Opcode::kPropSet) {
+            if (ins.operands[0].kind != ArgKind::kString ||
+                ins.operands[0].string_value == nullptr) {
+                (void)fail("invalid PROPSET name");
+                return false;
+            }
+            const bool is_self_receiver =
+                (ins.operands[1].kind == ArgKind::kMember && ins.operands[1].local_index == 0) ||
+                (ins.operands[1].kind == ArgKind::kString &&
+                 ins.operands[1].string_value != nullptr &&
+                 EqualsIgnoreCase(ins.operands[1].string_value, "self"));
+            const bool is_local_receiver =
+                (ins.operands[1].kind == ArgKind::kLocal &&
+                 ins.operands[1].local_index < fn.var_raw_types.size() &&
+                 initialized[ins.operands[1].local_index] &&
+                 IsObjectRawType(fn.var_raw_types[ins.operands[1].local_index]));
+            const bool is_member_receiver =
+                (ins.operands[1].kind == ArgKind::kMember && ins.operands[1].local_index >= 2);
+            if (!is_self_receiver && !is_local_receiver && !is_member_receiver) {
+                (void)fail("invalid PROPSET receiver");
+                return false;
+            }
+            std::optional<std::uint64_t> val_type;
+            if (ins.operands[2].kind == ArgKind::kString) {
+                val_type = kRawTypeString;
+            } else {
+                val_type = GetOperandType(ins.operands[2], fn.var_raw_types, initialized);
+            }
+            if (!val_type.has_value() ||
+                (*val_type != kRawTypeNone && !IsSupportedValueType(*val_type))) {
+                (void)fail("invalid PROPSET value");
+                return false;
+            }
+            if (native_filter != nullptr) {
+                NativeCallQuery query{};
+                query.is_prop_set = true;
+                query.class_name = is_self_receiver ? fn.object_name : std::string_view{};
+                query.member_index =
+                    (is_member_receiver || is_local_receiver) ? ins.operands[1].local_index : 0U;
+                query.receiver_is_self = is_self_receiver;
+                query.fn_name = ins.operands[0].string_value;
+                if (!native_filter(native_filter_user_data, query)) {
+                    (void)fail("PROPSET rejected by filter");
+                    return false;
+                }
+            }
+            uses_native_call_memory = true;
+            std::uint32_t prop_ptr = 0;
+            std::uint32_t prop_len = 0;
+            if (!intern_string(ins.operands[0].string_value, prop_ptr, prop_len)) {
+                (void)fail("string pool exhausted in PROPSET");
+                return false;
+            }
+            const std::uint32_t fn_idx =
+                require_import("host_prop_set", {0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F}, std::nullopt);
+
+            if (*val_type == kRawTypeString) {
+                body.push_back(0x41);
+                AppendSleb128(body, 1020);
+                if (!emit_string_handle(ins.operands[2])) {
+                    (void)fail("invalid PROPSET string value");
+                    return false;
+                }
+                body.push_back(0x36); // i32.store
+                body.push_back(0x02);
+                AppendUleb128(body, 0);
+            }
+
+            if (is_self_receiver) {
+                body.push_back(0x41);
+                AppendSleb128(body, 0);
+            } else if (is_local_receiver) {
+                body.push_back(0x20);
+                AppendUleb128(body, ins.operands[1].local_index);
+            } else {
+                const std::uint32_t rd_idx = require_import("host_read_member_obj", {0x7F}, 0x7F);
+                body.push_back(0x41);
+                AppendSleb128(body, static_cast<std::int32_t>(ins.operands[1].local_index));
+                body.push_back(0x10);
+                AppendUleb128(body, rd_idx);
+            }
+            body.push_back(0x41);
+            AppendSleb128(body, static_cast<std::int32_t>(prop_ptr));
+            body.push_back(0x41);
+            AppendSleb128(body, static_cast<std::int32_t>(prop_len));
+
+            std::int32_t val_kind = 3; // None
+            if (*val_type == kRawTypeInt) {
+                val_kind = 0;
+            } else if (*val_type == kRawTypeFloat) {
+                val_kind = 1;
+            } else if (*val_type == kRawTypeBool) {
+                val_kind = 2;
+            } else if (*val_type == kRawTypeString) {
+                val_kind = 4;
+            } else if (IsObjectRawType(*val_type)) {
+                val_kind = 5;
+            } else if (IsArrayRawType(*val_type)) {
+                val_kind = 6;
+            }
+            body.push_back(0x41);
+            AppendSleb128(body, val_kind);
+
+            if (*val_type == kRawTypeString) {
+                body.push_back(0x41);
+                AppendSleb128(body, 1020);
+                body.push_back(0x28);
+                body.push_back(0x02);
+                AppendUleb128(body, 0);
+                body.push_back(0x41);
+                AppendSleb128(body, 16);
+                body.push_back(0x76); // ptr
+
+                body.push_back(0x41);
+                AppendSleb128(body, 1020);
+                body.push_back(0x28);
+                body.push_back(0x02);
+                AppendUleb128(body, 0);
+                body.push_back(0x41);
+                AppendSleb128(body, 0xFFFF);
+                body.push_back(0x71); // len
+            } else {
+                EmitRead(body, ins.operands[2], *val_type, &require_import);
+                if (*val_type == kRawTypeFloat) {
+                    body.push_back(0xBC); // i32.reinterpret_f32
+                }
+                body.push_back(0x41);
+                AppendSleb128(body, 0);
+            }
+            body.push_back(0x10);
+            AppendUleb128(body, fn_idx);
+            return true;
         }
 
         if (ins.opcode == Opcode::kCallMethod || ins.opcode == Opcode::kCallParent ||
@@ -1580,25 +2806,320 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
             std::snprintf(buf, sizeof(buf), "unsupported opcode %u at bit %u [%s, %s, %s, argc=%u]",
                           static_cast<unsigned>(ins.opcode), ins.bit_offset, op0, op1, op2,
                           ins.call_argc);
-            return fail(buf);
+            (void)fail(buf);
+            return false;
         }
 
-        if (!EmitInstruction(body, ins, fn.var_raw_types, initialized, &require_import)) {
-            return fail("invalid instruction operands");
+        if (!EmitInstruction(body, ins, fn.var_raw_types, initialized, &require_import, &fn)) {
+            (void)fail("invalid instruction operands");
+            return false;
+            return false;
+        }
+        return true;
+    };
+
+    bool structured_ok = false;
+    bool structured_cfg_failed = false;
+    if (try_structured) {
+        AppendLocalsHeader(body, fn.var_raw_types, fn.param_count);
+        for (std::uint32_t idx = 0; idx + 1 < insn_count; ++idx) {
+            close_ended_ifs(idx);
+
+            while (next_loop_idx < loops.size() && loops[next_loop_idx].start == idx) {
+                const auto &loop = loops[next_loop_idx];
+                if (loop.back > max_nested_target()) {
+                    structured_cfg_failed = true;
+                    break;
+                }
+                body.push_back(0x02); // block
+                body.push_back(0x40); // void
+                body.push_back(0x03); // loop
+                body.push_back(0x40); // void
+                ControlFrame frame{};
+                frame.kind = ControlFrame::Kind::kLoop;
+                frame.end_index = loop.back;
+                frame.loop_start = loop.start;
+                frame.loop_exit_cond = loop.exit_cond;
+                control_stack.push_back(std::move(frame));
+                ++next_loop_idx;
+            }
+            if (structured_cfg_failed) {
+                break;
+            }
+
+            const auto &ins = insns[idx];
+
+            if (is_loop_exit_cond[idx]) {
+                std::uint32_t depth = 0;
+                bool matched_loop = false;
+                for (std::size_t k = control_stack.size(); k > 0; --k) {
+                    auto &frame = control_stack[k - 1];
+                    if (frame.kind == ControlFrame::Kind::kLoop && frame.loop_exit_cond == idx) {
+                        frame.before_init = initialized;
+                        matched_loop = true;
+                        break;
+                    }
+                    depth += (frame.kind == ControlFrame::Kind::kLoop) ? 2U : 1U;
+                }
+                if (!matched_loop) {
+                    structured_cfg_failed = true;
+                    break;
+                }
+                if (!EmitConditionAsI32(body, ins.operands[0], fn.var_raw_types, initialized, &fn,
+                                        &require_import)) {
+                    return fail("invalid loop condition operand");
+                }
+                if (ins.opcode == Opcode::kJmpF) {
+                    body.push_back(0x45); // i32.eqz
+                }
+                body.push_back(0x0D); // br_if
+                AppendUleb128(body, depth + 1);
+                continue;
+            }
+
+            if (ins.opcode == Opcode::kJmp && ins.jump_index < idx) {
+                if (control_stack.empty() ||
+                    control_stack.back().kind != ControlFrame::Kind::kLoop ||
+                    control_stack.back().end_index != idx) {
+                    structured_cfg_failed = true;
+                    break;
+                }
+                initialized = std::move(control_stack.back().before_init);
+                control_stack.pop_back();
+                body.push_back(0x0C); // br 0
+                AppendUleb128(body, 0);
+                body.push_back(0x0B); // end loop
+                body.push_back(0x0B); // end block
+                continue;
+            }
+
+            if (ins.opcode == Opcode::kJmpT || ins.opcode == Opcode::kJmpF) {
+                const std::uint32_t target = ins.jump_index;
+                if (target > max_nested_target()) {
+                    structured_cfg_failed = true;
+                    break;
+                }
+                if (!EmitConditionAsI32(body, ins.operands[0], fn.var_raw_types, initialized, &fn,
+                                        &require_import)) {
+                    return fail("invalid branch condition operand");
+                }
+                if (target == idx + 1) {
+                    body.push_back(0x1A); // drop
+                    continue;
+                }
+                if (ins.opcode == Opcode::kJmpT) {
+                    body.push_back(0x45); // i32.eqz
+                }
+                body.push_back(0x04); // if
+                body.push_back(0x40); // void
+                ControlFrame frame{};
+                frame.kind = ControlFrame::Kind::kIf;
+                frame.end_index = target;
+                frame.in_else = false;
+                frame.before_init = initialized;
+                control_stack.push_back(std::move(frame));
+                continue;
+            }
+
+            if (ins.opcode == Opcode::kJmp) {
+                const std::uint32_t target = ins.jump_index;
+                if (control_stack.empty() || control_stack.back().kind != ControlFrame::Kind::kIf ||
+                    control_stack.back().in_else || control_stack.back().end_index != idx + 1) {
+                    structured_cfg_failed = true;
+                    break;
+                }
+                std::uint32_t parent_limit = insn_count;
+                if (control_stack.size() >= 2) {
+                    parent_limit = control_stack[control_stack.size() - 2].end_index;
+                }
+                if (target > parent_limit) {
+                    structured_cfg_failed = true;
+                    break;
+                }
+                auto &top = control_stack.back();
+                body.push_back(0x05); // else
+                top.in_else = true;
+                top.then_end_init = std::move(initialized);
+                initialized = top.before_init;
+                top.end_index = target;
+                continue;
+            }
+
+            if (ins.opcode == Opcode::kReturn) {
+                if (!emit_return_value(ins.operands[0], "invalid early RETURN operand")) {
+                    return std::nullopt;
+                }
+                body.push_back(0x0F); // return
+                continue;
+            }
+
+            if (!emit_non_branch_insn(ins)) {
+                return std::nullopt;
+            }
+        }
+
+        if (!structured_cfg_failed) {
+            close_ended_ifs(insn_count - 1);
+            if (!control_stack.empty()) {
+                structured_cfg_failed = true;
+            } else {
+                const Operand &ret = insns.back().operands[0];
+                if (!emit_return_value(ret, "invalid RETURN operand")) {
+                    return std::nullopt;
+                }
+                body.push_back(0x0B); // end function
+                structured_ok = true;
+            }
         }
     }
 
-    close_ended_ifs(insn_count - 1);
+    if (!structured_ok) {
+        body.clear();
+        imports.clear();
+        string_pool.clear();
+        uses_native_call_memory = initial_uses_mem;
+        std::fill(initialized.begin(), initialized.end(), true);
 
-    if (!control_stack.empty()) {
-        return fail("unclosed control flow block");
-    }
+        std::vector<bool> is_leader(insn_count, false);
+        is_leader[0] = true;
+        for (std::uint32_t idx = 0; idx < insn_count; ++idx) {
+            const auto &ins = insns[idx];
+            if (ins.opcode == Opcode::kJmp || ins.opcode == Opcode::kJmpT ||
+                ins.opcode == Opcode::kJmpF) {
+                is_leader[ins.jump_index] = true;
+                if (idx + 1 < insn_count) {
+                    is_leader[idx + 1] = true;
+                }
+            } else if ((ins.opcode == Opcode::kReturn ||
+                        (resumable_mode && (ins.opcode == Opcode::kCallMethod ||
+                                            ins.opcode == Opcode::kCallStatic))) &&
+                       idx + 1 < insn_count) {
+                is_leader[idx + 1] = true;
+            }
+        }
 
-    const Operand &ret = insns.back().operands[0];
-    if (!emit_return_value(ret, "invalid RETURN operand")) {
-        return std::nullopt;
+        std::vector<std::uint32_t> block_of(insn_count, 0);
+        std::vector<std::uint32_t> block_starts;
+        for (std::uint32_t idx = 0; idx < insn_count; ++idx) {
+            if (is_leader[idx]) {
+                block_starts.push_back(idx);
+            }
+            block_of[idx] = static_cast<std::uint32_t>(block_starts.size() - 1);
+        }
+        const auto block_count = static_cast<std::uint32_t>(block_starts.size());
+        const std::uint32_t pc_local = local_count;
+        AppendLocalsHeader(body, fn.var_raw_types, fn.param_count, 1);
+
+        if (resumable_mode) {
+            body.push_back(0x20); // local.get 0 (state_ptr)
+            AppendUleb128(body, 0);
+            body.push_back(0x28); // i32.load offset=0 ($pc)
+            body.push_back(0x02);
+            AppendUleb128(body, 0);
+            body.push_back(0x21); // local.set pc_local
+            AppendUleb128(body, pc_local);
+            for (std::uint32_t li = 0; li < orig_local_count; ++li) {
+                body.push_back(0x20);
+                AppendUleb128(body, 0);
+                const bool is_f32 = (orig_fn.var_raw_types[li] == kRawTypeFloat);
+                body.push_back(is_f32 ? 0x2A : 0x28); // f32.load / i32.load
+                body.push_back(0x02);
+                AppendUleb128(body, 12U + li * 4U);
+                body.push_back(0x21); // local.set (li + 1)
+                AppendUleb128(body, li + 1U);
+            }
+        }
+
+        body.push_back(0x03); // loop $dispatch
+        body.push_back(0x40); // void
+        for (std::uint32_t b = 0; b < block_count; ++b) {
+            body.push_back(0x02); // block
+            body.push_back(0x40); // void
+        }
+        body.push_back(0x20); // local.get $pc
+        AppendUleb128(body, pc_local);
+        body.push_back(0x0E); // br_table
+        AppendUleb128(body, block_count);
+        for (std::uint32_t b = 0; b < block_count; ++b) {
+            AppendUleb128(body, b);
+        }
+        AppendUleb128(body, block_count - 1);
+
+        for (std::uint32_t b = 0; b < block_count; ++b) {
+            body.push_back(0x0B); // end block $b
+            const std::uint32_t start = block_starts[b];
+            const std::uint32_t end = (b + 1 < block_count) ? block_starts[b + 1] : insn_count;
+            for (std::uint32_t idx = start; idx < end; ++idx) {
+                const auto &ins = insns[idx];
+                if (ins.opcode == Opcode::kJmp) {
+                    body.push_back(0x41); // i32.const target_block
+                    AppendSleb128(body, static_cast<std::int32_t>(block_of[ins.jump_index]));
+                    body.push_back(0x21); // local.set $pc
+                    AppendUleb128(body, pc_local);
+                    body.push_back(0x0C); // br $dispatch
+                    AppendUleb128(body, block_count - 1 - b);
+                } else if (ins.opcode == Opcode::kJmpT || ins.opcode == Opcode::kJmpF) {
+                    if (!EmitConditionAsI32(body, ins.operands[0], fn.var_raw_types, initialized,
+                                            &fn, &require_import)) {
+                        return fail("invalid CFG branch condition operand");
+                    }
+                    if (ins.opcode == Opcode::kJmpF) {
+                        body.push_back(0x45); // i32.eqz
+                    }
+                    body.push_back(0x04); // if
+                    body.push_back(0x40);
+                    body.push_back(0x41); // i32.const target_block
+                    AppendSleb128(body, static_cast<std::int32_t>(block_of[ins.jump_index]));
+                    body.push_back(0x21); // local.set $pc
+                    AppendUleb128(body, pc_local);
+                    body.push_back(0x0C); // br $dispatch
+                    AppendUleb128(body, block_count - b);
+                    body.push_back(0x0B); // end if
+                } else if (ins.opcode == Opcode::kReturn) {
+                    if (resumable_mode) {
+                        if (fn.return_raw_type != kRawTypeNone) {
+                            body.push_back(0x20); // local.get 0 (state_ptr)
+                            AppendUleb128(body, 0);
+                            if (!emit_return_value(ins.operands[0], "invalid CFG RETURN operand")) {
+                                return std::nullopt;
+                            }
+                            const bool is_f32 = (fn.return_raw_type == kRawTypeFloat);
+                            body.push_back(is_f32 ? 0x38 : 0x36); // f32.store / i32.store
+                            body.push_back(0x02);
+                            AppendUleb128(body, 4);
+                        }
+                        body.push_back(0x41); // i32.const 0 (COMPLETED)
+                        AppendSleb128(body, 0);
+                        body.push_back(0x0F); // return
+                    } else {
+                        if (!emit_return_value(ins.operands[0], "invalid CFG RETURN operand")) {
+                            return std::nullopt;
+                        }
+                        body.push_back(0x0F); // return
+                    }
+                } else if (resumable_mode && (ins.opcode == Opcode::kCallMethod ||
+                                              ins.opcode == Opcode::kCallStatic)) {
+                    const bool is_stat = (ins.opcode == Opcode::kCallStatic);
+                    const bool sync_ok = (!is_stat && emit_call_method(ins)) ||
+                                         emit_native_call(ins, is_stat, false);
+                    if (!sync_ok) {
+                        const std::uint32_t next_block_id =
+                            (idx + 1 < insn_count) ? block_of[idx + 1] : b;
+                        if (!emit_native_call(ins, is_stat, false, true, next_block_id)) {
+                            return fail("unsupported resumable call");
+                        }
+                    }
+                } else {
+                    if (!emit_non_branch_insn(ins)) {
+                        return std::nullopt;
+                    }
+                }
+            }
+        }
+        body.push_back(0x0B); // end loop $dispatch
+        body.push_back(0x00); // unreachable
+        body.push_back(0x0B); // end function
     }
-    body.push_back(0x0B); // end function
 
     std::vector<std::uint8_t> wasm = {0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00};
 
@@ -1606,15 +3127,22 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
     std::vector<std::uint8_t> type_section;
     AppendUleb128(type_section, static_cast<std::uint32_t>(1 + imports.size()));
     type_section.push_back(0x60);
-    AppendUleb128(type_section, fn.param_count);
-    for (std::uint16_t i = 0; i < fn.param_count; ++i) {
-        type_section.push_back(WasmValType(fn.var_raw_types[i]));
-    }
-    if (fn.return_raw_type == kRawTypeNone) {
-        AppendUleb128(type_section, 0);
-    } else {
+    if (resumable_mode) {
         AppendUleb128(type_section, 1);
-        type_section.push_back(WasmValType(fn.return_raw_type));
+        type_section.push_back(0x7F); // state_ptr: i32
+        AppendUleb128(type_section, 1);
+        type_section.push_back(0x7F); // status: i32
+    } else {
+        AppendUleb128(type_section, fn.param_count);
+        for (std::uint16_t i = 0; i < fn.param_count; ++i) {
+            type_section.push_back(WasmValType(fn.var_raw_types[i]));
+        }
+        if (fn.return_raw_type == kRawTypeNone) {
+            AppendUleb128(type_section, 0);
+        } else {
+            AppendUleb128(type_section, 1);
+            type_section.push_back(WasmValType(fn.return_raw_type));
+        }
     }
     for (const auto &imp : imports) {
         type_section.push_back(0x60);
@@ -1650,9 +3178,26 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
 
     // Function section: 1 func of type 0
     AppendSection(wasm, 3, {0x01, 0x00});
-    // Export section: "run" -> func imports.size()
-    std::vector<std::uint8_t> export_section = {0x01, 0x03, 'r', 'u', 'n', 0x00};
+    if (uses_native_call_memory) {
+        // Memory section: 1 memory, min 1 page (64 KiB)
+        AppendSection(wasm, 5, {0x01, 0x00, 0x01});
+    }
+    // Export section: "run" -> func imports.size() (and "memory" when needed)
+    std::vector<std::uint8_t> export_section;
+    AppendUleb128(export_section, uses_native_call_memory ? 2U : 1U);
+    export_section.push_back(0x03);
+    export_section.push_back('r');
+    export_section.push_back('u');
+    export_section.push_back('n');
+    export_section.push_back(0x00);
     AppendUleb128(export_section, static_cast<std::uint32_t>(imports.size()));
+    if (uses_native_call_memory) {
+        export_section.push_back(0x06);
+        const char mem_name[] = "memory";
+        export_section.insert(export_section.end(), mem_name, mem_name + 6);
+        export_section.push_back(0x02); // mem
+        export_section.push_back(0x00);
+    }
     AppendSection(wasm, 7, export_section);
     // Code section
     std::vector<std::uint8_t> code_section;
@@ -1660,8 +3205,44 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFun
     AppendUleb128(code_section, static_cast<std::uint32_t>(body.size()));
     code_section.insert(code_section.end(), body.begin(), body.end());
     AppendSection(wasm, 10, code_section);
+    if (uses_native_call_memory && !string_pool.empty()) {
+        std::vector<std::uint8_t> data_section;
+        AppendUleb128(data_section, 1);
+        data_section.push_back(0x00); // active, memidx 0
+        data_section.push_back(0x41); // i32.const kStringPoolBase
+        AppendSleb128(data_section, static_cast<std::int32_t>(kStringPoolBase));
+        data_section.push_back(0x0B); // end
+        AppendUleb128(data_section, static_cast<std::uint32_t>(string_pool.size()));
+        data_section.insert(data_section.end(), string_pool.begin(), string_pool.end());
+        AppendSection(wasm, 11, data_section);
+    }
 
     return wasm;
+}
+
+std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFunctionView &fn,
+                                                                 std::string *reject_reason,
+                                                                 NativeCallFilter native_filter,
+                                                                 void *native_filter_user_data) {
+    return TranslatePackedInternal(fn, reject_reason, native_filter, native_filter_user_data,
+                                   false);
+}
+
+std::optional<ResumablePlan> TranslateResumableFunction(const PackedFunctionView &fn,
+                                                        std::string *reject_reason,
+                                                        NativeCallFilter native_filter,
+                                                        void *native_filter_user_data) {
+    auto wasm =
+        TranslatePackedInternal(fn, reject_reason, native_filter, native_filter_user_data, true);
+    if (!wasm.has_value()) {
+        return std::nullopt;
+    }
+    ResumablePlan plan{};
+    plan.wasm = std::move(*wasm);
+    plan.state_ptr = 1028;
+    plan.local_count = static_cast<std::uint32_t>(fn.var_raw_types.size());
+    plan.var_raw_types.assign(fn.var_raw_types.begin(), fn.var_raw_types.end());
+    return plan;
 }
 
 bool EqualsAsciiCaseInsensitive(const char *lhs, const char *rhs) noexcept {
@@ -1883,7 +3464,8 @@ std::optional<LatentPlan> TranslateLatentFunction(const PackedFunctionView &fn,
 }
 
 void AppendLocalsHeader(std::vector<std::uint8_t> &body,
-                        std::span<const std::uint64_t> var_raw_types, std::uint16_t param_count) {
+                        std::span<const std::uint64_t> var_raw_types, std::uint16_t param_count,
+                        std::uint32_t extra_i32_locals = 0) {
     std::vector<std::pair<std::uint32_t, std::uint8_t>> local_groups;
     for (std::size_t i = param_count; i < var_raw_types.size(); ++i) {
         const std::uint8_t vt = WasmValType(var_raw_types[i]);
@@ -1891,6 +3473,13 @@ void AppendLocalsHeader(std::vector<std::uint8_t> &body,
             ++local_groups.back().first;
         } else {
             local_groups.emplace_back(1, vt);
+        }
+    }
+    if (extra_i32_locals > 0) {
+        if (!local_groups.empty() && local_groups.back().second == 0x7F) {
+            local_groups.back().first += extra_i32_locals;
+        } else {
+            local_groups.emplace_back(extra_i32_locals, 0x7F);
         }
     }
     AppendUleb128(body, static_cast<std::uint32_t>(local_groups.size()));

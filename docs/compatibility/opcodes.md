@@ -1,8 +1,8 @@
 # Skyrim 3.2 instruction coverage
 
-16 December 2026 · [R22–R25 findings](../research/phase-f/README.md) · [Inspector](../../tools/pex_info.py) · [C++ translator](../../src/runtime/pex_translator.cpp) · [Phase B compiler](../research/phase-b/compiler.py)
+17 December 2026 · [R22–R25 findings](../research/phase-f/README.md) · [Inspector](../../tools/pex_info.py) · [C++ translator](../../src/runtime/pex_translator.cpp) · [Phase B compiler](../research/phase-b/compiler.py)
 
-The inspector recognizes all 36 Skyrim opcode layouts. The C++ translator (`src/runtime/pex_translator.cpp`) accepts 24 opcodes within an eligible scalar function (`Int`, `Float`, `Bool` parameters, locals, and return). Each row gives the number of fixed operands. Calls also have a tagged argument count and argument values. Reading an instruction does not prove execution matches Skyrim.
+The inspector recognizes all 36 Skyrim opcode layouts. The C++ translator (`src/runtime/pex_translator.cpp`) accepts all 36 opcodes (`Int`, `Float`, `Bool`, `String`, `Object`, and `Array` parameters/locals/members/returns, plus `None`), with a general `br_table` CFG relooper and a resumable state-machine mode (`TranslateResumableFunction`) for latent and Papyrus-to-Papyrus calls. Each row gives the number of fixed operands. Calls also have a tagged argument count and argument values. Reading an instruction does not prove execution matches Skyrim.
 
 | ID | Opcode | Fixed | Translation boundary |
 | ---: | --- | ---: | --- |
@@ -19,8 +19,8 @@ The inspector recognizes all 36 Skyrim opcode layouts. The C++ translator (`src/
 | 10 | NOT | 2 | Logical negation of Int, Bool, or Float truthiness |
 | 11 | INEG | 2 | Checked local i32 negation with wraparound |
 | 12 | FNEG | 2 | f32 negation |
-| 13 | ASSIGN | 2 | Checked local assignment (`Int`, `Float`, `Bool`) |
-| 14 | CAST | 2 | Checked scalar conversions (`Int`, `Float`, `Bool`) |
+| 13 | ASSIGN | 2 | Checked local/member assignment (`Int`, `Float`, `Bool`, `String`) |
+| 14 | CAST | 2 | Checked scalar conversions (`Int`, `Float`, `Bool`) and scalar-to-`String` |
 | 15 | CMP_EQ | 3 | `Int`/`Bool` equality and `Float` equality within `0.0001f` |
 | 16 | CMP_LT | 3 | `Int` signed `<` and `Float` `< -0.0001f` difference |
 | 17 | CMP_LTE | 3 | `Int` signed `<=` and `Float` `<= 0.0001f` difference |
@@ -29,19 +29,19 @@ The inspector recognizes all 36 Skyrim opcode layouts. The C++ translator (`src/
 | 20 | JMP | 1 | Validated loop back edges and structured `else` jumps |
 | 21 | JMPT | 2 | Structured forward `if` branches and loop exits |
 | 22 | JMPF | 2 | Structured forward `if` branches and loop exits |
-| 23 | CALLMETHOD | 3 | Excluded, virtual dispatch |
-| 24 | CALLPARENT | 2 | Excluded, parent lookup |
-| 25 | CALLSTATIC | 3 | Excluded, static dispatch |
-| 26 | RETURN | 1 | Final or early structured scalar (`Int`, `Float`, `Bool`) return |
-| 27 | STRCAT | 3 | Excluded, string ownership |
-| 28 | PROPGET | 3 | Excluded, getter |
-| 29 | PROPSET | 3 | Excluded, setter |
-| 30 | ARRAY_CREATE | 2 | Excluded, VM allocation |
-| 31 | ARRAY_LENGTH | 2 | Excluded, null handling |
-| 32 | ARRAY_GETELEMENT | 3 | Excluded, bounds and destination |
-| 33 | ARRAY_SETELEMENT | 3 | Excluded, aliasing and type checks |
-| 34 | ARRAY_FINDELEMENT | 4 | Excluded, search semantics |
-| 35 | ARRAY_RFINDELEMENT | 4 | Excluded, reverse search semantics |
+| 23 | CALLMETHOD | 3 | `CommonLibSSE-NG` fast paths + synchronous native VM fallback (`GetIsNative() && !GetIsLatent()`) |
+| 24 | CALLPARENT | 2 | Synchronous native VM fallback against parent `ObjectTypeInfo` |
+| 25 | CALLSTATIC | 3 | Synchronous native VM fallback (`GetIsNative() && !GetIsLatent()`) |
+| 26 | RETURN | 1 | Final, early, or synthesized trailing `RETURN` (`Int`, `Float`, `Bool`, `None`) |
+| 27 | STRCAT | 3 | Guest linear-memory string concatenation (`(ptr << 16) | len`) |
+| 28 | PROPGET | 3 | Auto-properties, `AutoReadOnly` literals, and `RETURN mem(k)` getters (`Int`, `Float`, `Bool`, `String`) |
+| 29 | PROPSET | 3 | Auto-property writes (`Int`, `Float`, `Bool`, `String`, `Object`, `Array`, `None`) on `self`, local, or member objects |
+| 30 | ARRAY_CREATE | 2 | VM array allocation (`Int[]`, `Float[]`, `Bool[]`, `String[]`) |
+| 31 | ARRAY_LENGTH | 2 | Array length read (`loc` or `mem(k)` array; returns `0` on `None`) |
+| 32 | ARRAY_GETELEMENT | 3 | Bounds-checked element read (`Int`, `Float`, `Bool`, `String`) |
+| 33 | ARRAY_SETELEMENT | 3 | Bounds-checked element write (`Int`, `Float`, `Bool`, `String`) |
+| 34 | ARRAY_FINDELEMENT | 4 | Array forward search (`Int`, `Float`, `Bool`, `Object`, `String`) |
+| 35 | ARRAY_RFINDELEMENT | 4 | Array reverse search (`Int`, `Float`, `Bool`, `Object`, `String`) |
 
 The [opcode order](https://github.com/Orvid/Caprica/blob/e4dee0860914d75e770d3f9ab374f7aba474b701/Caprica/pex/PexInstruction.h#L14-L53) and [operands](https://github.com/Orvid/Caprica/blob/e4dee0860914d75e770d3f9ab374f7aba474b701/Caprica/pex/PexFunctionBuilder.h#L30-L83) come from Caprica. Compare with the [OpenPapyrus dispatch switch](https://github.com/Nightfallstorm/OpenPapyrus/blob/15511129e1ee5c9f5b69fd88bc7057d2b25ba6e2/src/engine/BSScript/Internal/CodeTasklet.cpp#L264-L427). The source PEX indices are distinct from the VM's packed instruction positions.
 
