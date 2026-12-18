@@ -1,6 +1,6 @@
 # Skyrim-Wasm
 
-Build and test standalone Papyrus-to-WebAssembly experiments on x64 Linux or Windows. The experimental Windows SKSE plugin uses the original OpenPapyrus AE 1.1.0 mod to run eligible scalar functions through Wasmtime. The [in-game validation record](docs/research/phase-e/README.md) covers selected workloads on Steam Skyrim 1.6.1170 with SKSE 2.2.6.
+Build and test standalone Papyrus-to-WebAssembly experiments on x64 Linux or Windows. The experimental Windows SKSE plugin uses the original OpenPapyrus AE 1.1.0 mod to translate all 36 Skyrim Papyrus opcodes (sync and resumable) through Wasmtime. The [heavy-modlist test](docs/compatibility/heavy-modlist-2026-12-18.md) verified 454 translated functions with 0 skips on Steam Skyrim 1.6.1170 with SKSE 2.2.6 (1,512 plugins).
 
 Read the [alignment audit](docs/development/alignment-audit.md) before testing in-game. Integer comparisons can disagree at signed boundaries, and a guest initialization failure can leave selection rules unapplied.
 
@@ -37,7 +37,7 @@ just inspect-wasm build/fixtures/Sum.wasm
 
 See the [experimental loader build instructions](docs/development/setup.md#experimental-skse-loader) for Windows and the current Linux cross-build limitation.
 
-[Setup and troubleshooting](docs/development/setup.md) · [Compatibility](docs/compatibility/opcodes.md) · [WIT contract](wit/README.md) · [Rust guest example](guests/rust-example/README.md) · [Research](docs/research/README.md)
+[Setup and troubleshooting](docs/development/setup.md) · [Compatibility](docs/compatibility/opcodes.md) · [Heavy-modlist report](docs/compatibility/heavy-modlist-2026-12-18.md) · [WIT contract](wit/README.md) · [Rust guest example](guests/rust-example/README.md) · [Research](docs/research/README.md)
 
 ## License
 

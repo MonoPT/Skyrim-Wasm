@@ -816,6 +816,10 @@ bool IsNativeCallEligible(void *user_data, const skyrim_wasm::runtime::NativeCal
             return ok;
         }
         if (query.is_prop_set) {
+            if (_stricmp(class_str.c_str(), "GlobalVariable") == 0 &&
+                _stricmp(fn_str.c_str(), "value") == 0) {
+                return true;
+            }
             const RE::BSFixedString target(fn_str.c_str());
             for (const auto *cur = lookup_type; cur != nullptr; cur = cur->GetParent()) {
                 const auto count = cur->GetNumProperties();
@@ -1776,13 +1780,23 @@ skyrim_wasm::VariableView *ResolveMemberVar(std::uint32_t member_index) noexcept
 
 bool G08ReadMemberI32Callback(void *, std::uint32_t member_index, std::int32_t *out_value) {
     const auto *var = ResolveMemberVar(member_index);
-    if (var == nullptr || out_value == nullptr ||
-        (var->raw_type != skyrim_wasm::kRawTypeInt && var->raw_type != skyrim_wasm::kRawTypeBool)) {
+    if (var == nullptr || out_value == nullptr) {
         return false;
     }
-    *out_value = (var->raw_type == skyrim_wasm::kRawTypeBool)
-                     ? ((var->raw_value & 1ULL) != 0 ? 1 : 0)
-                     : static_cast<std::int32_t>(var->raw_value);
+    if (var->raw_type == 0ULL) {
+        *out_value = 0;
+        return true;
+    }
+    if (var->raw_type == skyrim_wasm::kRawTypeBool) {
+        *out_value = (var->raw_value & 1ULL) != 0 ? 1 : 0;
+        return true;
+    }
+    if (var->raw_type == skyrim_wasm::kRawTypeInt) {
+        *out_value = static_cast<std::int32_t>(var->raw_value);
+        return true;
+    }
+    // Truthiness/handle check for non-scalar member variables (e.g. `if myArray`).
+    *out_value = (var->raw_value != 0) ? 1 : 0;
     return true;
 }
 
@@ -2409,6 +2423,11 @@ bool G08ArrayCreateCallback(void *user_data, std::uint32_t elem_raw_type, std::i
                created != nullptr;
     });
     if (!ok || !created) {
+        char log_buf[160]{};
+        std::snprintf(log_buf, sizeof(log_buf),
+                      "Skyrim-Wasm: array_create failed elem_raw_type=%u length=%d ok=%d.\n",
+                      elem_raw_type, length, ok ? 1 : 0);
+        WriteLog(log_buf);
         return false;
     }
     t_sync_arrays.push_back(std::move(created));
@@ -2962,6 +2981,24 @@ bool G08PropSetCallback(void *, std::int32_t obj_handle, const char *prop_ptr, s
         return false;
     }
     const std::string prop_name(prop_ptr, prop_len);
+    const std::uint32_t prop_hash = HashPropNameLower(prop_name.c_str());
+    if (prop_hash == HashPropNameLower("value")) {
+        if (auto *global = static_cast<RE::TESGlobal *>(
+                target->Resolve(static_cast<RE::VMTypeID>(RE::FormType::Global)))) {
+            if (val_kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::Float) {
+                float v = 0.0f;
+                std::memcpy(&v, &raw_bits, sizeof(v));
+                global->value = v;
+                return true;
+            }
+            if (val_kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::Int) {
+                std::int32_t v = 0;
+                std::memcpy(&v, &raw_bits, sizeof(v));
+                global->value = static_cast<float>(v);
+                return true;
+            }
+        }
+    }
     const RE::BSFixedString prop_bs(prop_name.c_str());
     for (const auto *ti = target->GetTypeInfo(); ti != nullptr; ti = ti->GetParent()) {
         const auto count = ti->GetNumProperties();
@@ -3513,14 +3550,41 @@ void DispatchResumableCall(const std::shared_ptr<ResumableExecContext> &rctx) {
                 return;
             }
             if (is_prop_get) {
+                const std::uint32_t prop_hash = HashPropNameLower(rctx->pending.fn_name.c_str());
+                if (prop_hash == HashPropNameLower("value")) {
+                    if (auto *global = static_cast<RE::TESGlobal *>(
+                            target->Resolve(static_cast<RE::VMTypeID>(RE::FormType::Global)))) {
+                        RE::BSScript::Variable gv;
+                        gv.SetFloat(global->value);
+                        (*cb_ptr)(gv);
+                        return;
+                    }
+                }
                 if (const auto *prop_var = target->GetProperty(fn_bs)) {
                     (*cb_ptr)(*prop_var);
                     return;
                 }
-                std::string getter_name = "Get";
-                getter_name.append(rctx->pending.fn_name);
-                const RE::BSFixedString getter_bs(getter_name.c_str());
-                dispatched = vm->DispatchMethodCall1(target, getter_bs, &fn_args, cb_ptr);
+                const auto *ti = target->GetTypeInfo();
+                while (ti != nullptr) {
+                    const auto pcount = ti->GetNumProperties();
+                    const auto *props = ti->GetPropertyIter();
+                    if (props != nullptr) {
+                        for (std::uint32_t pi = 0; pi < pcount; ++pi) {
+                            if (HashPropNameLower(props[pi].name.c_str()) == prop_hash) {
+                                if (const auto *getter = props[pi].info.getFunction.get()) {
+                                    dispatched = vm->DispatchMethodCall1(target, getter->GetName(),
+                                                                         &fn_args, cb_ptr);
+                                    goto prop_get_done;
+                                }
+                            }
+                        }
+                    }
+                    ti = ti->GetParent();
+                }
+                // Missing/unreadable property returns None/0/false instead of aborting the stack.
+                (*cb_ptr)(RE::BSScript::Variable());
+                return;
+            prop_get_done:;
             } else {
                 dispatched = vm->DispatchMethodCall1(target, fn_bs, &fn_args, cb_ptr);
             }

@@ -600,7 +600,10 @@ void EmitRead(std::vector<std::uint8_t> &body, const Operand &op,
         AppendUleb128(body, op.local_index);
         break;
     case ArgKind::kMember:
-        if (require_import != nullptr && (op.local_index == 0 || op.local_index >= 2)) {
+        if (op.local_index >= 2 && IsArrayRawType(expected_type)) {
+            body.push_back(0x41); // negative member index handle for ResolveArrayPtr
+            AppendSleb128(body, -static_cast<std::int32_t>(op.local_index));
+        } else if (require_import != nullptr && (op.local_index == 0 || op.local_index >= 2)) {
             std::uint32_t fn_idx = 0;
             if (op.local_index == 0 || IsObjectRawType(expected_type)) {
                 fn_idx = (*require_import)("host_read_member_obj", {0x7F}, std::uint8_t{0x7F});
@@ -639,8 +642,8 @@ bool CheckTypedRead(const Operand &op, std::uint64_t expected_type,
         return expected_type == kRawTypeBool;
     }
     if (op.kind == ArgKind::kMember) {
-        return allow_member && op.local_index >= 2 && IsSupportedValueType(expected_type) &&
-               !IsArrayRawType(expected_type);
+        return allow_member && ((op.local_index == 0 && IsObjectRawType(expected_type)) ||
+                                (op.local_index >= 2 && IsSupportedValueType(expected_type)));
     }
     return op.kind == ArgKind::kLocal && op.local_index < var_raw_types.size() &&
            (var_raw_types[op.local_index] == expected_type ||
@@ -2149,9 +2152,7 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedInternal(const PackedFun
             (ins.operands[1].kind == ArgKind::kMember && ins.operands[1].local_index == 0) ||
             (ins.operands[1].kind == ArgKind::kString && ins.operands[1].string_value != nullptr &&
              EqualsIgnoreCase(ins.operands[1].string_value, "self"));
-        const bool is_member_receiver =
-            !resumable_mode &&
-            (ins.operands[1].kind == ArgKind::kMember && ins.operands[1].local_index >= 2);
+        const bool is_member_receiver = false;
         if (!is_self_receiver && !is_member_receiver) {
             return false;
         }
@@ -2244,6 +2245,14 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedInternal(const PackedFun
             (void)fail(err_msg);
             return false;
         }
+        if (fn.return_raw_type == kRawTypeString && op.kind == ArgKind::kString) {
+            uses_native_call_memory = true;
+            if (!emit_string_handle(op)) {
+                (void)fail(err_msg);
+                return false;
+            }
+            return true;
+        }
         if (!CheckTypedRead(op, fn.return_raw_type, fn.var_raw_types, initialized, true)) {
             (void)fail(err_msg);
             return false;
@@ -2293,6 +2302,23 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedInternal(const PackedFun
             body.push_back(0x21); // local.set
             AppendUleb128(body, ins.operands[0].local_index);
             initialized[ins.operands[0].local_index] = true;
+            return true;
+        }
+
+        if (ins.opcode == Opcode::kAssign && ins.operands[0].kind == ArgKind::kMember &&
+            (ins.operands[0].local_index == 1 || ins.operands[0].local_index >= 2) &&
+            ins.operands[1].kind == ArgKind::kString && ins.operands[1].string_value != nullptr) {
+            uses_native_call_memory = true;
+            const std::uint32_t fn_idx =
+                require_import("host_write_member_str", {0x7F, 0x7F}, std::nullopt);
+            body.push_back(0x41); // i32.const member_index
+            AppendSleb128(body, static_cast<std::int32_t>(ins.operands[0].local_index));
+            if (!emit_string_handle(ins.operands[1])) {
+                (void)fail("string pool exhausted in member string ASSIGN");
+                return false;
+            }
+            body.push_back(0x10);
+            AppendUleb128(body, fn_idx);
             return true;
         }
 
