@@ -629,7 +629,7 @@ bool TestRejections() {
     if (!Check(!TranslatePackedFunction(
                     {member_read.position(), 8, 1, 3, member_read.data(), 1, types}, &member_reason)
                        .has_value() &&
-                   member_reason == "invalid instruction operands",
+                   member_reason.starts_with("invalid instruction operands"),
                ("Member variable operand should decode and reject cleanly: " + member_reason)
                    .c_str())) {
         return false;

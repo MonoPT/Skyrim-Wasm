@@ -775,6 +775,48 @@ wasm_trap_t *allocGuestStringHandle(wasmtime_caller_t *caller, std::string_view 
     return nullptr;
 }
 
+wasm_trap_t *hostStrEqCallback(void *, wasmtime_caller_t *caller, const wasmtime_val_t *args,
+                               size_t nargs, wasmtime_val_t *results, size_t nresults) {
+    if (nargs < 2 || nresults < 1 || args[0].kind != WASMTIME_I32 || args[1].kind != WASMTIME_I32) {
+        const char *msg = "invalid host_str_eq args";
+        return wasmtime_trap_new(msg, std::strlen(msg));
+    }
+    wasmtime_extern_t mem_ext{};
+    if (!wasmtime_caller_export_get(caller, "memory", 6, &mem_ext) ||
+        mem_ext.kind != WASMTIME_EXTERN_MEMORY) {
+        wasmtime_extern_delete(&mem_ext);
+        const char *msg = "missing guest memory for host_str_eq";
+        return wasmtime_trap_new(msg, std::strlen(msg));
+    }
+    auto *context = wasmtime_caller_context(caller);
+    const uint8_t *mem_data = wasmtime_memory_data(context, &mem_ext.of.memory);
+    const size_t mem_size = wasmtime_memory_data_size(context, &mem_ext.of.memory);
+    std::string_view s0;
+    std::string_view s1;
+    const bool ok = unpackPackedString(mem_data, mem_size, args[0].of.i32, s0) &&
+                    unpackPackedString(mem_data, mem_size, args[1].of.i32, s1);
+    bool equal = false;
+    if (ok && s0.size() == s1.size()) {
+        equal = true;
+        for (size_t i = 0; i < s0.size(); ++i) {
+            const auto c0 = static_cast<unsigned char>(s0[i]);
+            const auto c1 = static_cast<unsigned char>(s1[i]);
+            if (std::tolower(c0) != std::tolower(c1)) {
+                equal = false;
+                break;
+            }
+        }
+    }
+    wasmtime_extern_delete(&mem_ext);
+    if (!ok) {
+        const char *msg = "invalid string handle in host_str_eq";
+        return wasmtime_trap_new(msg, std::strlen(msg));
+    }
+    results[0].kind = WASMTIME_I32;
+    results[0].of.i32 = equal ? 1 : 0;
+    return nullptr;
+}
+
 wasm_trap_t *hostStrCatCallback(void *, wasmtime_caller_t *caller, const wasmtime_val_t *args,
                                 size_t nargs, wasmtime_val_t *results, size_t nresults) {
     if (nargs < 2 || nresults < 1 || args[0].kind != WASMTIME_I32 || args[1].kind != WASMTIME_I32) {
@@ -1545,6 +1587,14 @@ void defineHostCallbacks(wasmtime_linker_t *linker, const PreparedGuest::HostCal
         check(wasmtime_linker_define_func(linker, "env", 3, "host_call_native_method", 23, ty.get(),
                                           hostCallNativeMethodCallback, mutable_callbacks,
                                           nullptr));
+    }
+    if (is_needed("host_str_eq")) {
+        std::unique_ptr<wasm_functype_t, decltype(&wasm_functype_delete)> ty{
+            wasm_functype_new_2_1(wasm_valtype_new_i32(), wasm_valtype_new_i32(),
+                                  wasm_valtype_new_i32()),
+            wasm_functype_delete};
+        check(wasmtime_linker_define_func(linker, "env", 3, "host_str_eq", 11, ty.get(),
+                                          hostStrEqCallback, nullptr, nullptr));
     }
     if (is_needed("host_strcat")) {
         std::unique_ptr<wasm_functype_t, decltype(&wasm_functype_delete)> ty{

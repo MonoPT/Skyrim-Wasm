@@ -1903,6 +1903,8 @@ bool G08PropGetI32Callback(void *, std::uint32_t obj_form_id, std::uint32_t prop
     const skyrim_wasm::VariableView *var = nullptr;
     std::optional<skyrim_wasm::runtime::ConstReturnValue> cval;
     if (out_value == nullptr || !ResolveAutoPropOrConst(obj_form_id, prop_hash, var, cval)) {
+        SKSE::log::info("Skyrim-Wasm: prop_get_i32 unresolved form_id=0x{:08x} prop_hash=0x{:08x}.",
+                        obj_form_id, prop_hash);
         return false;
     }
     if (cval.has_value()) {
@@ -1914,10 +1916,16 @@ bool G08PropGetI32Callback(void *, std::uint32_t obj_form_id, std::uint32_t prop
             *out_value = cval->bool_value ? 1 : 0;
             return true;
         }
+        SKSE::log::info(
+            "Skyrim-Wasm: prop_get_i32 const type={} form_id=0x{:08x} prop_hash=0x{:08x}.",
+            cval->raw_type, obj_form_id, prop_hash);
         return false;
     }
     if (var == nullptr ||
         (var->raw_type != skyrim_wasm::kRawTypeInt && var->raw_type != skyrim_wasm::kRawTypeBool)) {
+        SKSE::log::info(
+            "Skyrim-Wasm: prop_get_i32 var type={} form_id=0x{:08x} prop_hash=0x{:08x}.",
+            var != nullptr ? var->raw_type : 0ULL, obj_form_id, prop_hash);
         return false;
     }
     *out_value = (var->raw_type == skyrim_wasm::kRawTypeBool)
@@ -1931,6 +1939,8 @@ bool G08PropGetF32Callback(void *, std::uint32_t obj_form_id, std::uint32_t prop
     const skyrim_wasm::VariableView *var = nullptr;
     std::optional<skyrim_wasm::runtime::ConstReturnValue> cval;
     if (out_value == nullptr || !ResolveAutoPropOrConst(obj_form_id, prop_hash, var, cval)) {
+        SKSE::log::info("Skyrim-Wasm: prop_get_i32 unresolved form_id=0x{:08x} prop_hash=0x{:08x}.",
+                        obj_form_id, prop_hash);
         return false;
     }
     if (cval.has_value()) {
@@ -2806,6 +2816,11 @@ bool G08ReadMemberObjCallback(void *, std::uint32_t member_index, std::int32_t *
     }
     *out_handle = 0;
 #if defined(SKYRIM_WASM_USE_COMMONLIB)
+    if (member_index == 0) {
+        *out_handle = InternObjectPtr(
+            reinterpret_cast<RE::BSScript::Object *>(const_cast<void *>(t_sync_self_obj)));
+        return true;
+    }
     const auto *var =
         reinterpret_cast<const RE::BSScript::Variable *>(ResolveMemberVar(member_index));
     if (var == nullptr) {
