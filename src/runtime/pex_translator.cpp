@@ -1068,13 +1068,30 @@ bool EmitInstruction(std::vector<std::uint8_t> &body, const Instruction &ins,
         return true;
     }
     case Opcode::kAssign: {
+        if (ins.operands[0].kind == ArgKind::kMember && ins.operands[0].local_index == 1 &&
+            require_import != nullptr) {
+            const auto src_type =
+                GetOperandType(ins.operands[1], var_raw_types, initialized, fn_view);
+            if (src_type.has_value() && *src_type == kRawTypeString) {
+                const std::uint32_t fn_idx =
+                    (*require_import)("host_write_member_str", {0x7F, 0x7F}, std::nullopt);
+                body.push_back(0x41); // i32.const 1 (::State)
+                AppendSleb128(body, 1);
+                EmitRead(body, ins.operands[1], *src_type, require_import);
+                body.push_back(0x10);
+                AppendUleb128(body, fn_idx);
+                return true;
+            }
+            return false;
+        }
         if (ins.operands[0].kind == ArgKind::kMember && ins.operands[0].local_index >= 2 &&
             require_import != nullptr) {
             const auto src_type =
                 GetOperandType(ins.operands[1], var_raw_types, initialized, fn_view);
             if (!src_type.has_value() ||
                 (*src_type != kRawTypeNone && !IsSupportedScalarType(*src_type) &&
-                 *src_type != kRawTypeString && !IsObjectRawType(*src_type))) {
+                 *src_type != kRawTypeString && !IsObjectRawType(*src_type) &&
+                 !IsArrayRawType(*src_type))) {
                 return false;
             }
             std::uint32_t fn_idx = 0;
@@ -1082,13 +1099,15 @@ bool EmitInstruction(std::vector<std::uint8_t> &body, const Instruction &ins,
                 fn_idx = (*require_import)("host_write_member_f32", {0x7D, 0x7F}, std::nullopt);
             } else if (*src_type == kRawTypeString) {
                 fn_idx = (*require_import)("host_write_member_str", {0x7F, 0x7F}, std::nullopt);
+            } else if (IsArrayRawType(*src_type)) {
+                fn_idx = (*require_import)("host_write_member_arr", {0x7F, 0x7F}, std::nullopt);
             } else if (*src_type == kRawTypeNone || IsObjectRawType(*src_type)) {
                 fn_idx = (*require_import)("host_write_member_obj", {0x7F, 0x7F}, std::nullopt);
             } else {
                 fn_idx = (*require_import)("host_write_member_i32", {0x7F, 0x7F}, std::nullopt);
             }
             if (*src_type == kRawTypeNone || *src_type == kRawTypeString ||
-                IsObjectRawType(*src_type)) {
+                IsObjectRawType(*src_type) || IsArrayRawType(*src_type)) {
                 body.push_back(0x41); // i32.const member_index
                 AppendSleb128(body, static_cast<std::int32_t>(ins.operands[0].local_index));
                 EmitRead(body, ins.operands[1], *src_type, require_import);
@@ -2002,9 +2021,12 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedInternal(const PackedFun
                     : -1;
             body.push_back(0x41);
             AppendSleb128(body, is_static ? 1 : 0);
+            const std::int32_t rk =
+                (ins.opcode == Opcode::kPropGet)
+                    ? (receiver_is_self ? 4 : (is_local_receiver ? 6 : 5))
+                    : (is_parent ? 2 : (receiver_is_self ? 0 : (is_local_receiver ? 3 : 1)));
             body.push_back(0x41);
-            AppendSleb128(body,
-                          is_parent ? 2 : (receiver_is_self ? 0 : (is_local_receiver ? 3 : 1)));
+            AppendSleb128(body, rk);
             if (is_local_receiver) {
                 body.push_back(0x20); // local.get receiver object handle
                 AppendUleb128(body, member_index);
@@ -2086,9 +2108,12 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedInternal(const PackedFun
         } else {
             const std::uint32_t fn_idx = require_import(
                 "host_call_native_method", {0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F, 0x7F}, 0x7F);
+            const std::int32_t rk =
+                (ins.opcode == Opcode::kPropGet)
+                    ? (receiver_is_self ? 4 : (is_local_receiver ? 6 : 5))
+                    : (is_parent ? 2 : (receiver_is_self ? 0 : (is_local_receiver ? 3 : 1)));
             body.push_back(0x41);
-            AppendSleb128(body,
-                          is_parent ? 2 : (receiver_is_self ? 0 : (is_local_receiver ? 3 : 1)));
+            AppendSleb128(body, rk);
             if (is_local_receiver) {
                 body.push_back(0x20); // local.get receiver object handle
                 AppendUleb128(body, member_index);
@@ -2125,6 +2150,7 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedInternal(const PackedFun
             (ins.operands[1].kind == ArgKind::kString && ins.operands[1].string_value != nullptr &&
              EqualsIgnoreCase(ins.operands[1].string_value, "self"));
         const bool is_member_receiver =
+            !resumable_mode &&
             (ins.operands[1].kind == ArgKind::kMember && ins.operands[1].local_index >= 2);
         if (!is_self_receiver && !is_member_receiver) {
             return false;
@@ -3064,7 +3090,7 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedInternal(const PackedFun
             } else if ((ins.opcode == Opcode::kReturn ||
                         (resumable_mode &&
                          (ins.opcode == Opcode::kCallMethod || ins.opcode == Opcode::kCallParent ||
-                          ins.opcode == Opcode::kCallStatic))) &&
+                          ins.opcode == Opcode::kCallStatic || ins.opcode == Opcode::kPropGet))) &&
                        idx + 1 < insn_count) {
                 is_leader[idx + 1] = true;
             }
@@ -3168,6 +3194,24 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedInternal(const PackedFun
                             return std::nullopt;
                         }
                         body.push_back(0x0F); // return
+                    }
+                } else if (resumable_mode && ins.opcode == Opcode::kPropGet) {
+                    if (!emit_prop_get(ins)) {
+                        const std::uint32_t next_block_id =
+                            (idx + 1 < insn_count) ? block_of[idx + 1] : b;
+                        const char *call_reason = "unknown";
+                        if (!emit_native_call(ins, false, false, true, next_block_id,
+                                              &call_reason)) {
+                            char buf[200]{};
+                            std::snprintf(buf, sizeof(buf),
+                                          "unsupported resumable prop_get (%s, bit %u, "
+                                          "k=[%u,%u,%u])",
+                                          call_reason, ins.bit_offset,
+                                          static_cast<unsigned>(ins.operands[0].kind),
+                                          static_cast<unsigned>(ins.operands[1].kind),
+                                          static_cast<unsigned>(ins.operands[2].kind));
+                            return fail(buf);
+                        }
                     }
                 } else if (resumable_mode && (ins.opcode == Opcode::kCallMethod ||
                                               ins.opcode == Opcode::kCallParent ||

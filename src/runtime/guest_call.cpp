@@ -1209,6 +1209,22 @@ wasm_trap_t *hostWriteMemberObjCallback(void *env, wasmtime_caller_t *, const wa
     return nullptr;
 }
 
+wasm_trap_t *hostWriteMemberArrCallback(void *env, wasmtime_caller_t *, const wasmtime_val_t *args,
+                                        size_t nargs, wasmtime_val_t *, size_t) {
+    const auto *callbacks = static_cast<const PreparedGuest::HostCallbacks *>(env);
+    if (callbacks == nullptr || callbacks->write_member_arr == nullptr || nargs < 2 ||
+        args[0].kind != WASMTIME_I32 || args[1].kind != WASMTIME_I32) {
+        const char *msg = "invalid write_member_arr callback";
+        return wasmtime_trap_new(msg, std::strlen(msg));
+    }
+    if (!callbacks->write_member_arr(callbacks->user_data, static_cast<uint32_t>(args[0].of.i32),
+                                     args[1].of.i32)) {
+        const char *msg = "write_member_arr failed";
+        return wasmtime_trap_new(msg, std::strlen(msg));
+    }
+    return nullptr;
+}
+
 wasm_trap_t *hostWriteMemberStrCallback(void *env, wasmtime_caller_t *caller,
                                         const wasmtime_val_t *args, size_t nargs, wasmtime_val_t *,
                                         size_t) {
@@ -1694,6 +1710,13 @@ void defineHostCallbacks(wasmtime_linker_t *linker, const PreparedGuest::HostCal
             wasm_functype_delete};
         check(wasmtime_linker_define_func(linker, "env", 3, "host_write_member_obj", 21, ty.get(),
                                           hostWriteMemberObjCallback, mutable_callbacks, nullptr));
+    }
+    if (callbacks.write_member_arr != nullptr && is_needed("host_write_member_arr")) {
+        std::unique_ptr<wasm_functype_t, decltype(&wasm_functype_delete)> ty{
+            wasm_functype_new_2_0(wasm_valtype_new_i32(), wasm_valtype_new_i32()),
+            wasm_functype_delete};
+        check(wasmtime_linker_define_func(linker, "env", 3, "host_write_member_arr", 21, ty.get(),
+                                          hostWriteMemberArrCallback, mutable_callbacks, nullptr));
     }
     if (callbacks.write_member_str != nullptr && is_needed("host_write_member_str")) {
         std::unique_ptr<wasm_functype_t, decltype(&wasm_functype_delete)> ty{

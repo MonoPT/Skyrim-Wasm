@@ -157,6 +157,8 @@ class PreparedGuest {
                                 int32_t *out_handle){nullptr};
         bool (*write_member_obj)(void *user_data, uint32_t member_index,
                                  int32_t obj_handle){nullptr};
+        bool (*write_member_arr)(void *user_data, uint32_t member_index,
+                                 int32_t arr_handle){nullptr};
         bool (*write_member_str)(void *user_data, uint32_t member_index, const char *str_ptr,
                                  size_t str_len){nullptr};
         bool (*prop_get_obj)(void *user_data, uint32_t obj_handle, uint32_t prop_hash,
