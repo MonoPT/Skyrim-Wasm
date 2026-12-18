@@ -2823,8 +2823,9 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedInternal(const PackedFun
             }
 
             if (is_self_receiver) {
+                // -1 distinguishes `self` from `None` (handle 0).
                 body.push_back(0x41);
-                AppendSleb128(body, 0);
+                AppendSleb128(body, -1);
             } else if (is_local_receiver) {
                 body.push_back(0x20);
                 AppendUleb128(body, ins.operands[1].local_index);

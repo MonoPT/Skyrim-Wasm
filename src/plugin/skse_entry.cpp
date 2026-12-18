@@ -2102,12 +2102,15 @@ bool InvokeNativeFunctionSync(const G04InvocationContext *ctx, const void *self_
     }
 
     std::uint32_t result_bits = 0;
+    const char *fail_reason = "unknown";
+    bool receiver_was_none = false;
     auto resolve_target = [&](RE::BSScript::Internal::VirtualMachine *vm,
                               RE::BSTSmartPointer<RE::BSScript::ObjectTypeInfo> &type_info,
                               RE::BSScript::Variable &base_val,
                               RE::BSTSmartPointer<RE::BSScript::IFunction> &fn,
                               bool allow_load) -> bool {
         if (vm == nullptr) {
+            fail_reason = "no_vm";
             return false;
         }
         if (is_static) {
@@ -2115,11 +2118,13 @@ bool InvokeNativeFunctionSync(const G04InvocationContext *ctx, const void *self_
             const bool got = allow_load ? vm->GetScriptObjectType1(cls, type_info)
                                         : vm->GetScriptObjectTypeNoLoad1(cls, type_info);
             if (!got || !type_info) {
+                fail_reason = "no_static_type";
                 return false;
             }
             base_val.SetNone();
         } else {
             if (self_obj_raw == nullptr) {
+                receiver_was_none = true;
                 return false;
             }
             auto *self_obj = const_cast<RE::BSScript::Object *>(
@@ -2127,6 +2132,8 @@ bool InvokeNativeFunctionSync(const G04InvocationContext *ctx, const void *self_
             if (receiver_kind == 3) {
                 auto target_obj = ResolveObjectPtr(static_cast<std::int32_t>(member_index));
                 if (!target_obj) {
+                    // Calling a method on None in Papyrus is a no-op returning None/0/false.
+                    receiver_was_none = true;
                     return false;
                 }
                 type_info.reset(target_obj->GetTypeInfo());
@@ -2136,17 +2143,21 @@ bool InvokeNativeFunctionSync(const G04InvocationContext *ctx, const void *self_
                 type_info.reset(receiver_kind == 2 && base_type != nullptr ? base_type->GetParent()
                                                                            : base_type);
                 if (!type_info) {
+                    fail_reason = "no_self_type";
                     return false;
                 }
                 base_val.SetObject(RE::BSTSmartPointer<RE::BSScript::Object>(self_obj));
             } else {
                 if (member_index < 2) {
+                    fail_reason = "invalid_member_index";
                     return false;
                 }
                 const auto *mem_var = reinterpret_cast<const RE::BSScript::Variable *>(
                     reinterpret_cast<const std::byte *>(self_obj) + 0x30 +
                     static_cast<std::size_t>(member_index - 2) * sizeof(RE::BSScript::Variable));
                 if (!mem_var->IsObject()) {
+                    // Calling a method on a None member in Papyrus is a no-op returning None/0.
+                    receiver_was_none = true;
                     return false;
                 }
 #pragma push_macro("GetObject")
@@ -2154,6 +2165,7 @@ bool InvokeNativeFunctionSync(const G04InvocationContext *ctx, const void *self_
                 auto target_obj = mem_var->GetObject();
 #pragma pop_macro("GetObject")
                 if (!target_obj) {
+                    receiver_was_none = true;
                     return false;
                 }
                 type_info.reset(target_obj->GetTypeInfo());
@@ -2161,7 +2173,15 @@ bool InvokeNativeFunctionSync(const G04InvocationContext *ctx, const void *self_
             }
         }
         fn = FindSyncNativeFunction(type_info.get(), fn_str.c_str(), is_static);
-        return IsSyncNativeEligible(fn.get());
+        if (!fn) {
+            fail_reason = "fn_not_found";
+            return false;
+        }
+        if (!IsSyncNativeEligible(fn.get())) {
+            fail_reason = "fn_not_eligible";
+            return false;
+        }
+        return true;
     };
 
     auto dispatch_target = [&](RE::BSScript::Internal::VirtualMachine *vm,
@@ -2171,6 +2191,7 @@ bool InvokeNativeFunctionSync(const G04InvocationContext *ctx, const void *self_
         const auto *native_fn =
             static_cast<const RE::BSScript::NF_util::NativeFunctionBase *>(fn.get());
         if (native_fn->GetParamCount() != copied_args.size()) {
+            fail_reason = "param_count_mismatch";
             return false;
         }
 
@@ -2261,6 +2282,7 @@ bool InvokeNativeFunctionSync(const G04InvocationContext *ctx, const void *self_
         std::destroy_at(&fake_stack->pages);
 
         if (!dispatched) {
+            fail_reason = "marshall_dispatch_failed";
             return false;
         }
         switch (ret_kind) {
@@ -2320,15 +2342,34 @@ bool InvokeNativeFunctionSync(const G04InvocationContext *ctx, const void *self_
     };
 
     bool ok = false;
+    std::string resolved_type_name;
     if (auto *vm = RE::BSScript::Internal::VirtualMachine::GetSingleton()) {
         RE::BSTSmartPointer<RE::BSScript::ObjectTypeInfo> type_info;
         RE::BSScript::Variable base_val;
         RE::BSTSmartPointer<RE::BSScript::IFunction> fn;
         if (resolve_target(vm, type_info, base_val, fn, false) && fn->CanBeCalledFromTasklets()) {
+            if (type_info) {
+                resolved_type_name = type_info->GetName();
+            }
             ok = RunDirectTask(
                 ctx, [&]() -> bool { return dispatch_target(vm, type_info, base_val, fn); });
             *out_raw_bits = result_bits;
+            if (!ok) {
+                char log_buf[256]{};
+                std::snprintf(log_buf, sizeof(log_buf),
+                              "Skyrim-Wasm: native_sync failed (%s.%s, static=%d, rk=%d, mem=%u, "
+                              "args=%zu, reason=%s).\n",
+                              resolved_type_name.empty() ? class_str.c_str()
+                                                         : resolved_type_name.c_str(),
+                              fn_str.c_str(), is_static ? 1 : 0, receiver_kind, member_index,
+                              copied_args.size(), fail_reason);
+                WriteLog(log_buf);
+            }
             return ok;
+        }
+        if (receiver_was_none) {
+            *out_raw_bits = 0;
+            return true;
         }
     }
 
@@ -2338,11 +2379,44 @@ bool InvokeNativeFunctionSync(const G04InvocationContext *ctx, const void *self_
         RE::BSScript::Variable base_val;
         RE::BSTSmartPointer<RE::BSScript::IFunction> fn;
         if (!resolve_target(vm, type_info, base_val, fn, true)) {
+            if (type_info) {
+                resolved_type_name = type_info->GetName();
+            }
             return false;
+        }
+        if (type_info) {
+            resolved_type_name = type_info->GetName();
         }
         return dispatch_target(vm, type_info, base_val, fn);
     });
+    if (receiver_was_none) {
+        *out_raw_bits = 0;
+        return true;
+    }
+    if (!ok && !is_static && std::strcmp(fail_reason, "fn_not_found") == 0) {
+        // Calling a method that does not exist on the receiver's runtime type logs and returns
+        // None.
+        char log_buf[256]{};
+        std::snprintf(log_buf, sizeof(log_buf),
+                      "Skyrim-Wasm: native_sync missing method (%s.%s, rk=%d, mem=%u, args=%zu) -> "
+                      "returning None.\n",
+                      resolved_type_name.empty() ? class_str.c_str() : resolved_type_name.c_str(),
+                      fn_str.c_str(), receiver_kind, member_index, copied_args.size());
+        WriteLog(log_buf);
+        *out_raw_bits = 0;
+        return true;
+    }
     *out_raw_bits = result_bits;
+    if (!ok) {
+        char log_buf[256]{};
+        std::snprintf(log_buf, sizeof(log_buf),
+                      "Skyrim-Wasm: native_sync failed (%s.%s, static=%d, rk=%d, mem=%u, "
+                      "args=%zu, reason=%s).\n",
+                      resolved_type_name.empty() ? class_str.c_str() : resolved_type_name.c_str(),
+                      fn_str.c_str(), is_static ? 1 : 0, receiver_kind, member_index,
+                      copied_args.size(), fail_reason);
+        WriteLog(log_buf);
+    }
     return ok;
 #else
     (void)ctx;
@@ -2417,9 +2491,9 @@ bool G08ArrayCreateCallback(void *user_data, std::uint32_t elem_raw_type, std::i
         if (vm == nullptr) {
             return false;
         }
+        const RE::BSFixedString elem_cls(elem_raw_type == 1 ? "Form" : "");
         return vm->CreateArray2(static_cast<RE::BSScript::TypeInfo::RawType>(elem_raw_type),
-                                RE::BSFixedString(""), static_cast<std::uint32_t>(length),
-                                created) &&
+                                elem_cls, static_cast<std::uint32_t>(length), created) &&
                created != nullptr;
     });
     if (!ok || !created) {
@@ -2590,19 +2664,23 @@ bool G08ArraySetCallback(void *, std::int32_t array_handle, std::int32_t index,
 
 bool G08ArraySetStrCallback(void *, std::int32_t array_handle, std::int32_t index,
                             const char *str_ptr, std::size_t str_len) {
-    if (index < 0) {
-        return false;
-    }
 #if defined(SKYRIM_WASM_USE_COMMONLIB)
     const auto arr = ResolveArrayPtr(array_handle);
-    if (!arr || static_cast<std::uint32_t>(index) >= arr->size()) {
-        return false;
+    if (!arr || index < 0 || static_cast<std::uint32_t>(index) >= arr->size()) {
+        // Writing to a None array or out-of-bounds index in Papyrus is a no-op, not a fatal abort.
+        char log_buf[160]{};
+        std::snprintf(log_buf, sizeof(log_buf),
+                      "Skyrim-Wasm: array_set_str ignored handle=%d index=%d size=%zu.\n",
+                      array_handle, index, arr ? static_cast<std::size_t>(arr->size()) : 0ULL);
+        WriteLog(log_buf);
+        return true;
     }
     auto &elem = (*arr)[static_cast<std::uint32_t>(index)];
     elem.SetString(str_ptr != nullptr ? std::string_view(str_ptr, str_len) : std::string_view{});
     return true;
 #else
     (void)array_handle;
+    (void)index;
     (void)str_ptr;
     (void)str_len;
     return false;
@@ -2971,14 +3049,20 @@ bool G08PropSetCallback(void *, std::int32_t obj_handle, const char *prop_ptr, s
         return false;
     }
     RE::BSScript::Object *target = nullptr;
-    if (obj_handle == 0) {
+    if (obj_handle == -1) {
         target = const_cast<RE::BSScript::Object *>(
             static_cast<const RE::BSScript::Object *>(t_sync_self_obj));
-    } else {
+    } else if (obj_handle > 0) {
         target = ResolveObjectPtr(obj_handle).get();
     }
     if (target == nullptr) {
-        return false;
+        // Setting a property on None in Papyrus is a no-op, not a fatal abort.
+        char log_buf[160]{};
+        std::snprintf(log_buf, sizeof(log_buf),
+                      "Skyrim-Wasm: prop_set ignored on None obj_handle=%d prop=%.*s.\n",
+                      obj_handle, static_cast<int>(prop_len), prop_ptr);
+        WriteLog(log_buf);
+        return true;
     }
     const std::string prop_name(prop_ptr, prop_len);
     const std::uint32_t prop_hash = HashPropNameLower(prop_name.c_str());
@@ -3000,6 +3084,7 @@ bool G08PropSetCallback(void *, std::int32_t obj_handle, const char *prop_ptr, s
         }
     }
     const RE::BSFixedString prop_bs(prop_name.c_str());
+    (void)prop_bs;
     for (const auto *ti = target->GetTypeInfo(); ti != nullptr; ti = ti->GetParent()) {
         const auto count = ti->GetNumProperties();
         const auto *props = ti->GetPropertyIter();
@@ -3007,9 +3092,14 @@ bool G08PropSetCallback(void *, std::int32_t obj_handle, const char *prop_ptr, s
             continue;
         }
         for (std::uint32_t i = 0; i < count; ++i) {
-            if (props[i].name == prop_bs) {
+            if (HashPropNameLower(props[i].name.c_str()) == prop_hash) {
                 const std::int32_t auto_idx = static_cast<std::int32_t>(props[i].info.autoVarIndex);
                 if (auto_idx < 0) {
+                    char log_buf[192]{};
+                    std::snprintf(log_buf, sizeof(log_buf),
+                                  "Skyrim-Wasm: prop_set non-auto %s.%s (handle=%d).\n",
+                                  ti->GetName(), prop_name.c_str(), obj_handle);
+                    WriteLog(log_buf);
                     return false;
                 }
                 auto *var = reinterpret_cast<RE::BSScript::Variable *>(
@@ -3060,6 +3150,14 @@ bool G08PropSetCallback(void *, std::int32_t obj_handle, const char *prop_ptr, s
                 return false;
             }
         }
+    }
+    {
+        const auto *ti = target->GetTypeInfo();
+        char log_buf[192]{};
+        std::snprintf(log_buf, sizeof(log_buf),
+                      "Skyrim-Wasm: prop_set missing %s.%s (handle=%d).\n",
+                      ti != nullptr ? ti->GetName() : "<unknown>", prop_name.c_str(), obj_handle);
+        WriteLog(log_buf);
     }
     return false;
 #else
@@ -3564,6 +3662,13 @@ void DispatchResumableCall(const std::shared_ptr<ResumableExecContext> &rctx) {
                     (*cb_ptr)(*prop_var);
                     return;
                 }
+                {
+                    RE::BSScript::Variable prop_out;
+                    if (vm->GetPropertyValue(target, rctx->pending.fn_name.c_str(), prop_out)) {
+                        (*cb_ptr)(prop_out);
+                        return;
+                    }
+                }
                 const auto *ti = target->GetTypeInfo();
                 while (ti != nullptr) {
                     const auto pcount = ti->GetNumProperties();
@@ -3571,9 +3676,31 @@ void DispatchResumableCall(const std::shared_ptr<ResumableExecContext> &rctx) {
                     if (props != nullptr) {
                         for (std::uint32_t pi = 0; pi < pcount; ++pi) {
                             if (HashPropNameLower(props[pi].name.c_str()) == prop_hash) {
+                                const std::int32_t auto_idx =
+                                    static_cast<std::int32_t>(props[pi].info.autoVarIndex);
+                                if (auto_idx >= 0) {
+                                    const auto *var =
+                                        reinterpret_cast<const RE::BSScript::Variable *>(
+                                            reinterpret_cast<const std::byte *>(target.get()) +
+                                            0x30 +
+                                            static_cast<std::size_t>(auto_idx) *
+                                                sizeof(RE::BSScript::Variable));
+                                    (*cb_ptr)(*var);
+                                    return;
+                                }
                                 if (const auto *getter = props[pi].info.getFunction.get()) {
                                     dispatched = vm->DispatchMethodCall1(target, getter->GetName(),
                                                                          &fn_args, cb_ptr);
+                                    if (!dispatched) {
+                                        char log_buf[256]{};
+                                        std::snprintf(log_buf, sizeof(log_buf),
+                                                      "Skyrim-Wasm: prop_get dispatch failed "
+                                                      "%s.%s getter=%s native=%d.\n",
+                                                      ti->GetName(), rctx->pending.fn_name.c_str(),
+                                                      getter->GetName().c_str(),
+                                                      getter->GetIsNative() ? 1 : 0);
+                                        WriteLog(log_buf);
+                                    }
                                     goto prop_get_done;
                                 }
                             }
