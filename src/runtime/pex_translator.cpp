@@ -1558,8 +1558,8 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedInternal(const PackedFun
                 AppendUleb128(body, fn_idx);
                 return emit_call_dest(ins.operands[2], kRawTypeBool);
             }
-            if (EqualsIgnoreCase(method, "Start") && ins.call_argc == 0 &&
-                can_write_call_dest(ins.operands[2], kRawTypeBool)) {
+            if (native_filter == nullptr && EqualsIgnoreCase(method, "Start") &&
+                ins.call_argc == 0 && can_write_call_dest(ins.operands[2], kRawTypeBool)) {
                 const std::uint32_t fn_idx = require_import("host_start_quest", {0x7F}, 0x7F);
                 emit_receiver_form_id();
                 body.push_back(0x10);

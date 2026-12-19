@@ -14,6 +14,7 @@ inline constexpr std::string_view kOpenPapyrusAe110Sha256 =
 inline constexpr std::uintptr_t kScriptFunctionCallRva = 0x63b90;
 inline constexpr std::uintptr_t kScriptFunctionVtableCallSlotRva = 0x113110;
 inline constexpr std::uintptr_t kAttemptFunctionReturnRva = 0x797e0;
+inline constexpr std::uintptr_t kObjectUnlockFromStackRva = 0xcd2b0;
 inline constexpr std::uintptr_t kLoadGameRva = 0x7e180;
 inline constexpr std::uintptr_t kDropAllRunningDataRva = 0x7e520;
 inline constexpr std::uintptr_t kVmVtableLoadGameSlotRva = 0x113418;

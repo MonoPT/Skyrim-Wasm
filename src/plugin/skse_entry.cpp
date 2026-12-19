@@ -18,7 +18,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -53,12 +55,14 @@ using ScriptFunctionCallFn = std::uint32_t (*)(skyrim_wasm::ScriptFunctionView *
                                                void *vm, bool in_script_tasklet);
 using AttemptFunctionReturnFn = bool (*)(void *vm, StackSmartPtr *stack_ptr, bool frame_completed,
                                          bool in_script_tasklet);
+using ObjectUnlockFromStackFn = void (*)(void *object, void *stack);
 using LoadGameFn = bool (*)(void *vm, void *a2, void *a3, void *a4, void *a5);
 using DropAllRunningDataFn = void (*)(void *vm);
 using LookupFormByIdFn = void *(*)(std::uint32_t form_id);
 
 std::atomic<ScriptFunctionCallFn> g_original_call{nullptr};
 std::atomic<AttemptFunctionReturnFn> g_attempt_function_return{nullptr};
+std::atomic<ObjectUnlockFromStackFn> g_object_unlock_from_stack{nullptr};
 std::atomic<LoadGameFn> g_original_load_game{nullptr};
 std::atomic<DropAllRunningDataFn> g_original_drop_all{nullptr};
 std::atomic<LookupFormByIdFn> g_lookup_form_by_id{nullptr};
@@ -725,7 +729,10 @@ bool IsSyncNativeEligible(const RE::BSScript::IFunction *fn) {
         return false;
     }
     const auto *native_fn = static_cast<const RE::BSScript::NF_util::NativeFunctionBase *>(fn);
-    return !native_fn->GetIsLatent() && native_fn->HasStub();
+    // Only tasklet-safe natives may run synchronously on a VM tasklet thread; main-thread-only
+    // natives must suspend and dispatch via AddTask so VM::Freeze() (Save/Wait/Exit) never
+    // deadlocks.
+    return !native_fn->GetIsLatent() && native_fn->HasStub() && fn->CanBeCalledFromTasklets();
 }
 #endif
 
@@ -1084,7 +1091,7 @@ class BSSpinLockGuard {
         : lock_(reinterpret_cast<BSSpinLockView *>(static_cast<std::byte *>(vm) +
                                                    skyrim_wasm::kVmRunningStacksLockOffset)) {
         const LONG tid = static_cast<LONG>(GetCurrentThreadId());
-        if (lock_->owning_thread == tid) {
+        if (InterlockedCompareExchange(&lock_->owning_thread, tid, tid) == tid) {
             InterlockedIncrement(&lock_->lock_count);
             return;
         }
@@ -1095,15 +1102,17 @@ class BSSpinLockGuard {
                 Sleep(0);
             }
         }
-        lock_->owning_thread = tid;
         MemoryBarrier();
+        InterlockedExchange(&lock_->owning_thread, tid);
     }
 
     ~BSSpinLockGuard() {
-        if (InterlockedDecrement(&lock_->lock_count) == 0) {
-            lock_->owning_thread = 0;
+        // Clear owning_thread BEFORE releasing lock_count so a new owner cannot be clobbered.
+        if (InterlockedCompareExchange(&lock_->lock_count, 0, 0) == 1) {
+            InterlockedExchange(&lock_->owning_thread, 0);
             MemoryBarrier();
         }
+        InterlockedDecrement(&lock_->lock_count);
     }
 
     BSSpinLockGuard(const BSSpinLockGuard &) = delete;
@@ -1236,6 +1245,44 @@ const SkyrimWasmApiV1 g_skyrim_wasm_api_v1{kSkyrimWasmApiVersion, sizeof(SkyrimW
                                            &ApiRegisterGuest, &ApiUnregisterGuest,
                                            &ApiRegisteredGuestCount};
 
+void EnterWaitingOnLatent(void *vm_raw, skyrim_wasm::StackView *stack) {
+    if (vm_raw == nullptr || stack == nullptr) {
+        return;
+    }
+    BSSpinLockGuard vm_lock(vm_raw);
+    stack->state = 2; // Stack::State::kWaitingOnLatentFunction
+#if defined(SKYRIM_WASM_USE_COMMONLIB)
+    auto *re_vm = static_cast<RE::BSScript::Internal::VirtualMachine *>(vm_raw);
+    auto *re_stack = reinterpret_cast<RE::BSScript::Stack *>(stack);
+    RE::BSTSmartPointer<RE::BSScript::Stack> stack_ptr(re_stack);
+    re_vm->waitingLatentReturns.erase(stack->stack_id);
+    re_vm->waitingLatentReturns.emplace(stack->stack_id, stack_ptr);
+    if (const auto unlock_fn = g_object_unlock_from_stack.load(std::memory_order_acquire)) {
+        if (re_stack->top != nullptr && re_stack->top->self.IsObject()) {
+#pragma push_macro("GetObject")
+#undef GetObject
+            if (const auto obj = re_stack->top->self.GetObject()) {
+#pragma pop_macro("GetObject")
+                unlock_fn(obj.get(), re_stack);
+            }
+        }
+    }
+#endif
+}
+
+void LeaveWaitingOnLatentLocked(void *vm_raw, std::uint32_t stack_id) {
+#if defined(SKYRIM_WASM_USE_COMMONLIB)
+    if (vm_raw == nullptr) {
+        return;
+    }
+    auto *re_vm = static_cast<RE::BSScript::Internal::VirtualMachine *>(vm_raw);
+    re_vm->waitingLatentReturns.erase(stack_id);
+#else
+    (void)vm_raw;
+    (void)stack_id;
+#endif
+}
+
 struct G04InvocationContext {
     std::shared_ptr<const skyrim_wasm::runtime::PreparedGuest> owned_guest;
     const skyrim_wasm::runtime::PreparedGuest *guest{nullptr};
@@ -1273,6 +1320,7 @@ void AbortAsyncContext(G04InvocationContext &ctx, const char *reason) {
     if (!ctx.vm_completed.exchange(true, std::memory_order_acq_rel) && attempt_return != nullptr &&
         ctx.vm != nullptr && ctx.stack != nullptr) {
         BSSpinLockGuard vm_lock(ctx.vm);
+        LeaveWaitingOnLatentLocked(ctx.vm, ctx.stack_id);
         ctx.stack->state = 0;
         StackSmartPtr smart{ctx.stack};
         attempt_return(ctx.vm, &smart, false, false);
@@ -1302,28 +1350,35 @@ void CancelAllInFlightAsync() {
     g_async_cv.wait(lock, [] { return g_active_async.empty(); });
 }
 
+struct G04NativeReadState {
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool done{false};
+    std::int32_t value{0};
+    bool ok{false};
+};
+
 class G04NativeReadTask final : public SKSETaskInterface::TaskDelegate {
   public:
-    G04NativeReadTask(std::uint64_t epoch, std::mutex &mtx, std::condition_variable &cv, bool &done,
-                      std::int32_t &value, bool &ok)
-        : epoch_(epoch), mtx_(mtx), cv_(cv), done_(done), value_(value), ok_(ok) {
+    G04NativeReadTask(std::uint64_t epoch, std::shared_ptr<G04NativeReadState> state)
+        : epoch_(epoch), state_(std::move(state)) {
     }
 
     void Run() override {
         const DWORD tid = GetCurrentThreadId();
         const bool epoch_ok = (epoch_ == g_world_epoch.load(std::memory_order_acquire));
         {
-            std::lock_guard<std::mutex> lock(mtx_);
-            ok_ = epoch_ok;
-            value_ = 100;
-            done_ = true;
+            std::lock_guard<std::mutex> lock(state_->mtx);
+            state_->ok = epoch_ok;
+            state_->value = 100;
+            state_->done = true;
         }
         char msg[160]{};
         std::snprintf(msg, sizeof(msg),
                       "Skyrim-Wasm: G04 native_read on SKSE task thread=%lu (ok=%d).\n",
-                      static_cast<unsigned long>(tid), ok_ ? 1 : 0);
+                      static_cast<unsigned long>(tid), epoch_ok ? 1 : 0);
         WriteLog(msg);
-        cv_.notify_one();
+        state_->cv.notify_one();
     }
 
     void Dispose() override {
@@ -1332,11 +1387,7 @@ class G04NativeReadTask final : public SKSETaskInterface::TaskDelegate {
 
   private:
     std::uint64_t epoch_;
-    std::mutex &mtx_;
-    std::condition_variable &cv_;
-    bool &done_;
-    std::int32_t &value_;
-    bool &ok_;
+    std::shared_ptr<G04NativeReadState> state_;
 };
 
 bool G04NativeReadCallback(void *user_data, std::int32_t *out_value) {
@@ -1349,23 +1400,18 @@ bool G04NativeReadCallback(void *user_data, std::int32_t *out_value) {
         return false;
     }
 
-    std::mutex mtx;
-    std::condition_variable cv;
-    bool done = false;
-    std::int32_t value = 0;
-    bool ok = false;
+    auto state = std::make_shared<G04NativeReadState>();
+    g_task_interface->AddTask(new G04NativeReadTask(ctx->epoch, state));
 
-    g_task_interface->AddTask(new G04NativeReadTask(ctx->epoch, mtx, cv, done, value, ok));
-
-    std::unique_lock<std::mutex> lock(mtx);
-    while (!done) {
+    std::unique_lock<std::mutex> lock(state->mtx);
+    while (!state->done) {
         if (ctx->epoch != g_world_epoch.load(std::memory_order_acquire)) {
             return false;
         }
-        cv.wait_for(lock, std::chrono::milliseconds(10));
+        state->cv.wait_for(lock, std::chrono::milliseconds(10));
     }
-    *out_value = value;
-    return ok;
+    *out_value = state->value;
+    return state->ok;
 }
 
 bool G04WaitMsCallback(void *user_data, std::int32_t ms) {
@@ -1393,22 +1439,38 @@ void G04LogCallback(void *, const char *msg, std::size_t len) {
     WriteLog(line.c_str());
 }
 
+struct MainThreadTaskState {
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool done{false};
+    bool ok{false};
+    bool running{false};
+    bool cancelled{false};
+};
+
 template <typename Fn> class MainThreadLambdaTask final : public SKSETaskInterface::TaskDelegate {
   public:
-    MainThreadLambdaTask(std::uint64_t epoch, std::mutex &mtx, std::condition_variable &cv,
-                         bool &done, bool &ok, Fn fn)
-        : epoch_(epoch), mtx_(mtx), cv_(cv), done_(done), ok_(ok), fn_(std::move(fn)) {
+    MainThreadLambdaTask(std::uint64_t epoch, std::shared_ptr<MainThreadTaskState> state, Fn fn)
+        : epoch_(epoch), state_(std::move(state)), fn_(std::move(fn)) {
     }
 
     void Run() override {
-        const bool epoch_ok = (epoch_ == g_world_epoch.load(std::memory_order_acquire));
-        const bool ok = epoch_ok && fn_();
         {
-            std::lock_guard<std::mutex> lock(mtx_);
-            ok_ = ok;
-            done_ = true;
+            std::lock_guard<std::mutex> lock(state_->mtx);
+            if (state_->cancelled || epoch_ != g_world_epoch.load(std::memory_order_acquire)) {
+                state_->done = true;
+                state_->cv.notify_one();
+                return;
+            }
+            state_->running = true;
         }
-        cv_.notify_one();
+        const bool ok = fn_();
+        {
+            std::lock_guard<std::mutex> lock(state_->mtx);
+            state_->ok = ok;
+            state_->done = true;
+        }
+        state_->cv.notify_one();
     }
 
     void Dispose() override {
@@ -1417,10 +1479,7 @@ template <typename Fn> class MainThreadLambdaTask final : public SKSETaskInterfa
 
   private:
     std::uint64_t epoch_;
-    std::mutex &mtx_;
-    std::condition_variable &cv_;
-    bool &done_;
-    bool &ok_;
+    std::shared_ptr<MainThreadTaskState> state_;
     Fn fn_;
 };
 
@@ -1488,21 +1547,37 @@ template <typename Fn> bool RunMainThreadTask(const G04InvocationContext *ctx, F
     if (g_task_interface == nullptr || g_task_interface->AddTask == nullptr) {
         return false;
     }
-    std::mutex mtx;
-    std::condition_variable cv;
-    bool done = false;
-    bool ok = false;
+    auto state = std::make_shared<MainThreadTaskState>();
     using TaskType = MainThreadLambdaTask<std::decay_t<Fn>>;
-    g_task_interface->AddTask(new TaskType(ctx->epoch, mtx, cv, done, ok, std::forward<Fn>(fn)));
+    g_task_interface->AddTask(new TaskType(ctx->epoch, state, std::forward<Fn>(fn)));
 
-    std::unique_lock<std::mutex> lock(mtx);
-    while (!done) {
-        if (ctx->epoch != g_world_epoch.load(std::memory_order_acquire)) {
+    const auto wait_start = std::chrono::steady_clock::now();
+    bool logged_slow = false;
+    std::unique_lock<std::mutex> lock(state->mtx);
+    while (!state->done) {
+        if (!state->running && ctx->epoch != g_world_epoch.load(std::memory_order_acquire)) {
+            state->cancelled = true;
             return false;
         }
-        cv.wait_for(lock, std::chrono::milliseconds(10));
+        state->cv.wait_for(lock, std::chrono::milliseconds(10));
+        if (!state->done && !logged_slow) {
+            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::steady_clock::now() - wait_start)
+                                        .count();
+            if (elapsed_ms >= 50) {
+                char msg[160]{};
+                std::snprintf(msg, sizeof(msg),
+                              "Skyrim-Wasm: RunMainThreadTask waiting %lldms on thread=%lu "
+                              "(main=%lu).\n",
+                              static_cast<long long>(elapsed_ms),
+                              static_cast<unsigned long>(GetCurrentThreadId()),
+                              static_cast<unsigned long>(g_main_thread_id));
+                WriteLog(msg);
+                logged_slow = true;
+            }
+        }
     }
-    return ok;
+    return state->ok;
 }
 
 template <typename Fn> bool RunDirectTask(const G04InvocationContext *ctx, Fn &&fn) {
@@ -1560,7 +1635,7 @@ bool G04GetActorValueCallback(void *user_data, std::uint32_t form_id, std::uint3
         return false;
     }
     float val = 0.0f;
-    const bool ok = RunMainThreadTask(ctx, [form_id, av_index, &val]() -> bool {
+    const bool ok = RunDirectTask(ctx, [form_id, av_index, &val]() -> bool {
 #if defined(SKYRIM_WASM_USE_COMMONLIB)
         if (auto *actor = RE::TESForm::LookupByID<RE::Actor>(form_id)) {
             if (auto *avo = actor->AsActorValueOwner()) {
@@ -1589,7 +1664,7 @@ bool G04GetRefPosZCallback(void *user_data, std::uint32_t form_id, float *out_va
         return false;
     }
     float val = 0.0f;
-    const bool ok = RunMainThreadTask(ctx, [form_id, &val]() -> bool {
+    const bool ok = RunDirectTask(ctx, [form_id, &val]() -> bool {
 #if defined(SKYRIM_WASM_USE_COMMONLIB)
         if (auto *ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(form_id)) {
             val = ref->GetPositionZ();
@@ -1754,7 +1829,7 @@ bool G08IsActorOnMountCallback(void *user_data, std::uint32_t form_id, bool *out
         return false;
     }
     bool on_mount = false;
-    const bool ok = RunMainThreadTask(ctx, [form_id, &on_mount]() -> bool {
+    const bool ok = RunDirectTask(ctx, [form_id, &on_mount]() -> bool {
 #if defined(SKYRIM_WASM_USE_COMMONLIB)
         if (auto *actor = RE::TESForm::LookupByID<RE::Actor>(form_id)) {
             on_mount = actor->IsOnMount();
@@ -2347,48 +2422,16 @@ bool InvokeNativeFunctionSync(const G04InvocationContext *ctx, const void *self_
         RE::BSTSmartPointer<RE::BSScript::ObjectTypeInfo> type_info;
         RE::BSScript::Variable base_val;
         RE::BSTSmartPointer<RE::BSScript::IFunction> fn;
-        if (resolve_target(vm, type_info, base_val, fn, false) && fn->CanBeCalledFromTasklets()) {
+        if (resolve_target(vm, type_info, base_val, fn, false)) {
             if (type_info) {
                 resolved_type_name = type_info->GetName();
             }
             ok = RunDirectTask(
                 ctx, [&]() -> bool { return dispatch_target(vm, type_info, base_val, fn); });
-            *out_raw_bits = result_bits;
-            if (!ok) {
-                char log_buf[256]{};
-                std::snprintf(log_buf, sizeof(log_buf),
-                              "Skyrim-Wasm: native_sync failed (%s.%s, static=%d, rk=%d, mem=%u, "
-                              "args=%zu, reason=%s).\n",
-                              resolved_type_name.empty() ? class_str.c_str()
-                                                         : resolved_type_name.c_str(),
-                              fn_str.c_str(), is_static ? 1 : 0, receiver_kind, member_index,
-                              copied_args.size(), fail_reason);
-                WriteLog(log_buf);
-            }
-            return ok;
-        }
-        if (receiver_was_none) {
-            *out_raw_bits = 0;
-            return true;
-        }
-    }
-
-    ok = RunMainThreadTask(ctx, [&]() -> bool {
-        auto *vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
-        RE::BSTSmartPointer<RE::BSScript::ObjectTypeInfo> type_info;
-        RE::BSScript::Variable base_val;
-        RE::BSTSmartPointer<RE::BSScript::IFunction> fn;
-        if (!resolve_target(vm, type_info, base_val, fn, true)) {
-            if (type_info) {
-                resolved_type_name = type_info->GetName();
-            }
-            return false;
-        }
-        if (type_info) {
+        } else if (type_info) {
             resolved_type_name = type_info->GetName();
         }
-        return dispatch_target(vm, type_info, base_val, fn);
-    });
+    }
     if (receiver_was_none) {
         *out_raw_bits = 0;
         return true;
@@ -2486,7 +2529,7 @@ bool G08ArrayCreateCallback(void *user_data, std::uint32_t elem_raw_type, std::i
     *out_handle = 0;
 #if defined(SKYRIM_WASM_USE_COMMONLIB)
     RE::BSTSmartPointer<RE::BSScript::Array> created;
-    const bool ok = RunMainThreadTask(ctx, [&]() -> bool {
+    const bool ok = RunDirectTask(ctx, [&]() -> bool {
         auto *vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
         if (vm == nullptr) {
             return false;
@@ -3252,6 +3295,7 @@ struct ResumableExecContext {
     std::vector<std::uint8_t> memory_snapshot;
     std::vector<skyrim_wasm::runtime::PreparedGuest::ScalarValue> initial_args;
 #if defined(SKYRIM_WASM_USE_COMMONLIB)
+    RE::BSTSmartPointer<RE::BSScript::Stack> stack_ref;
     RE::BSTSmartPointer<RE::BSScript::Object> self_obj;
     std::vector<RE::BSTSmartPointer<RE::BSScript::Array>> arrays;
     std::vector<RE::BSTSmartPointer<RE::BSScript::Object>> objects;
@@ -3304,6 +3348,7 @@ void FinishResumableStack(ResumableExecContext &rctx,
         return;
     }
     BSSpinLockGuard vm_lock(rctx.vm);
+    LeaveWaitingOnLatentLocked(rctx.vm, rctx.stack_id);
     rctx.stack->state = 0;
     if (rctx.return_kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::None) {
         rctx.stack->return_value.raw_type = 0;
@@ -3353,6 +3398,7 @@ void AbortResumableStack(ResumableExecContext &rctx, const char *reason) {
         return;
     }
     BSSpinLockGuard vm_lock(rctx.vm);
+    LeaveWaitingOnLatentLocked(rctx.vm, rctx.stack_id);
     rctx.stack->state = 0;
     rctx.stack->return_value.raw_type = 0;
     rctx.stack->return_value.raw_value = 0;
@@ -3377,6 +3423,39 @@ class ResumableFunctionArgs final : public RE::BSScript::IFunctionArguments {
   private:
     std::vector<RE::BSScript::Variable> vars_;
 };
+
+void EnqueueResumableWork(std::function<void()> job) {
+    struct WorkerState {
+        std::mutex mtx;
+        std::condition_variable cv;
+        std::deque<std::function<void()>> queue;
+        bool started{false};
+    };
+
+    static auto *state = new WorkerState();
+    {
+        std::lock_guard<std::mutex> lock(state->mtx);
+        if (!state->started) {
+            state->started = true;
+            std::thread([]() {
+                for (;;) {
+                    std::function<void()> task;
+                    {
+                        std::unique_lock<std::mutex> lk(state->mtx);
+                        state->cv.wait(lk, [] { return !state->queue.empty(); });
+                        task = std::move(state->queue.front());
+                        state->queue.pop_front();
+                    }
+                    if (task) {
+                        task();
+                    }
+                }
+            }).detach();
+        }
+        state->queue.push_back(std::move(job));
+    }
+    state->cv.notify_one();
+}
 
 void DispatchResumableCall(const std::shared_ptr<ResumableExecContext> &rctx);
 
@@ -3483,7 +3562,7 @@ class ResumableCallbackFunctor final : public RE::BSScript::IStackCallbackFuncto
         }
 
         const std::int32_t dst_local = rctx->pending.dst_local;
-        std::thread([rctx, dst_local, sv = std::move(sv)]() mutable {
+        EnqueueResumableWork([rctx, dst_local, sv = std::move(sv)]() mutable {
             if (rctx->epoch != g_world_epoch.load(std::memory_order_acquire)) {
                 return;
             }
@@ -3500,7 +3579,7 @@ class ResumableCallbackFunctor final : public RE::BSScript::IStackCallbackFuncto
             } catch (const std::exception &err) {
                 AbortResumableStack(*rctx, err.what());
             }
-        }).detach();
+        });
     }
 
     bool CanSave() const override {
@@ -4003,7 +4082,7 @@ std::uint32_t HookedScriptFunctionCall(skyrim_wasm::ScriptFunctionView *self,
             ctx->stack_id = stack->stack_id;
             ctx->arg0 = static_cast<std::int32_t>(frame_vars[0].raw_value);
             ctx->epoch = g_world_epoch.load(std::memory_order_acquire);
-            stack->state = 2; // kWaitingOnLatent for Freeze quiescence (Part 2).
+            EnterWaitingOnLatent(vm, stack);
             RegisterActiveAsync(ctx);
 
             char msg[256]{};
@@ -4106,7 +4185,7 @@ std::uint32_t HookedScriptFunctionCall(skyrim_wasm::ScriptFunctionView *self,
                     ctx->stack_id = stack->stack_id;
                     ctx->arg0 = static_cast<std::int32_t>(s1.value.raw_bits);
                     ctx->epoch = g_world_epoch.load(std::memory_order_acquire);
-                    stack->state = 2;
+                    EnterWaitingOnLatent(vm, stack);
                     RegisterActiveAsync(ctx);
 
                     char msg[256]{};
@@ -4148,6 +4227,7 @@ std::uint32_t HookedScriptFunctionCall(skyrim_wasm::ScriptFunctionView *self,
                             if (attempt_return != nullptr &&
                                 !ctx->vm_completed.exchange(true, std::memory_order_acq_rel)) {
                                 BSSpinLockGuard vm_lock(ctx->vm);
+                                LeaveWaitingOnLatentLocked(ctx->vm, ctx->stack_id);
                                 ctx->stack->state = 0;
                                 ctx->stack->return_value.raw_type = ret_type;
                                 ctx->stack->return_value.raw_value =
@@ -4185,6 +4265,7 @@ std::uint32_t HookedScriptFunctionCall(skyrim_wasm::ScriptFunctionView *self,
                     rctx->fn_name = self->name != nullptr ? self->name : "?";
                     rctx->vm = vm;
                     rctx->stack = stack;
+                    rctx->stack_ref.reset(reinterpret_cast<RE::BSScript::Stack *>(stack));
                     rctx->stack_id = stack->stack_id;
                     rctx->return_type = self->return_type;
                     rctx->return_kind = return_kind;
@@ -4294,7 +4375,7 @@ std::uint32_t HookedScriptFunctionCall(skyrim_wasm::ScriptFunctionView *self,
                     if (!rctx->pending.active) {
                         return skyrim_wasm::kCallResultFailedAbort;
                     }
-                    stack->state = 2;
+                    EnterWaitingOnLatent(vm, stack);
                     DispatchResumableCall(rctx);
                     return skyrim_wasm::kCallResultInProgress;
                 } catch (const std::exception &err) {
@@ -4564,6 +4645,9 @@ void OnSkseMessage(SKSEMessagingInterface::Message *message) {
 
     g_attempt_function_return.store(
         reinterpret_cast<AttemptFunctionReturnFn>(base + skyrim_wasm::kAttemptFunctionReturnRva),
+        std::memory_order_release);
+    g_object_unlock_from_stack.store(
+        reinterpret_cast<ObjectUnlockFromStackFn>(base + skyrim_wasm::kObjectUnlockFromStackRva),
         std::memory_order_release);
 
     auto *load_slot =
