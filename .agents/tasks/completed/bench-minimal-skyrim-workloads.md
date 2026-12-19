@@ -20,21 +20,17 @@
 - [x] Record baseline and scope
 - [x] Inspect existing minimal test mod / Papyrus compiler setup (`PapyrusCompiler.exe` with `COMPLUS_Version=v4.0.30319`, stubs from `build/g09-bench/stubs`)
 - [x] Write benchmark script (`build/bench-workloads/BenchWorkloads.psc` + `PhaseEBaselineQuest.psc`)
-- [x] Compile `.pex` (0 errors, 0 warnings) and stage in `Data\Scripts\`
-- [ ] Run in Skyrim (WASM ON and OpenPapyrus baseline) and record results under `docs/benchmarks/`
+- [x] Compile `.pex` (0 errors, 0 warnings) and stage in `C:\Modding\MO2\mods\Skyrim WASM\Scripts\`
+- [x] Run in Skyrim (WASM ON and OpenPapyrus baseline) and record results under `docs/benchmarks/`
 
 ## Decisions and handoff
 
 - User chose option 1 on 2026-12-18 (with option 2 queued as pending).
-- Compiled and staged `BenchWorkloads.pex` (2,257 bytes) and `PhaseEBaselineQuest.pex` (3,633 bytes) into `C:\Program Files (x86)\Steam\steamapps\common\Skyrim Special Edition\Data\Scripts\`.
-- Workloads (50 calls each after warmup):
-  1. `MathLoop(10000)` — pure integer arithmetic loop
-  2. `ArrayFillSum(20)` — allocates `Int[100]`, fills and sums 20 times
-  3. `StringConcatLoop(200)` — string concat loop (reset every 32 chars)
-  4. `PropReadWriteLoop(Self, 1000)` — reads/writes `BenchCounter` auto-property on `self`
-  5. `NativeCallLoop(100)` — calls `Utility.GetCurrentRealTime()` 100 times
-- Next action: User runs the minimal Skyrim profile with `Skyrim WASM` enabled (and then disabled for the OpenPapyrus baseline); check `Papyrus.0.log` (`[Bench]`) and `skyrimwasm.log` (`G09`).
+- Updated 2026-12-19: Moved all 5 benchmark loops directly into `PhaseEBaselineQuest.OnInit()` so each workload enters at `frames=2, tasklet=1, has_caller=1` and runs through `G08` WASM (verified in `skyrimwasm.log`).
+- Captured WASM ON (`bEnabled=1`) and OpenPapyrus baseline (`bEnabled=0` via `Skyrim-Wasm.ini`), removed temporary `Skyrim-Wasm.ini`, and recorded results in `docs/benchmarks/minimal-workloads-2026-12-19.md`.
 
 ## Completion
 
-- Pending
+- Completed: 2026-12-19
+- Checks: `Papyrus.0.log` (`[Bench]`) + `skyrimwasm.log` (`G08` + `G09` histograms) for both `bEnabled=1` and `bEnabled=0`.
+- Follow-up: Standalone offline benchmark remains queued in `.agents/tasks/pending/bench-standalone-workloads.md`.
