@@ -1,0 +1,25 @@
+set(sources ${sources}
+	src/PCH.cpp
+	src/engine/BSScript/Internal/CodeTasklet.cpp
+	src/engine/BSScript/Internal/NativeFunctionStub.cpp
+	src/engine/BSScript/Internal/RawFuncCallQuery.cpp
+	src/engine/BSScript/Internal/ScriptFunction.cpp
+	src/engine/BSScript/Internal/VirtualMachine.cpp
+	src/engine/BSScript/LinkerProcessor.cpp
+	src/engine/BSScript/Util.cpp
+	src/engine/Compatibility/CompatibilityHelper.cpp
+	src/engine/Stack/Memory/SlabMemoryPagePolicy.cpp
+	src/engine/Stack/Suspension/SuspendedStackManager.cpp
+	src/engine/Tasklet/TaskletManager.cpp
+	src/engine/VRPlayroom.cpp
+	src/hook/hooks.cpp
+	src/main.cpp
+	src/reference/BSScript/Internal/CodeTasklet.cpp
+	src/reference/BSScript/Internal/NativeFunctionStub.cpp
+	src/reference/BSScript/Internal/RawFuncCallQuery.cpp
+	src/reference/BSScript/Internal/ScriptFunction.cpp
+	src/reference/BSScript/Internal/VirtualMachine.cpp
+	src/reference/BSScript/LinkerProcessor.cpp
+	src/reference/BSScript/Util.cpp
+	src/script/native/Papyrus.cpp
+)

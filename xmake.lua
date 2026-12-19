@@ -67,6 +67,12 @@ target("selection-tests")
     add_files("tests/selection.cpp")
     add_tests("selector")
 
+target("concurrency-tests")
+    set_kind("binary")
+    set_targetdir("build/bin")
+    add_files("tests/concurrency.cpp")
+    add_tests("concurrency")
+
 if is_plat("windows") then
     target("skyrim-wasm-plugin")
         set_kind("shared")

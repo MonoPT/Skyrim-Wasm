@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "address_library.h"
+#include "concurrency_primitives.h"
 #include "durable_store.h"
 #include "guest_call.h"
 #include "openpapyrus_abi.h"
@@ -54,8 +55,9 @@ using ScriptFunctionCallFn = std::uint32_t (*)(skyrim_wasm::ScriptFunctionView *
                                                StackSmartPtr *stack_ptr, void *error_logger,
                                                void *vm, bool in_script_tasklet);
 using AttemptFunctionReturnFn = bool (*)(void *vm, StackSmartPtr *stack_ptr, bool frame_completed,
-                                         bool in_script_tasklet);
+                                         bool in_script_tasklet, bool wake_waiters);
 using ObjectUnlockFromStackFn = void (*)(void *object, void *stack);
+using LatentWaitFn = void(APIENTRY *)(void *vm, std::uint32_t stack_id);
 using LoadGameFn = bool (*)(void *vm, void *a2, void *a3, void *a4, void *a5);
 using DropAllRunningDataFn = void (*)(void *vm);
 using LookupFormByIdFn = void *(*)(std::uint32_t form_id);
@@ -63,6 +65,8 @@ using LookupFormByIdFn = void *(*)(std::uint32_t form_id);
 std::atomic<ScriptFunctionCallFn> g_original_call{nullptr};
 std::atomic<AttemptFunctionReturnFn> g_attempt_function_return{nullptr};
 std::atomic<ObjectUnlockFromStackFn> g_object_unlock_from_stack{nullptr};
+std::atomic<LatentWaitFn> g_set_waiting_for_latent{nullptr};
+std::atomic<LatentWaitFn> g_leave_waiting_for_latent{nullptr};
 std::atomic<LoadGameFn> g_original_load_game{nullptr};
 std::atomic<DropAllRunningDataFn> g_original_drop_all{nullptr};
 std::atomic<LookupFormByIdFn> g_lookup_form_by_id{nullptr};
@@ -1080,46 +1084,16 @@ TranslatedEntry GetOrTranslateEntry(const skyrim_wasm::ScriptFunctionView *self)
     return result;
 }
 
-struct BSSpinLockView {
-    volatile LONG owning_thread;
-    volatile LONG lock_count;
-};
-
 class BSSpinLockGuard {
   public:
     explicit BSSpinLockGuard(void *vm)
-        : lock_(reinterpret_cast<BSSpinLockView *>(static_cast<std::byte *>(vm) +
-                                                   skyrim_wasm::kVmRunningStacksLockOffset)) {
-        const LONG tid = static_cast<LONG>(GetCurrentThreadId());
-        if (InterlockedCompareExchange(&lock_->owning_thread, tid, tid) == tid) {
-            InterlockedIncrement(&lock_->lock_count);
-            return;
-        }
-        std::uint32_t spins = 0;
-        while (InterlockedCompareExchange(&lock_->lock_count, 1, 0) != 0) {
-            YieldProcessor();
-            if (++spins >= 10000) {
-                Sleep(0);
-            }
-        }
-        MemoryBarrier();
-        InterlockedExchange(&lock_->owning_thread, tid);
+        : guard_(reinterpret_cast<skyrim_wasm::ReentrantSpinLockView *>(
+                     static_cast<std::byte *>(vm) + skyrim_wasm::kVmRunningStacksLockOffset),
+                 static_cast<std::int32_t>(GetCurrentThreadId())) {
     }
-
-    ~BSSpinLockGuard() {
-        // Clear owning_thread BEFORE releasing lock_count so a new owner cannot be clobbered.
-        if (InterlockedCompareExchange(&lock_->lock_count, 0, 0) == 1) {
-            InterlockedExchange(&lock_->owning_thread, 0);
-            MemoryBarrier();
-        }
-        InterlockedDecrement(&lock_->lock_count);
-    }
-
-    BSSpinLockGuard(const BSSpinLockGuard &) = delete;
-    BSSpinLockGuard &operator=(const BSSpinLockGuard &) = delete;
 
   private:
-    BSSpinLockView *lock_;
+    skyrim_wasm::ReentrantSpinLockGuard guard_;
 };
 
 bool HookedLoadGame(void *vm, void *a2, void *a3, void *a4, void *a5) {
@@ -1249,38 +1223,24 @@ void EnterWaitingOnLatent(void *vm_raw, skyrim_wasm::StackView *stack) {
     if (vm_raw == nullptr || stack == nullptr) {
         return;
     }
-    BSSpinLockGuard vm_lock(vm_raw);
-    stack->state = 2; // Stack::State::kWaitingOnLatentFunction
-#if defined(SKYRIM_WASM_USE_COMMONLIB)
-    auto *re_vm = static_cast<RE::BSScript::Internal::VirtualMachine *>(vm_raw);
-    auto *re_stack = reinterpret_cast<RE::BSScript::Stack *>(stack);
-    RE::BSTSmartPointer<RE::BSScript::Stack> stack_ptr(re_stack);
-    re_vm->waitingLatentReturns.erase(stack->stack_id);
-    re_vm->waitingLatentReturns.emplace(stack->stack_id, stack_ptr);
-    if (const auto unlock_fn = g_object_unlock_from_stack.load(std::memory_order_acquire)) {
-        if (re_stack->top != nullptr && re_stack->top->self.IsObject()) {
-#pragma push_macro("GetObject")
-#undef GetObject
-            if (const auto obj = re_stack->top->self.GetObject()) {
-#pragma pop_macro("GetObject")
-                unlock_fn(obj.get(), re_stack);
-            }
-        }
+    if (const auto set_fn = g_set_waiting_for_latent.load(std::memory_order_acquire)) {
+        // OpenPapyrus's own SetWaitingForLatent locks runningStacksLock, inserts into
+        // waitingLatentReturns using OpenPapyrus's allocator, and unlocks top->self.
+        set_fn(vm_raw, stack->stack_id);
+        return;
     }
-#endif
+    BSSpinLockGuard vm_lock(vm_raw);
+    stack->state = 2;
 }
 
 void LeaveWaitingOnLatentLocked(void *vm_raw, std::uint32_t stack_id) {
-#if defined(SKYRIM_WASM_USE_COMMONLIB)
     if (vm_raw == nullptr) {
         return;
     }
-    auto *re_vm = static_cast<RE::BSScript::Internal::VirtualMachine *>(vm_raw);
-    re_vm->waitingLatentReturns.erase(stack_id);
-#else
-    (void)vm_raw;
-    (void)stack_id;
-#endif
+    if (const auto leave_fn = g_leave_waiting_for_latent.load(std::memory_order_acquire)) {
+        // Safe to call while holding BSSpinLockGuard (runningStacksLock is reentrant).
+        leave_fn(vm_raw, stack_id);
+    }
 }
 
 struct G04InvocationContext {
@@ -1323,7 +1283,7 @@ void AbortAsyncContext(G04InvocationContext &ctx, const char *reason) {
         LeaveWaitingOnLatentLocked(ctx.vm, ctx.stack_id);
         ctx.stack->state = 0;
         StackSmartPtr smart{ctx.stack};
-        attempt_return(ctx.vm, &smart, false, false);
+        attempt_return(ctx.vm, &smart, false, false, true);
 
         char msg[256]{};
         std::snprintf(msg, sizeof(msg),
@@ -1439,38 +1399,16 @@ void G04LogCallback(void *, const char *msg, std::size_t len) {
     WriteLog(line.c_str());
 }
 
-struct MainThreadTaskState {
-    std::mutex mtx;
-    std::condition_variable cv;
-    bool done{false};
-    bool ok{false};
-    bool running{false};
-    bool cancelled{false};
-};
-
 template <typename Fn> class MainThreadLambdaTask final : public SKSETaskInterface::TaskDelegate {
   public:
-    MainThreadLambdaTask(std::uint64_t epoch, std::shared_ptr<MainThreadTaskState> state, Fn fn)
+    MainThreadLambdaTask(std::uint64_t epoch,
+                         std::shared_ptr<skyrim_wasm::MainThreadTaskState> state, Fn fn)
         : epoch_(epoch), state_(std::move(state)), fn_(std::move(fn)) {
     }
 
     void Run() override {
-        {
-            std::lock_guard<std::mutex> lock(state_->mtx);
-            if (state_->cancelled || epoch_ != g_world_epoch.load(std::memory_order_acquire)) {
-                state_->done = true;
-                state_->cv.notify_one();
-                return;
-            }
-            state_->running = true;
-        }
-        const bool ok = fn_();
-        {
-            std::lock_guard<std::mutex> lock(state_->mtx);
-            state_->ok = ok;
-            state_->done = true;
-        }
-        state_->cv.notify_one();
+        skyrim_wasm::ExecuteMainThreadTaskState(
+            epoch_, state_, fn_, []() { return g_world_epoch.load(std::memory_order_acquire); });
     }
 
     void Dispose() override {
@@ -1479,7 +1417,7 @@ template <typename Fn> class MainThreadLambdaTask final : public SKSETaskInterfa
 
   private:
     std::uint64_t epoch_;
-    std::shared_ptr<MainThreadTaskState> state_;
+    std::shared_ptr<skyrim_wasm::MainThreadTaskState> state_;
     Fn fn_;
 };
 
@@ -1547,37 +1485,22 @@ template <typename Fn> bool RunMainThreadTask(const G04InvocationContext *ctx, F
     if (g_task_interface == nullptr || g_task_interface->AddTask == nullptr) {
         return false;
     }
-    auto state = std::make_shared<MainThreadTaskState>();
+    auto state = std::make_shared<skyrim_wasm::MainThreadTaskState>();
     using TaskType = MainThreadLambdaTask<std::decay_t<Fn>>;
     g_task_interface->AddTask(new TaskType(ctx->epoch, state, std::forward<Fn>(fn)));
 
-    const auto wait_start = std::chrono::steady_clock::now();
-    bool logged_slow = false;
-    std::unique_lock<std::mutex> lock(state->mtx);
-    while (!state->done) {
-        if (!state->running && ctx->epoch != g_world_epoch.load(std::memory_order_acquire)) {
-            state->cancelled = true;
-            return false;
-        }
-        state->cv.wait_for(lock, std::chrono::milliseconds(10));
-        if (!state->done && !logged_slow) {
-            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                        std::chrono::steady_clock::now() - wait_start)
-                                        .count();
-            if (elapsed_ms >= 50) {
-                char msg[160]{};
-                std::snprintf(msg, sizeof(msg),
-                              "Skyrim-Wasm: RunMainThreadTask waiting %lldms on thread=%lu "
-                              "(main=%lu).\n",
-                              static_cast<long long>(elapsed_ms),
-                              static_cast<unsigned long>(GetCurrentThreadId()),
-                              static_cast<unsigned long>(g_main_thread_id));
-                WriteLog(msg);
-                logged_slow = true;
-            }
-        }
-    }
-    return state->ok;
+    return skyrim_wasm::WaitMainThreadTaskState(
+        ctx->epoch, state, []() { return g_world_epoch.load(std::memory_order_acquire); },
+        [](std::int64_t elapsed_ms) {
+            char msg[160]{};
+            std::snprintf(msg, sizeof(msg),
+                          "Skyrim-Wasm: RunMainThreadTask waiting %lldms on thread=%lu "
+                          "(main=%lu).\n",
+                          static_cast<long long>(elapsed_ms),
+                          static_cast<unsigned long>(GetCurrentThreadId()),
+                          static_cast<unsigned long>(g_main_thread_id));
+            WriteLog(msg);
+        });
 }
 
 template <typename Fn> bool RunDirectTask(const G04InvocationContext *ctx, Fn &&fn) {
@@ -3384,7 +3307,7 @@ void FinishResumableStack(ResumableExecContext &rctx,
                 : static_cast<std::uint64_t>(out_return.raw_bits);
     }
     StackSmartPtr smart{rctx.stack};
-    attempt_return(rctx.vm, &smart, true, false);
+    attempt_return(rctx.vm, &smart, true, false, true);
 }
 
 void AbortResumableStack(ResumableExecContext &rctx, const char *reason) {
@@ -3403,7 +3326,7 @@ void AbortResumableStack(ResumableExecContext &rctx, const char *reason) {
     rctx.stack->return_value.raw_type = 0;
     rctx.stack->return_value.raw_value = 0;
     StackSmartPtr smart{rctx.stack};
-    attempt_return(rctx.vm, &smart, false, true);
+    attempt_return(rctx.vm, &smart, false, true, true);
 }
 
 class ResumableFunctionArgs final : public RE::BSScript::IFunctionArguments {
@@ -3425,36 +3348,8 @@ class ResumableFunctionArgs final : public RE::BSScript::IFunctionArguments {
 };
 
 void EnqueueResumableWork(std::function<void()> job) {
-    struct WorkerState {
-        std::mutex mtx;
-        std::condition_variable cv;
-        std::deque<std::function<void()>> queue;
-        bool started{false};
-    };
-
-    static auto *state = new WorkerState();
-    {
-        std::lock_guard<std::mutex> lock(state->mtx);
-        if (!state->started) {
-            state->started = true;
-            std::thread([]() {
-                for (;;) {
-                    std::function<void()> task;
-                    {
-                        std::unique_lock<std::mutex> lk(state->mtx);
-                        state->cv.wait(lk, [] { return !state->queue.empty(); });
-                        task = std::move(state->queue.front());
-                        state->queue.pop_front();
-                    }
-                    if (task) {
-                        task();
-                    }
-                }
-            }).detach();
-        }
-        state->queue.push_back(std::move(job));
-    }
-    state->cv.notify_one();
+    static auto *queue = new skyrim_wasm::SerialWorkQueue();
+    queue->Enqueue(std::move(job));
 }
 
 void DispatchResumableCall(const std::shared_ptr<ResumableExecContext> &rctx);
@@ -3868,7 +3763,7 @@ void RunG04AsyncWorker(std::shared_ptr<G04InvocationContext> ctx) {
         ctx->stack->return_value.raw_value =
             static_cast<std::uint64_t>(static_cast<std::uint32_t>(guest_result));
         StackSmartPtr smart{ctx->stack};
-        attempt_return(ctx->vm, &smart, true, false);
+        attempt_return(ctx->vm, &smart, true, false, true);
     }
 
     char msg[256]{};
@@ -4233,7 +4128,7 @@ std::uint32_t HookedScriptFunctionCall(skyrim_wasm::ScriptFunctionView *self,
                                 ctx->stack->return_value.raw_value =
                                     static_cast<std::uint64_t>(s2.value.raw_bits);
                                 StackSmartPtr smart{ctx->stack};
-                                attempt_return(ctx->vm, &smart, true, false);
+                                attempt_return(ctx->vm, &smart, true, false, true);
                                 char done_msg[256]{};
                                 std::snprintf(done_msg, sizeof(done_msg),
                                               "Skyrim-Wasm: S6 stage2(tid=%u, acc=%d) -> %u "
@@ -4649,6 +4544,12 @@ void OnSkseMessage(SKSEMessagingInterface::Message *message) {
     g_object_unlock_from_stack.store(
         reinterpret_cast<ObjectUnlockFromStackFn>(base + skyrim_wasm::kObjectUnlockFromStackRva),
         std::memory_order_release);
+    g_set_waiting_for_latent.store(reinterpret_cast<LatentWaitFn>(GetProcAddress(
+                                       openpapyrus, "OpenPapyrus_SetWaitingForLatent")),
+                                   std::memory_order_release);
+    g_leave_waiting_for_latent.store(reinterpret_cast<LatentWaitFn>(GetProcAddress(
+                                         openpapyrus, "OpenPapyrus_LeaveWaitingForLatent")),
+                                     std::memory_order_release);
 
     auto *load_slot =
         reinterpret_cast<std::uintptr_t *>(base + skyrim_wasm::kVmVtableLoadGameSlotRva);

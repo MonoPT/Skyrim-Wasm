@@ -8,17 +8,17 @@
 
 namespace skyrim_wasm {
 
-// Shipped OpenPapyrus AE 1.1.0 (third-party/Open Papyrus AE/SKSE/Plugins/OpenPapyrus.dll).
+// Monorepo fork of OpenPapyrus 1.1.2 (vendor/openpapyrus, static fmt/spdlog, latent-wait C ABI).
 inline constexpr std::string_view kOpenPapyrusAe110Sha256 =
-    "afa89c52b2208d0269d64aedc708123ad043eb7e55555ecb03ddb40a2176dc62";
-inline constexpr std::uintptr_t kScriptFunctionCallRva = 0x63b90;
-inline constexpr std::uintptr_t kScriptFunctionVtableCallSlotRva = 0x113110;
-inline constexpr std::uintptr_t kAttemptFunctionReturnRva = 0x797e0;
-inline constexpr std::uintptr_t kObjectUnlockFromStackRva = 0xcd2b0;
-inline constexpr std::uintptr_t kLoadGameRva = 0x7e180;
-inline constexpr std::uintptr_t kDropAllRunningDataRva = 0x7e520;
-inline constexpr std::uintptr_t kVmVtableLoadGameSlotRva = 0x113418;
-inline constexpr std::uintptr_t kVmVtableDropAllRunningDataSlotRva = 0x113440;
+    "1b95a13f6dc350a4de1be8ab6a05e33743a218e55b6b72fbb456151a8feaf792";
+inline constexpr std::uintptr_t kScriptFunctionCallRva = 0x2f300;
+inline constexpr std::uintptr_t kScriptFunctionVtableCallSlotRva = 0x1029b0;
+inline constexpr std::uintptr_t kAttemptFunctionReturnRva = 0x45280;
+inline constexpr std::uintptr_t kObjectUnlockFromStackRva = 0x9de40;
+inline constexpr std::uintptr_t kLoadGameRva = 0x49c30;
+inline constexpr std::uintptr_t kDropAllRunningDataRva = 0x49fd0;
+inline constexpr std::uintptr_t kVmVtableLoadGameSlotRva = 0x102cb8;
+inline constexpr std::uintptr_t kVmVtableDropAllRunningDataSlotRva = 0x102ce0;
 inline constexpr std::size_t kVmRunningStacksLockOffset = 0x9318;
 
 inline constexpr std::uint64_t kRawTypeInt = 3;
