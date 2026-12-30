@@ -102,8 +102,17 @@ class BitWriter {
     }
 
     void write_string(const char *str) {
+        // Packed BSFixedString pointers omit two low bits. Literal addresses
+        // need not be aligned, so own a stable, word-aligned copy per operand.
+        const auto length = std::strlen(str) + 1;
+        const auto words = (length + sizeof(std::uint32_t) - 1) / sizeof(std::uint32_t);
+        auto storage = std::make_unique<std::uint32_t[]>(words);
+        std::memcpy(storage.get(), str, length);
+        const auto address = reinterpret_cast<std::uintptr_t>(storage.get());
+        strings_.push_back(std::move(storage));
+
         write_bits(3, 2);
-        write_bits(62, reinterpret_cast<std::uintptr_t>(str) >> 2U);
+        write_bits(62, address >> 2U);
     }
 
     void write_none() {
@@ -115,6 +124,7 @@ class BitWriter {
     }
 
   private:
+    std::vector<std::unique_ptr<std::uint32_t[]>> strings_;
     std::vector<std::uint64_t> words_;
     std::uint32_t bit_pos_{0};
 };
