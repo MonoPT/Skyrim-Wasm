@@ -1,0 +1,94 @@
+use papyrus_ir::{MAX_INSTRUCTIONS, MAX_SLOTS, Operand, Program, SlotType, Step};
+
+#[repr(C)]
+struct RawOperand {
+    kind: u32,
+    value: i32,
+}
+
+#[repr(C)]
+struct RawStep {
+    opcode: u32,
+    count: u32,
+    args: [RawOperand; 3],
+}
+
+#[repr(C)]
+pub struct RawProgram {
+    slot_count: u32,
+    step_count: u32,
+    types: [u8; MAX_SLOTS],
+    steps: [RawStep; MAX_INSTRUCTIONS],
+}
+
+#[repr(C)]
+pub struct Output {
+    bytes: [u8; 32768],
+}
+
+const _: () = assert!(size_of::<RawStep>() == 32);
+const _: () = assert!(size_of::<RawProgram>() == 8456);
+
+fn decode(input: &RawProgram) -> Option<Program> {
+    let mut slots = Vec::new();
+    for kind in input.types.get(..input.slot_count as usize)? {
+        slots.push(match kind {
+            3 => SlotType::Int,
+            5 => SlotType::Bool,
+            _ => return None,
+        });
+    }
+
+    let mut steps = Vec::new();
+    for raw in input.steps.get(..input.step_count as usize)? {
+        let opcode = u8::try_from(raw.opcode).ok()?;
+        let mut args = Vec::new();
+        for arg in raw.args.get(..raw.count as usize)? {
+            args.push(match (arg.kind, arg.value) {
+                (3, value) => Operand::Int(value),
+                (5, value @ 0..=1) => Operand::Bool(value != 0),
+                (6, index) => Operand::Local(u32::try_from(index).ok()?),
+                _ => return None,
+            });
+        }
+
+        steps.push(Step { opcode, args });
+    }
+
+    Program::new(slots, steps)
+}
+
+/// # Safety
+/// Non-null pointers must reference aligned, initialized, disjoint V2 buffers
+/// for the call. The caller retains ownership and grants exclusive output access.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn skyrim_compile_program_v2(
+    version: u32,
+    input: *const RawProgram,
+    output: *mut Output,
+) -> i32 {
+    if version != 2 || input.is_null() || output.is_null() {
+        return -2;
+    }
+
+    // SAFETY: the C++ owner supplies a fully initialized input for this call.
+    let input = unsafe { &*input };
+    let compiled = std::panic::catch_unwind(|| {
+        decode(input).map(|program| papyrus_wasm::compile_program(&program))
+    });
+
+    let module = match compiled {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return -1,
+        Err(_) => return -3,
+    };
+
+    // SAFETY: the caller holds exclusive access and the slice bounds the copy.
+    let output = unsafe { &mut *output };
+    let Some(destination) = output.bytes.get_mut(..module.len()) else {
+        return -3;
+    };
+
+    destination.copy_from_slice(&module);
+    module.len() as i32
+}

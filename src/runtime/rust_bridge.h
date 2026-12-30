@@ -17,3 +17,35 @@ extern "C" RustModuleV1 skyrim_compile_add_v1(std::uint32_t version, std::int32_
 
 extern "C" RustModuleV1 skyrim_compile_int_v1(std::uint32_t version, std::uint8_t opcode,
                                               std::int32_t constant);
+
+// V2 uses caller-owned, zero-initialized buffers. The callee borrows both only
+// during the call. Positive results are byte counts. Negative values indicate
+// unsupported input (-1), invalid ABI (-2) or compiler failure (-3).
+struct RustOperandV2 {
+    std::uint32_t kind;
+    std::int32_t value;
+};
+
+struct RustStepV2 {
+    std::uint32_t opcode;
+    std::uint32_t count;
+    RustOperandV2 args[3];
+};
+
+struct RustProgramV2 {
+    std::uint32_t slot_count;
+    std::uint32_t step_count;
+    std::uint8_t types[256];
+    RustStepV2 steps[256];
+};
+
+struct RustOutputV2 {
+    std::uint8_t bytes[32768];
+};
+
+static_assert(sizeof(RustStepV2) == 32);
+static_assert(sizeof(RustProgramV2) == 8456);
+static_assert(sizeof(RustOutputV2) == 32768);
+
+extern "C" std::int32_t skyrim_compile_program_v2(std::uint32_t version, const RustProgramV2 *input,
+                                                  RustOutputV2 *output);

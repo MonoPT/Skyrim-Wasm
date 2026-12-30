@@ -65,3 +65,5 @@ fn bridge_matches_direct_compilation() {
     assert_eq!(mismatch.status, 1);
     assert_eq!(mismatch.length, 0);
 }
+
+mod program;

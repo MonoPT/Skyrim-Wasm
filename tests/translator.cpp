@@ -278,6 +278,20 @@ bool TestSumLoop() {
     }
 
     PreparedGuest guest(*wasm);
+#ifdef SKYRIM_RUST_COMPILER
+    const auto rust = skyrim_wasm::runtime::TranslateRustScalar(view);
+    if (!Check(rust.has_value(), "Rust Sum should translate")) {
+        return false;
+    }
+
+    PreparedGuest compiled(*rust);
+    for (int n : {-1, 0, 1, 10, 100}) {
+        if (!Check(compiled.invoke(n) == guest.invoke(n), "Rust Sum differs from C++")) {
+            return false;
+        }
+    }
+#endif
+
     return Check(guest.invoke(0) == 0 && guest.invoke(10) == 45 && guest.invoke(100) == 4950,
                  "Sum outputs mismatch");
 }

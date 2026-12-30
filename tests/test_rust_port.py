@@ -107,3 +107,33 @@ class RustPortTests(unittest.TestCase):
             bytes([26]) + acc,
         )
         self.assertEqual(execute(data, [0, 12, -(2**31)]), [99, -12, -(2**31)])
+
+    def test_signed_comparisons(self):
+        n, cond = local(4), local(7)
+        for opcode, expected in [
+            (15, [0, 1, 0]),
+            (16, [1, 0, 0]),
+            (17, [1, 1, 0]),
+            (18, [0, 0, 1]),
+            (19, [0, 1, 1]),
+        ]:
+            with self.subTest(opcode=opcode):
+                data = script(
+                    bytes([0]),
+                    bytes([opcode]) + cond + n + integer(0),
+                    bytes([22]) + cond + integer(2),
+                    bytes([26]) + integer(1),
+                    bytes([26]) + integer(0),
+                )
+                self.assertEqual(execute(data, [-1, 0, 1]), expected)
+
+    def test_wrapping_arithmetic(self):
+        n, acc = local(4), local(5)
+        for opcode, expected in [(1, -(2**31)), (3, 2**31 - 2), (5, -2)]:
+            literal = 2 if opcode == 5 else 1
+            with self.subTest(opcode=opcode):
+                data = script(
+                    bytes([opcode]) + acc + n + integer(literal),
+                    bytes([26]) + acc,
+                )
+                self.assertEqual(execute(data, [2**31 - 1]), [expected])

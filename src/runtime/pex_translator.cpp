@@ -2,6 +2,8 @@
 
 #ifdef SKYRIM_RUST_COMPILER
 #include "rust_bridge.h"
+#include <iterator>
+#include <memory>
 #include <stdexcept>
 #endif
 
@@ -3384,37 +3386,77 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedInternal(const PackedFun
 
 #ifdef SKYRIM_RUST_COMPILER
 std::optional<std::vector<std::uint8_t>> TranslateRustScalar(const PackedFunctionView &fn) {
-    if (fn.param_count != 1 || fn.return_raw_type != kRawTypeInt || fn.var_raw_types.size() != 2 ||
-        fn.var_raw_types[0] != kRawTypeInt || fn.var_raw_types[1] != kRawTypeInt) {
+    if (fn.param_count != 1 || fn.return_raw_type != kRawTypeInt || fn.var_raw_types.empty() ||
+        fn.var_raw_types.size() > 256 || fn.var_raw_types.front() != kRawTypeInt) {
         return std::nullopt;
+    }
+
+    RustProgramV2 input{};
+    input.slot_count = static_cast<std::uint32_t>(fn.var_raw_types.size());
+    for (std::size_t i = 0; i < fn.var_raw_types.size(); ++i) {
+        const auto type = fn.var_raw_types[i];
+        if (type != kRawTypeInt && type != kRawTypeBool) {
+            return std::nullopt;
+        }
+
+        input.types[i] = static_cast<std::uint8_t>(type);
     }
 
     std::vector<Instruction> body;
-    if (!DecodeInstructions(fn, body, nullptr) || body.size() != 2 || body[0].operand_count != 3 ||
-        body[1].opcode != Opcode::kReturn) {
+    if (!DecodeInstructions(fn, body, nullptr) || body.size() > std::size(input.steps)) {
         return std::nullopt;
     }
 
-    const auto &args = body[0].operands;
-    const auto &returned = body[1].operands[0];
-    if (args[0].kind != ArgKind::kLocal || args[0].local_index != 1 ||
-        args[1].kind != ArgKind::kLocal || args[1].local_index != 0 ||
-        args[2].kind != ArgKind::kInt || returned.kind != ArgKind::kLocal ||
-        returned.local_index != 1) {
+    input.step_count = static_cast<std::uint32_t>(body.size());
+    for (std::size_t i = 0; i < body.size(); ++i) {
+        const auto &ins = body[i];
+        auto &step = input.steps[i];
+        step.opcode = static_cast<std::uint32_t>(ins.opcode);
+        if (ins.operand_count > std::size(step.args)) {
+            return std::nullopt;
+        }
+
+        for (std::uint32_t j = 0; j < ins.operand_count; ++j) {
+            const auto &arg = ins.operands[j];
+            auto &out = step.args[step.count++];
+            out.kind = static_cast<std::uint32_t>(arg.kind);
+            switch (arg.kind) {
+            case ArgKind::kLocal:
+                if (arg.local_index >= input.slot_count) {
+                    return std::nullopt;
+                }
+                out.value = static_cast<std::int32_t>(arg.local_index);
+                break;
+            case ArgKind::kInt:
+                out.value = arg.int_value;
+                break;
+            case ArgKind::kBool:
+                out.value = arg.bool_value ? 1 : 0;
+                break;
+            default:
+                return std::nullopt;
+            }
+        }
+
+        if (ins.opcode == Opcode::kJmp || ins.opcode == Opcode::kJmpT ||
+            ins.opcode == Opcode::kJmpF) {
+            // The decoder already resolved the bit address to an instruction index.
+            step.args[step.count++] = {static_cast<std::uint32_t>(ArgKind::kInt),
+                                       static_cast<std::int32_t>(ins.jump_index)};
+        }
+    }
+
+    auto output = std::make_unique<RustOutputV2>();
+    const auto length = skyrim_compile_program_v2(2, &input, output.get());
+    if (length == -1) {
         return std::nullopt;
     }
 
-    const auto module =
-        skyrim_compile_int_v1(1, static_cast<std::uint8_t>(body[0].opcode), args[2].int_value);
-    if (module.status == 3) {
-        return std::nullopt;
+    if (length <= 0 || static_cast<std::size_t>(length) > sizeof(output->bytes)) {
+        throw std::runtime_error("Rust program generation failed");
     }
 
-    if (module.status != 0 || module.length == 0 || module.length > sizeof(module.bytes)) {
-        throw std::runtime_error("Rust scalar module generation failed");
-    }
-
-    return std::vector<std::uint8_t>(module.bytes, module.bytes + module.length);
+    return std::vector<std::uint8_t>(output->bytes, output->bytes + length);
 }
 #endif
 

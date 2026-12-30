@@ -69,6 +69,7 @@ target("windows-replay")
     end)
 
 target("translator-tests")
+    use_rust_compiler()
     set_kind("binary")
     set_targetdir("build/bin")
     add_files("tests/translator.cpp", "src/runtime/pex_translator.cpp", "src/runtime/guest_call.cpp")

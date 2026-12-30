@@ -186,6 +186,10 @@ fn parse_function<'a>(reader: &mut Reader<'a>, name: &'a [u8]) -> Result<Functio
     let params = parse_typed_names(reader)?;
     let locals = parse_typed_names(reader)?;
     let count = reader.word()? as usize;
+    if count > papyrus_ir::MAX_INSTRUCTIONS {
+        return Err(Error::Unsupported);
+    }
+
     let mut instructions = Vec::with_capacity(count);
     for _ in 0..count {
         let opcode = reader.take(1)?[0];
@@ -226,8 +230,13 @@ fn parse_function<'a>(reader: &mut Reader<'a>, name: &'a [u8]) -> Result<Functio
 }
 
 fn parse_typed_names<'a>(reader: &mut Reader<'a>) -> Result<Vec<TypedName<'a>>> {
-    let mut names = Vec::new();
-    for _ in 0..reader.word()? {
+    let count = reader.word()? as usize;
+    if count > papyrus_ir::MAX_SLOTS {
+        return Err(Error::Unsupported);
+    }
+
+    let mut names = Vec::with_capacity(count);
+    for _ in 0..count {
         names.push(TypedName {
             name: reader.name()?,
             type_name: reader.name()?,

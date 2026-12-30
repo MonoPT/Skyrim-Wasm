@@ -45,7 +45,41 @@ static int CheckArithmetic(std::uint8_t opcode, int expected) {
     return 0;
 }
 
+static bool CheckProgramBounds() {
+    RustProgramV2 input{};
+    RustOutputV2 output{};
+    output.bytes[0] = 123;
+    if (skyrim_compile_program_v2(1, &input, &output) != -2 ||
+        skyrim_compile_program_v2(2, nullptr, &output) != -2 ||
+        skyrim_compile_program_v2(2, &input, nullptr) != -2 ||
+        skyrim_compile_program_v2(2, &input, &output) != -1) {
+        return false;
+    }
+
+    input.slot_count = 1;
+    input.types[0] = 3;
+    input.step_count = 257;
+    if (skyrim_compile_program_v2(2, &input, &output) != -1) {
+        return false;
+    }
+
+    input.step_count = 1;
+    input.steps[0].opcode = 26;
+    input.steps[0].count = 4;
+    if (skyrim_compile_program_v2(2, &input, &output) != -1) {
+        return false;
+    }
+
+    input.steps[0].count = 1;
+    input.steps[0].args[0] = {6, 1};
+    return skyrim_compile_program_v2(2, &input, &output) == -1 && output.bytes[0] == 123;
+}
+
 int main() {
+    if (!CheckProgramBounds()) {
+        return 3;
+    }
+
     if (skyrim_compile_int_v1(1, 2, -7).status != 3) {
         return 1;
     }
