@@ -56,3 +56,5 @@ V5 packed bridge accepts four operands and primitive array slot IDs while retain
 2026-12-30. Continuing SR03 from c773112. Add parent and static host calls and explicit resumable compilation. Compare offline with the C++ host, including a wait and a loop. Keep scheduling and the plugin probe unchanged.
 
 Synchronous disk PEX calls verified. All 9 Rust and 25 focused Python tests passed, including mixed native arguments, parent dispatch, ignored results, Float results and malformed call rejection. Next add resumable output and the explicit packed entry point.
+
+Explicit resumable Wasm output passes 9 Rust and 27 focused Python tests. A synthetic wait retained 32 across a second parent suspension and completed with 42. Invalid resume index trapped before a host call. Next compare the packed loop under PreparedGuest.

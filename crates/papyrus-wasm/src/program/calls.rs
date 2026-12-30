@@ -51,6 +51,7 @@ pub(super) fn emit_call(
     imports: &mut Imports,
     step: &Step,
     kind: impl Fn(&Operand) -> SlotType,
+    resume_at: Option<u32>,
 ) {
     let (class, name, dst, args) = match (step.opcode, step.args.as_slice()) {
         (24, [name, dst, args @ ..]) => (None, name, dst, args),
@@ -66,7 +67,18 @@ pub(super) fn emit_call(
     } else {
         Some(kind(dst))
     };
-    let host = if let Some(class) = class {
+    let host = if resume_at.is_some() {
+        f.instruction(&Op::I32Const(i32::from(class.is_some())));
+        f.instruction(&Op::I32Const(if class.is_some() { 1 } else { 2 }));
+        f.instruction(&Op::I32Const(0));
+        if let Some(class) = class {
+            span(f, *class);
+        } else {
+            f.instruction(&Op::I32Const(0));
+            f.instruction(&Op::I32Const(0));
+        }
+        Host::Suspend
+    } else if let Some(class) = class {
         span(f, *class);
         Host::NativeStatic
     } else {
@@ -79,6 +91,22 @@ pub(super) fn emit_call(
     f.instruction(&Op::I32Const(0));
     f.instruction(&Op::I32Const(args.len() as i32));
     f.instruction(&Op::I32Const(result.map_or(3, host_tag)));
+    if let Some(next) = resume_at {
+        // Wasm local zero is the frame pointer. The host sees Papyrus indices.
+        let destination = match dst {
+            Operand::Local(index) => *index as i32 - 1,
+            _ => -1,
+        };
+        f.instruction(&Op::I32Const(destination));
+        f.instruction(&Op::Call(imports.require(host)));
+        f.instruction(&Op::LocalGet(0));
+        f.instruction(&Op::I32Const(next as i32));
+        f.instruction(&Op::I32Store(word(0)));
+        f.instruction(&Op::LocalGet(0));
+        f.instruction(&Op::I32Const(destination));
+        f.instruction(&Op::I32Store(word(8)));
+        return;
+    }
     f.instruction(&Op::Call(imports.require(host)));
     if let Operand::Local(index) = dst {
         if result == Some(SlotType::Float) {

@@ -1,6 +1,8 @@
 mod calls;
+mod resume;
 use crate::imports::{Host, Imports};
 use papyrus_ir::{Operand, Program, SlotType, Step};
+pub use resume::compile_resumable;
 use wasm_encoder::{BlockType, Function, Instruction as Op, ValType};
 
 fn load(f: &mut Function, value: Operand) {
@@ -196,13 +198,18 @@ fn write_property(
     f.instruction(&Op::Call(imports.require(Host::PropertySet)));
 }
 
-fn emit(f: &mut Function, imports: &mut Imports, program: &Program, step: &Step, depth: u32) {
-    let pc = program.slot_count();
-    let kind = |value: &Operand| program.kind(value).expect("validated slot");
+fn emit(
+    f: &mut Function,
+    imports: &mut Imports,
+    step: &Step,
+    depth: u32,
+    pc: u32,
+    kind: impl Fn(&Operand) -> SlotType,
+) {
     use Operand::{Int, Local};
     match (step.opcode, step.args.as_slice()) {
         (0, []) => {}
-        (24 | 25, _) => calls::emit_call(f, imports, step, kind),
+        (24 | 25, _) => calls::emit_call(f, imports, step, kind, None),
         (30, [dest @ Local(dst), length]) => {
             let SlotType::Array(element) = kind(dest) else {
                 unreachable!("validated array destination");
@@ -393,7 +400,14 @@ pub fn compile_program(program: &Program) -> Vec<u8> {
             f.instruction(&Op::End);
         }
 
-        emit(&mut f, &mut imports, program, step, count - ip as u32 - 1);
+        emit(
+            &mut f,
+            &mut imports,
+            step,
+            count - ip as u32 - 1,
+            pc,
+            |value| program.kind(value).expect("validated slot"),
+        );
     }
 
     if dispatch {
@@ -406,6 +420,8 @@ pub fn compile_program(program: &Program) -> Vec<u8> {
         &params,
         wasm_type(program.result()),
         imports,
-        program.guest_data(),
+        program
+            .guest_data()
+            .map(|bytes| (papyrus_ir::TEXT_BASE, bytes)),
     )
 }

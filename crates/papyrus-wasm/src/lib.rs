@@ -32,7 +32,7 @@ fn finish(
     params: &[ValType],
     result: ValType,
     imports: Imports,
-    guest_data: Option<&[u8]>,
+    guest_data: Option<(u32, &[u8])>,
 ) -> Vec<u8> {
     let mut types = TypeSection::new();
     types.ty().function(params.iter().copied(), [result]);
@@ -70,9 +70,9 @@ fn finish(
     module.section(&exports);
     module.section(&code);
 
-    if let Some(bytes) = guest_data.filter(|bytes| !bytes.is_empty()) {
+    if let Some((offset, bytes)) = guest_data.filter(|(_, bytes)| !bytes.is_empty()) {
         let mut data = wasm_encoder::DataSection::new();
-        let base = wasm_encoder::ConstExpr::i32_const(papyrus_ir::TEXT_BASE as i32);
+        let base = wasm_encoder::ConstExpr::i32_const(offset as i32);
         data.active(0, &base, bytes.iter().copied());
         module.section(&data);
     }
@@ -95,4 +95,4 @@ fn signed_constants_validate() {
 }
 
 mod program;
-pub use program::compile_program;
+pub use program::{compile_program, compile_resumable};

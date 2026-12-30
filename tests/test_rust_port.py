@@ -80,7 +80,7 @@ def script(
     )
 
 
-def compile_pex(data):
+def compile_pex(data, *options):
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "Probe.pex"
         path.write_bytes(data)
@@ -96,6 +96,7 @@ def compile_pex(data):
                 "compile_scalar",
                 "--",
                 str(path),
+                *options,
             ],
             stderr=subprocess.PIPE,
             timeout=120,
@@ -699,3 +700,98 @@ class NativeCalls(unittest.TestCase):
         ]:
             with self.assertRaises(subprocess.CalledProcessError):
                 compile_pex(script(call, bytes([26]) + local(4)))
+
+
+class ResumableCalls(unittest.TestCase):
+    def instantiate(self, data, suspend):
+        store = wasmtime.Store()
+        module = wasmtime.Module(store.engine, compile_pex(data, "--resumable"))
+        self.assertEqual([item.name for item in module.imports], ["host_suspend_call"])
+        callback = wasmtime.Func(
+            store, module.imports[0].type, suspend, access_caller=True
+        )
+        exports = wasmtime.Instance(store, module, [callback]).exports(store)
+        return store, exports["run"], exports["memory"]
+
+    def test_wait_then_parent_preserves_frame(self):
+        data = script(
+            bytes([1]) + local(5) + local(4) + integer(2),
+            bytes([25])
+            + local(12)
+            + local(13)
+            + bytes([0])
+            + integer(1)
+            + floating(0.25),
+            bytes([24]) + local(2) + local(6) + integer(1) + local(5),
+            bytes([1]) + local(5) + local(5) + local(6),
+            bytes([26]) + local(5),
+            parent=b"Utility",
+            member=b"Wait",
+        )
+        events = []
+
+        def suspend(
+            caller,
+            static,
+            receiver,
+            member,
+            cls,
+            size,
+            name,
+            length,
+            base,
+            count,
+            tag,
+            dst,
+        ):
+            memory = caller.get("memory")
+            events.append(
+                (
+                    static,
+                    receiver,
+                    member,
+                    bytes(memory.read(caller, cls, cls + size)),
+                    bytes(memory.read(caller, name, name + length)),
+                    count,
+                    tag,
+                    dst,
+                    struct.unpack("<iii", memory.read(caller, base, base + 12)),
+                )
+            )
+
+        store, run, memory = self.instantiate(data, suspend)
+        frame = 1028
+        memory.write(store, struct.pack("<i", 30), frame + 12)
+        self.assertEqual(run(store, frame), 1)
+        self.assertEqual(
+            struct.unpack("<5i", memory.read(store, frame, frame + 20)),
+            (2, 0, -1, 30, 32),
+        )
+        self.assertEqual(run(store, frame), 1)
+        self.assertEqual(
+            struct.unpack("<3i", memory.read(store, frame, frame + 12)), (3, 0, 2)
+        )
+        memory.write(store, struct.pack("<i", 10), frame + 20)
+        self.assertEqual(run(store, frame), 0)
+        self.assertEqual(
+            struct.unpack("<i", memory.read(store, frame + 4, frame + 8)), (42,)
+        )
+        self.assertEqual(
+            events,
+            [
+                (1, 1, 0, b"Utility", b"Wait", 1, 3, -1, (1, 0x3E800000, 0)),
+                (0, 2, 0, b"", b"Run", 1, 0, 2, (0, 32, 0)),
+            ],
+        )
+
+    def test_invalid_resume_index_traps_before_call(self):
+        data = script(
+            bytes([25]) + local(0) + local(2) + local(5) + integer(0),
+            bytes([26]) + local(5),
+        )
+        store, run, memory = self.instantiate(
+            data, lambda *_: self.fail("unexpected host call")
+        )
+        memory.write(store, struct.pack("<i", -1), 1028)
+        with self.assertRaises(wasmtime.Trap):
+            run(store, 1028)

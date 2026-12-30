@@ -5,6 +5,7 @@ use wasm_encoder::{EntityType, ImportSection, TypeSection, ValType};
 pub(crate) enum Host {
     NativeStatic,
     NativeMethod,
+    Suspend,
     SelfForm,
     Method(SelfMethod),
     PropertyInt,
@@ -42,6 +43,7 @@ impl Host {
             Self::Concat => ("host_strcat", 2, Some(I32)),
             Self::StringEqual => ("host_str_eq", 2, Some(I32)),
             Self::NativeStatic => ("host_call_native_static", 7, Some(I32)),
+            Self::Suspend => ("host_suspend_call", 11, None),
             Self::NativeMethod => ("host_call_native_method", 7, Some(I32)),
             Self::SelfForm => ("host_self_form_id", 0, Some(I32)),
             Self::Method(QuestStage) => ("host_get_quest_stage", 1, Some(I32)),

@@ -10,5 +10,15 @@ fn main() -> io::Result<()> {
         io::Error::new(io::ErrorKind::InvalidData, format!("scalar PEX: {error:?}"))
     })?;
 
-    io::stdout().write_all(&papyrus_wasm::compile_program(&body))
+    let module = match std::env::args_os().nth(2) {
+        None => papyrus_wasm::compile_program(&body),
+        Some(mode) if mode == "--resumable" => papyrus_wasm::compile_resumable(&body),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected --resumable",
+            ));
+        }
+    };
+    io::stdout().write_all(&module)
 }
