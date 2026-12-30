@@ -57,6 +57,10 @@ test-compatibility:
 compare-trace file:
     @compare-trace {{ file }}
 
+# Prepare a local Windows Rust probe without deploying or launching Skyrim.
+prepare-rust-probe:
+    @prepare-rust-probe
+
 # Compile seven standalone Papyrus fixtures with Caprica.
 compile-papyrus:
     @compile-papyrus

@@ -136,6 +136,9 @@ struct TranslatedEntry {
         skyrim_wasm::runtime::PreparedGuest::ScalarKind::Int};
     float wait_seconds{0.0f};
     std::uint32_t resumable_state_ptr{1028};
+#ifdef SKYRIM_RUST_COMPILER
+    bool rust_probe{false};
+#endif
 };
 
 std::unordered_map<skyrim_wasm::FunctionCacheKey, TranslatedEntry,
@@ -953,6 +956,7 @@ TranslatedEntry GetOrTranslateEntry(const skyrim_wasm::ScriptFunctionView *self)
     auto wasm = skyrim_wasm::runtime::TranslatePackedFunction(
         packed, &reject_reason, &IsNativeCallEligible, const_cast<char *>(self->object_name));
 #ifdef SKYRIM_RUST_COMPILER
+    bool rust_probe = false;
     // Keep the existing eligibility check and confine the experiment to the probe.
     if (wasm && packed.object_name == "RustPortProbe" &&
         skyrim_wasm::FixedStringView(self->name) == "Run") {
@@ -960,6 +964,7 @@ TranslatedEntry GetOrTranslateEntry(const skyrim_wasm::ScriptFunctionView *self)
             auto candidate = skyrim_wasm::runtime::TranslateRustScalar(packed);
             if (candidate) {
                 wasm = std::move(candidate);
+                rust_probe = true;
                 WriteLog("Skyrim-Wasm: selected Rust compiler for RustPortProbe.Run.\n");
             } else {
                 WriteLog("Skyrim-Wasm: unsupported RustPortProbe body, keeping C++ module.\n");
@@ -1084,6 +1089,9 @@ TranslatedEntry GetOrTranslateEntry(const skyrim_wasm::ScriptFunctionView *self)
     }
 
     TranslatedEntry result{true, false, false, compiled, nullptr};
+#ifdef SKYRIM_RUST_COMPILER
+    result.rust_probe = rust_probe;
+#endif
     {
         std::lock_guard<std::mutex> lock(g_cache_mutex);
         auto &entry = g_translated_cache[key];
@@ -4432,6 +4440,18 @@ std::uint32_t HookedScriptFunctionCall(skyrim_wasm::ScriptFunctionView *self,
                                 ? (timed.value.raw_bits != 0 ? 1ULL : 0ULL)
                                 : static_cast<std::uint64_t>(timed.value.raw_bits);
                     }
+
+#ifdef SKYRIM_RUST_COMPILER
+                    if (entry.rust_probe && args.size() == 1 &&
+                        args[0].kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::Int &&
+                        return_kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::Int) {
+                        char message[128]{};
+                        std::snprintf(message, sizeof(message), "SWASM_RUST|RETURN|%d|%d\n",
+                                      static_cast<std::int32_t>(args[0].raw_bits),
+                                      static_cast<std::int32_t>(timed.value.raw_bits));
+                        WriteLog(message);
+                    }
+#endif
 
                     if (IsG09BenchmarkEnabled() && args.size() == 1 &&
                         args[0].kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::Int) {

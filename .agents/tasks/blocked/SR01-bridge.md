@@ -24,3 +24,5 @@ Verified cargo test --workspace --locked on Linux. Both signed_constants_validat
 2026-12-30. User explicitly approved direct cstring includes in both files on rust-port. Added in an isolated commit. Running bridge tests.
 
 Linux bridge passed Xmake and Wasmtime comparisons against C++ on 0, 49, -10 and INT_MIN, including truncated input, mismatched type and ABI rejection. Standalone translator suite passed after abfbbf0. Windows x64, interpreter trace and in-game verification remain open. Next run the opt-in probe following docs/development/setup.md.
+
+2026-12-30. User explicitly deferred in-game testing. Added dedicated Windows preparation recipe, caller, restricted INI, completion logging and paired log checker. Three synthetic tests passed. Windows build, deployment and live capture remain deferred. See docs/development/rust-probe.md.

@@ -29,6 +29,7 @@ just inspect-wasm build/fixtures/Sum.wasm
 | `just test-papyrus` / `just test-wasm` | Run the Papyrus or runtime checks. |
 | `just test-compatibility` | Compare native WASM execution with the reference interpreter. |
 | `just compare-trace FILE` | Compare a captured VM trace with both standalone paths. |
+| `just prepare-rust-probe` | Prepare the [deferred probe](docs/development/rust-probe.md) locally on Windows with Caprica. No deployment. |
 | `just compile-papyrus` | Compile seven standalone Papyrus fixtures with Caprica. |
 | `just inspect-pex FILE` / `just inspect-wasm FILE` | Inspect a Skyrim PEX file or disassemble a WASM module. |
 | `just benchmark` | Measure calls to the sample loop. |

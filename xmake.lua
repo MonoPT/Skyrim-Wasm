@@ -98,13 +98,14 @@ target("concurrency-tests")
     add_tests("concurrency")
 
 if is_plat("windows") then
-    target("skyrim-wasm-plugin")
+    local function define_plugin(name, output, probe)
+        target(name)
         set_kind("shared")
         set_basename("Skyrim-Wasm")
-        if has_config("rust_probe") then
+        if probe then
             use_rust_compiler()
         end
-        set_targetdir("build/bin")
+        set_targetdir(output)
         set_default(false)
         set_languages("c++23")
         add_defines("SKYRIM_WASM_USE_COMMONLIB", "NOMINMAX")
@@ -123,6 +124,11 @@ if is_plat("windows") then
             os.cp(target:targetfile(), plugins_dir)
             os.cp(".tools/wasmtime-windows/lib/wasmtime.dll", plugins_dir)
         end)
+        target_end()
+    end
+
+    define_plugin("skyrim-wasm-plugin", "build/bin", has_config("rust_probe"))
+    define_plugin("rust-probe-plugin", "build/probe-bin", true)
 end
 
 target("windows-plugin")

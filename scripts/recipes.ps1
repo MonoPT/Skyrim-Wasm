@@ -176,6 +176,56 @@ function Show-Environment {
     Invoke-ProjectTool uv @('--version')
 }
 
+function Prepare-RustProbe {
+    if (!$IsWindows) {
+        throw 'The Rust probe requires Windows x64, MSVC and Caprica.'
+    }
+
+    if (!$env:CAPRICA -or !(Test-Path -LiteralPath $env:CAPRICA -PathType Leaf)) {
+        throw 'Set CAPRICA to the full path of Caprica.exe.'
+    }
+
+    $caprica = (Resolve-Path -LiteralPath $env:CAPRICA).Path
+    $root = Join-Path $PWD "build/rust-probe/$([guid]::NewGuid())"
+    $source = Join-Path $root 'source'
+    $data = Join-Path $root 'Data'
+    $scripts = Join-Path $data 'Scripts'
+    $plugins = Join-Path $data 'SKSE/Plugins'
+    New-Item -ItemType Directory -Path $source, $scripts | Out-Null
+    Copy-Item tests/RustPortProbe.psc, tests/rust-probe/*.psc, docs/research/phase-b/Probe.flg $source
+
+    Push-Location $source
+    try {
+        foreach ($name in @('RustPortProbe', 'RustPortCaller')) {
+            Invoke-ProjectTool $caprica @('-g', 'skyrim', '-f', 'Probe.flg', '--enable-debug-info=0', "$name.psc")
+            Copy-Item -LiteralPath "$name.pex" -Destination $scripts
+        }
+    }
+    finally {
+        Pop-Location
+    }
+
+    Invoke-ProjectTool xmake @('config', '-y', '-m', 'release', '-o', 'build', '--plat=windows', '--arch=x64', '--toolchain=msvc')
+    Invoke-ProjectTool xmake @('build', 'rust-probe-plugin')
+    Invoke-ProjectTool xmake @('install', '-o', $data, 'rust-probe-plugin')
+    Copy-Item tests/rust-probe/Skyrim-Wasm.ini $plugins
+    Invoke-ProjectTool $python @(
+        '-c',
+        "import pathlib, sys, wasmtime; pathlib.Path(sys.argv[1]).write_bytes(wasmtime.wat2wasm(pathlib.Path('tests/fixtures/fixed_return.wat').read_text()))",
+        (Join-Path $plugins 'skyrim-wasm-guest.wasm')
+    )
+
+    foreach ($file in @('Skyrim-Wasm.dll', 'wasmtime.dll', 'Skyrim-Wasm.ini', 'skyrim-wasm-guest.wasm')) {
+        if (!(Test-Path -LiteralPath (Join-Path $plugins $file) -PathType Leaf)) {
+            throw "Missing probe component $file"
+        }
+    }
+
+    Get-ChildItem -LiteralPath $data -File -Recurse | Get-FileHash -Algorithm SHA256 |
+        Export-Csv -NoTypeInformation -Path (Join-Path $root 'sha256.csv')
+    Write-Host "Prepared local probe at $root. Nothing deployed."
+}
+
 function Compile-Fixtures {
     if (!$env:CAPRICA -or !(Test-Path -LiteralPath $env:CAPRICA -PathType Leaf)) {
         throw 'Set CAPRICA to the full path of Caprica.exe. See docs/development/setup.md.'
@@ -319,6 +369,9 @@ switch ($command) {
     'test-compatibility' {
         Build-Project
         Test-Compatibility
+    }
+    'prepare-rust-probe' {
+        Prepare-RustProbe
     }
     'compile-papyrus' {
         Compile-Fixtures
