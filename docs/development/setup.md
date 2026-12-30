@@ -155,7 +155,7 @@ On Windows x64, configure `xmake f -m release --rust_probe=y` and build `xmake b
 
 The Rust compiler receives the decoded opcode and constant by value. Its V1 C result is a 32-bit status, a 32-bit length and 64 inline bytes owned by the caller. No VM pointers, Rust heap allocations or exceptions cross the interface. Unsupported bodies stay on the original path.
 
-The independent PEX reader follows the big-endian layout in [Mudcrab's parser](https://github.com/Mudcrab-Team/mudcrab/blob/f3811df10becf379a9f02a86bf6b30227cc00d7d/crates/converter/src/script.rs). It accepts a narrow Skyrim 3.2 fixture with one object, one unnamed state, one Int function, one Int parameter and one Int temporary. It rejects debug sections, fields, properties, additional functions and unsupported instructions. The tests use self-authored data.
+The independent PEX reader follows the big-endian layout in [Mudcrab's parser](https://github.com/Mudcrab-Team/mudcrab/blob/f3811df10becf379a9f02a86bf6b30227cc00d7d/crates/converter/src/script.rs). It accepts a narrow Skyrim 3.2 fixture with one object, one unnamed state, one Int function, one Int parameter and up to 255 Int or Bool locals. It rejects debug sections, fields, properties, additional functions and unsupported instructions. The tests use self-authored data.
 
 For a supported file, run `cargo run --locked -p papyrus-pex --example compile_scalar -- input.pex > output.wasm` in Bash. The binary module goes to stdout.
 

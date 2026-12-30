@@ -22,3 +22,5 @@ Linux verification for 6080793 passed `just check` with 5 Rust tests, 5 Xmake te
 2026-12-30. User requests continuing Batch 2 with Mudcrab reuse. Verified main f3811df10becf379a9f02a86bf6b30227cc00d7d against the local converter. Adapt its PEX reader and CFG, then test shared integer functions with locals, guards and branches.
 
 Adapted Mudcrab function decoding and CFG checks, pinned and attributed in mudcrab.rs. Four PEX tests pass including the upstream branching shape, invalid jumps and every truncated scalar prefix.
+
+Shared Program validation and Wasm emission now cover typed slots, integer arithmetic, comparisons, assignment, conditional/unconditional branches and returns. Seven Rust tests and three synthetic disk PEX Wasmtime tests passed, including a sum loop and zero/overflow division guards. Next connect the packed path.

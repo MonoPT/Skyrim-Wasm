@@ -88,3 +88,17 @@ fn checks_relative_targets_before_lowering() {
     let exit = with_body(1, &[20, 3, 0, 0, 0, 1]);
     assert!(mudcrab::read_function(&exit).is_ok());
 }
+
+#[test]
+fn rejects_bad_types_and_unknown_slots() {
+    let mut bytes = fixture(1);
+    let len = bytes.len();
+    bytes[len - 10] = 2; // Run is a function name, not a local.
+    assert_eq!(parse_program(&bytes), Err(Error::Invalid));
+
+    let boolean_return = with_body(1, &[26, 5, 1]);
+    assert_eq!(parse_program(&boolean_return), Err(Error::Unsupported));
+
+    let missing_return = with_body(1, &[0]);
+    assert_eq!(parse_program(&missing_return), Err(Error::Unsupported));
+}
