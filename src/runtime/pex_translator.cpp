@@ -3507,12 +3507,14 @@ bool EncodeRustHost(const PackedFunctionView &fn, const Instruction &ins, RustSt
 }
 
 std::optional<std::vector<std::uint8_t>> CompileRustProgram(const PackedFunctionView &fn,
-                                                            bool resumable) {
+                                                            bool resumable, NativeCallFilter filter,
+                                                            void *filter_data) {
     if (fn.param_count > fn.var_raw_types.size() || fn.var_raw_types.size() > 256 ||
         !IsRustSlotType(fn.return_raw_type)) {
         return std::nullopt;
     }
 
+    RustCallPolicyV7 policy{};
     auto text = std::make_unique<RustTextV4>();
     auto storage = std::make_unique<RustProgramV6>();
     auto &input = *storage;
@@ -3565,12 +3567,29 @@ std::optional<std::vector<std::uint8_t>> CompileRustProgram(const PackedFunction
         }
 
         if (call) {
+            const bool is_static = ins.opcode == Opcode::kCallStatic;
+            const auto &name = ins.operands[is_static ? 1 : 0];
+            const auto &first = ins.operands[0];
+            if (first.kind != ArgKind::kString || name.kind != ArgKind::kString ||
+                !*first.string_value || !*name.string_value) {
+                return std::nullopt;
+            }
             for (const auto &value : ins.call_args) {
                 const auto arg = RustScalarOperand(value, input.slot_count, *text);
                 if (!arg) {
                     return std::nullopt;
                 }
                 step.args[step.count++] = *arg;
+            }
+            if (filter != nullptr) {
+                NativeCallQuery query{};
+                query.is_static = is_static;
+                query.is_parent = !is_static;
+                query.receiver_is_self = !is_static;
+                query.class_name =
+                    is_static ? std::string_view(first.string_value) : fn.object_name;
+                query.fn_name = name.string_value;
+                policy.synchronous[i] = filter(filter_data, query) ? 1 : 0;
             }
         }
 
@@ -3583,9 +3602,12 @@ std::optional<std::vector<std::uint8_t>> CompileRustProgram(const PackedFunction
     }
 
     auto output = std::make_unique<RustOutputV2>();
-    const auto length = skyrim_compile_program_v6(6, &input, output.get(), fn.param_count,
-                                                  static_cast<std::uint8_t>(fn.return_raw_type),
-                                                  text.get(), resumable ? 1 : 0);
+    const auto result_type = static_cast<std::uint8_t>(fn.return_raw_type);
+    const auto length = resumable
+                            ? skyrim_compile_resumable_v7(7, &input, output.get(), fn.param_count,
+                                                          result_type, text.get(), &policy)
+                            : skyrim_compile_program_v6(6, &input, output.get(), fn.param_count,
+                                                        result_type, text.get(), 0);
     if (length == -1) {
         return std::nullopt;
     }
@@ -3599,11 +3621,13 @@ std::optional<std::vector<std::uint8_t>> CompileRustProgram(const PackedFunction
 } // namespace
 
 std::optional<std::vector<std::uint8_t>> TranslateRustScalar(const PackedFunctionView &fn) {
-    return CompileRustProgram(fn, false);
+    return CompileRustProgram(fn, false, nullptr, nullptr);
 }
 
-std::optional<ResumablePlan> TranslateRustResumable(const PackedFunctionView &fn) {
-    auto wasm = CompileRustProgram(fn, true);
+std::optional<ResumablePlan> TranslateRustResumable(const PackedFunctionView &fn,
+                                                    NativeCallFilter native_filter,
+                                                    void *native_filter_user_data) {
+    auto wasm = CompileRustProgram(fn, true, native_filter, native_filter_user_data);
     if (!wasm) {
         return std::nullopt;
     }

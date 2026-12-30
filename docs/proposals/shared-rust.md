@@ -50,3 +50,11 @@ Follow the SR tasks in the [task tracker](../../.agents/tasks/). SR01 proves lin
 ## Branch and batches
 
 Use `rust-port` for all three batches. Batch 1 covers SR01 and SR02 (bridge and PEX). Batch 2 covers SR03 and SR04 (translation and runtime). Batch 3 covers SR05 and SR06 (Mudcrab and SDK).
+
+### Next steps by batch
+
+| Batch | Verified so far | Next steps |
+| --- | --- | --- |
+| 1 · Bridge and PEX | The Linux bridge and disk PEX path both compile synthetic functions. The Windows probe is prepared. | Keep the [Windows and Skyrim probe](../development/rust-probe.md) deferred. When resumed, verify x64 linkage and compare the probe with the interpreter and fallback logs. |
+| 2 · Translation and runtime | Standalone tests exercise [all 36 opcode shapes within a subset](../compatibility/opcodes.md), including a mix of immediate and suspending calls. | Extend script state changes, receiver handling and object and member arrays. Compare effects and rejection reasons. Then move Wasmtime ownership into Rust in a test build. Check budgets, traps, cancellation, reloads and exactly one resume per completion on both hosts. |
+| 3 · Mudcrab and SDK | The design is documented. Implementation depends on the shared runtime. | Pin the crates for an opt-in Mudcrab comparison with Luau. Check attachment order, properties, events, waits, budgets, time and memory. In parallel, exercise a directly authored notification and wait on two hosts, including capability denial and cancellation. |

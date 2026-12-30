@@ -79,8 +79,10 @@ struct ResumablePlan {
 };
 
 #ifdef SKYRIM_RUST_COMPILER
-// Standalone comparison path. Every static and parent call suspends.
-std::optional<ResumablePlan> TranslateRustResumable(const PackedFunctionView &fn);
+// Parent and static calls suspend unless the host selects synchronous execution.
+std::optional<ResumablePlan> TranslateRustResumable(const PackedFunctionView &fn,
+                                                    NativeCallFilter native_filter = nullptr,
+                                                    void *native_filter_user_data = nullptr);
 #endif
 
 // Translates a general function with arbitrary CFG and suspending calls (latent or

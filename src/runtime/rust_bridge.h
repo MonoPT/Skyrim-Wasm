@@ -129,3 +129,16 @@ extern "C" std::int32_t skyrim_compile_program_v6(std::uint32_t version, const R
                                                   std::uint32_t parameter_count,
                                                   std::uint8_t result_type, const RustTextV4 *text,
                                                   std::uint8_t mode);
+
+// V7 borrows one flag per instruction for resumable compilation. Only
+// CALLPARENT and CALLSTATIC may set 1. Zero preserves V6 suspension.
+struct RustCallPolicyV7 {
+    std::uint8_t synchronous[256];
+};
+
+static_assert(sizeof(RustCallPolicyV7) == 256);
+
+extern "C" std::int32_t
+skyrim_compile_resumable_v7(std::uint32_t version, const RustProgramV6 *input, RustOutputV2 *output,
+                            std::uint32_t parameter_count, std::uint8_t result_type,
+                            const RustTextV4 *text, const RustCallPolicyV7 *policy);

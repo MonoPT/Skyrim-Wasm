@@ -64,3 +64,5 @@ V6 packed comparison passed synchronous Debug.Trace plus ParentPing, a wait reta
 2026-12-30. Continue SR03 at 46d0d3c. Let the host select synchronous parent and static calls within resumable modules. Compare a mixed call sequence against C++ and record next steps for each batch. Keep live testing deferred.
 
 Portable selector receives the original instruction index and borrowed class and method bytes. All 10 Rust tests passed, including validation of a mixed module. Next pass eligibility decisions from the C++ native filter.
+
+V7 passes a bounded per-instruction table to Rust and keeps the native filter in C++. The native mixed fixture produced static/wait/parent exactly once and returned 42 with both translators. Invalid flags, non-call indices, missing buffers, out-of-range entries and ABI mismatch were rejected. Reviewed changes, updated docs and listed next steps for every batch. Linux just check passed (10 Rust, 5 native targets and 48 Python). Next extend script state transitions and receiver support. Windows and live interpreter checks remain deferred.

@@ -144,7 +144,7 @@ pub unsafe extern "C" fn skyrim_compile_program_v2(
     }
 
     // SAFETY: the caller provides the buffers described above.
-    unsafe { compile_into(input, output, None, None, false) }
+    unsafe { compile_into(input, output, None, None, None) }
 }
 
 /// # Safety
@@ -169,7 +169,7 @@ pub unsafe extern "C" fn skyrim_compile_program_v3(
             output,
             Some((parameter_count, result_type)),
             None,
-            false,
+            None,
         )
     }
 }
@@ -196,7 +196,7 @@ pub unsafe extern "C" fn skyrim_compile_program_v4(
             output,
             Some((parameter_count, result_type)),
             Some(&*text),
-            false,
+            None,
         )
     }
 }
@@ -223,7 +223,7 @@ pub unsafe extern "C" fn skyrim_compile_program_v5(
             output,
             Some((parameter_count, result_type)),
             Some(&*text),
-            false,
+            None,
         )
     }
 }
@@ -251,7 +251,45 @@ pub unsafe extern "C" fn skyrim_compile_program_v6(
             output,
             Some((parameter_count, result_type)),
             Some(&*text),
-            mode == 1,
+            (mode == 1).then_some(&SUSPEND_ALL),
+        )
+    }
+}
+
+#[repr(C)]
+pub struct RawCallPolicy {
+    synchronous: [u8; MAX_INSTRUCTIONS],
+}
+
+const SUSPEND_ALL: RawCallPolicy = RawCallPolicy {
+    synchronous: [0; MAX_INSTRUCTIONS],
+};
+const _: () = assert!(size_of::<RawCallPolicy>() == 256);
+
+/// # Safety
+/// V6 ownership rules apply. The additional read-only policy buffer must
+/// be initialized, disjoint and valid until the compiler returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn skyrim_compile_resumable_v7(
+    version: u32,
+    input: *const RawProgram<CALL_WIDTH>,
+    output: *mut Output,
+    parameter_count: u32,
+    result_type: u8,
+    text: *const RawText,
+    policy: *const RawCallPolicy,
+) -> i32 {
+    if version != 7 || text.is_null() || policy.is_null() {
+        return -2;
+    }
+    // SAFETY: the caller provides the borrowed buffers described above.
+    unsafe {
+        compile_into(
+            input,
+            output,
+            Some((parameter_count, result_type)),
+            Some(&*text),
+            Some(&*policy),
         )
     }
 }
@@ -261,7 +299,7 @@ unsafe fn compile_into<const N: usize>(
     output: *mut Output,
     signature: Option<(u32, u8)>,
     text: Option<&RawText>,
-    resumable: bool,
+    policy: Option<&RawCallPolicy>,
 ) -> i32 {
     if input.is_null() || output.is_null() {
         return -2;
@@ -270,13 +308,21 @@ unsafe fn compile_into<const N: usize>(
     // SAFETY: the C++ owner supplies a fully initialized input for this call.
     let input = unsafe { &*input };
     let compiled = std::panic::catch_unwind(|| {
-        decode(input, signature, text).map(|program| {
-            if resumable {
-                papyrus_wasm::compile_resumable(&program)
-            } else {
-                papyrus_wasm::compile_program(&program)
+        let program = decode(input, signature, text)?;
+        let Some(policy) = policy else {
+            return Some(papyrus_wasm::compile_program(&program));
+        };
+        for (ip, &flag) in policy.synchronous.iter().enumerate() {
+            if flag == 0 {
+                continue;
             }
-        })
+            if flag != 1 || !matches!(program.steps().get(ip)?.opcode, 24 | 25) {
+                return None;
+            }
+        }
+        Some(papyrus_wasm::compile_resumable_with(&program, |ip, _| {
+            policy.synchronous[ip] == 1
+        }))
     });
 
     let module = match compiled {

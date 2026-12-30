@@ -187,7 +187,27 @@ static bool CheckCallBounds() {
     input.steps[0].args[1] = {2, 0};
     text.length = 2;
     text.bytes[0] = 'X';
-    return output.bytes[0] == 123 && compile(0) > 0 && compile(1) > 0;
+    RustCallPolicyV7 policy{};
+    const auto mixed = [&]() {
+        return skyrim_compile_resumable_v7(7, &input, &output, 0, 3, &text, &policy);
+    };
+    if (skyrim_compile_resumable_v7(6, &input, &output, 0, 3, &text, &policy) != -2 ||
+        skyrim_compile_resumable_v7(7, &input, &output, 0, 3, &text, nullptr) != -2) {
+        return false;
+    }
+    policy.synchronous[0] = 2;
+    if (mixed() != -1) {
+        return false;
+    }
+    policy.synchronous[0] = 1;
+    for (const auto index : {1, 2, 255}) {
+        policy.synchronous[index] = 1;
+        if (mixed() != -1) {
+            return false;
+        }
+        policy.synchronous[index] = 0;
+    }
+    return output.bytes[0] == 123 && mixed() > 0 && compile(0) > 0 && compile(1) > 0;
 }
 
 int main() {

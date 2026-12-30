@@ -2426,6 +2426,103 @@ bool TestUnstructuredCfgRelooper() {
                  "Unstructured CFG n=10 early-break mismatch");
 }
 
+#ifdef SKYRIM_RUST_COMPILER
+bool TestMixedCallEligibility() {
+    // Helper.Read() + Parent.Read() across a single Utility.Wait.
+    BitWriter bw;
+    bw.write_opcode(25);
+    bw.write_bits(9, 0);
+    bw.write_string("Helper");
+    bw.write_string("Read");
+    bw.write_local(1, 0);
+    bw.write_opcode(25);
+    bw.write_bits(9, 1);
+    bw.write_string("Utility");
+    bw.write_string("Wait");
+    bw.write_none();
+    bw.write_float(0.5f);
+    bw.write_opcode(24);
+    bw.write_bits(9, 0);
+    bw.write_string("Read");
+    bw.write_local(1, 1);
+    bw.write_opcode(1);
+    bw.write_local(1, 0);
+    bw.write_local(1, 0);
+    bw.write_local(1, 1);
+    bw.write_opcode(26);
+    bw.write_local(1, 0);
+
+    const std::array<std::uint64_t, 2> types{kTypeInt, kTypeInt};
+    const PackedFunctionView view{bw.position(), 8, 1, 0, bw.data(), 0, types, kTypeInt, "Child"};
+    const auto filter = [](void *user, const skyrim_wasm::runtime::NativeCallQuery &query) {
+        if (user == nullptr || query.fn_name != "Read") {
+            return false;
+        }
+        return (query.is_static && !query.is_parent && !query.receiver_is_self &&
+                query.class_name == "Helper") ||
+               (query.is_parent && !query.is_static && query.receiver_is_self &&
+                query.class_name == "Child");
+    };
+
+    std::string events;
+    const auto rust = skyrim_wasm::runtime::TranslateRustResumable(view, filter, &events);
+    const auto reference =
+        skyrim_wasm::runtime::TranslateResumableFunction(view, nullptr, filter, &events);
+    if (!Check(rust && reference, "Mixed calls should translate")) {
+        return false;
+    }
+
+    PreparedGuest::HostCallbacks callbacks{};
+    callbacks.user_data = &events;
+    callbacks.call_native_static = [](void *user, const char *cls, size_t size, const char *name,
+                                      size_t length, std::span<const PreparedGuest::NativeArg>,
+                                      PreparedGuest::ScalarKind kind, std::uint32_t *result) {
+        static_cast<std::string *>(user)->append("static");
+        *result = 35;
+        return std::string_view(cls, size) == "Helper" &&
+               std::string_view(name, length) == "Read" && kind == PreparedGuest::ScalarKind::Int;
+    };
+    callbacks.suspend_call = [](void *user, bool is_static, std::int32_t, std::uint32_t,
+                                const char *cls, std::size_t size, const char *name,
+                                std::size_t length, std::span<const PreparedGuest::NativeArg> args,
+                                PreparedGuest::ScalarKind kind, std::int32_t dst) {
+        static_cast<std::string *>(user)->append("/wait");
+        return is_static && std::string_view(cls, size) == "Utility" &&
+               std::string_view(name, length) == "Wait" &&
+               kind == PreparedGuest::ScalarKind::None && dst == -1 && args.size() == 1 &&
+               args[0].raw_bits == 0x3f000000;
+    };
+    callbacks.call_native_method = [](void *user, std::int32_t receiver, std::uint32_t,
+                                      const char *name, size_t length,
+                                      std::span<const PreparedGuest::NativeArg>,
+                                      PreparedGuest::ScalarKind kind, std::uint32_t *result) {
+        static_cast<std::string *>(user)->append("/parent");
+        *result = 7;
+        return receiver == 2 && std::string_view(name, length) == "Read" &&
+               kind == PreparedGuest::ScalarKind::Int;
+    };
+
+    for (const auto *plan : {&*rust, &*reference}) {
+        events.clear();
+        const PreparedGuest guest(plan->wasm);
+        PreparedGuest::ScalarValue result{};
+        std::vector<std::uint8_t> snapshot;
+        const auto step = [&]() {
+            return guest.invokeResumableStep(snapshot, plan->state_ptr, {}, -1, nullptr,
+                                             PreparedGuest::ScalarKind::Int, result, &callbacks);
+        };
+        if (!Check(step() == 1 && events == "static/wait", "Unexpected mixed suspension order")) {
+            return false;
+        }
+        if (!Check(step() == 0 && result.raw_bits == 42 && events == "static/wait/parent",
+                   "Mixed resume replayed or skipped a call")) {
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
 bool TestResumableSuspendAndResume() {
     // Function Int SumSuspended(Int n):
     //   acc = 0; i = 0
@@ -2570,6 +2667,11 @@ bool TestResumableSuspendAndResume() {
 
 int main() {
     try {
+#ifdef SKYRIM_RUST_COMPILER
+        if (!TestMixedCallEligibility()) {
+            return 1;
+        }
+#endif
         if (!TestAffine() || !TestSumLoop() || !TestNegateAndLargeInt() || !TestIntDivAndMod() ||
             !TestFloatArithmeticAndMultiArg() || !TestNotAndCmpEq() ||
             !TestForwardBranchesIfElseAndLoop() || !TestRejections() || !TestHostCallbacks() ||
