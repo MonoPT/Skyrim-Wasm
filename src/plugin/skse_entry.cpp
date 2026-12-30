@@ -373,6 +373,15 @@ bool InitializeGuestRuntime() {
         WriteLog(msg);
     }
 
+#ifdef SKYRIM_BATCH_VALIDATION
+    if (!g_selection_config.enabled || !g_selection_config.deny.empty() ||
+        g_selection_config.allow.size() != 1 ||
+        g_selection_config.allow.front() != "rustportprobe.run") {
+        WriteLog("Batch validation requires the original probe INI.\n");
+        return false;
+    }
+#endif
+
     if (g_wasmtime_dll == nullptr) {
         const std::wstring wasmtime_path = plugin_dir + L"\\wasmtime.dll";
         g_wasmtime_dll = LoadLibraryW(wasmtime_path.c_str());
@@ -888,6 +897,10 @@ bool IsNativeCallEligible(void *user_data, const skyrim_wasm::runtime::NativeCal
 #endif
 }
 
+#ifdef SKYRIM_BATCH_VALIDATION
+#include "batch_validation.inl"
+#endif
+
 TranslatedEntry GetOrTranslateEntry(const skyrim_wasm::ScriptFunctionView *self) {
     if (self->desc_entries == nullptr || self->total_entries < self->parameter_count ||
         self->total_entries > 256) {
@@ -917,6 +930,9 @@ TranslatedEntry GetOrTranslateEntry(const skyrim_wasm::ScriptFunctionView *self)
         std::lock_guard<std::mutex> lock(g_cache_mutex);
         const auto it = g_translated_cache.find(key);
         if (it != g_translated_cache.end()) {
+#ifdef SKYRIM_BATCH_VALIDATION
+            BatchLog(self->object_name, self->name, "HIT");
+#endif
             return it->second;
         }
     }
@@ -952,14 +968,21 @@ TranslatedEntry GetOrTranslateEntry(const skyrim_wasm::ScriptFunctionView *self)
         var_type_names,
     };
 
+#ifdef SKYRIM_BATCH_VALIDATION
+    if (!skyrim_wasm::EqualsIgnoreAsciiCase(packed.object_name, "RustPortProbe")) {
+        return CompileBatchFixture(self, packed, key);
+    }
+#endif
+
     std::string reject_reason;
     auto wasm = skyrim_wasm::runtime::TranslatePackedFunction(
         packed, &reject_reason, &IsNativeCallEligible, const_cast<char *>(self->object_name));
 #ifdef SKYRIM_RUST_COMPILER
     bool rust_probe = false;
     // Keep the existing eligibility check and confine the experiment to the probe.
-    if (wasm && packed.object_name == "RustPortProbe" &&
-        skyrim_wasm::FixedStringView(self->name) == "Run") {
+    // Skyrim's BSFixedString table is case-insensitive and retains the first loaded casing.
+    if (wasm && skyrim_wasm::EqualsIgnoreAsciiCase(packed.object_name, "RustPortProbe") &&
+        skyrim_wasm::EqualsIgnoreAsciiCase(skyrim_wasm::FixedStringView(self->name), "Run")) {
         try {
             auto candidate = skyrim_wasm::runtime::TranslateRustScalar(packed);
             if (candidate) {
@@ -3253,6 +3276,7 @@ struct ResumableExecContext {
     ResumablePendingCall pending;
     G04InvocationContext sync_ctx;
     std::atomic<bool> completed{false};
+    std::atomic<bool> restore_uninitialized{false};
 };
 
 thread_local ResumableExecContext *t_sync_resumable_ctx = nullptr;
@@ -3334,10 +3358,24 @@ void FinishResumableStack(ResumableExecContext &rctx,
                 : static_cast<std::uint64_t>(out_return.raw_bits);
     }
     StackSmartPtr smart{rctx.stack};
+#ifdef SKYRIM_BATCH_VALIDATION
+    BatchLog(rctx.script_name.c_str(), rctx.fn_name.c_str(), "DONE");
+#endif
     attempt_return(rctx.vm, &smart, true, false, true);
 }
 
+void RestoreSelfUninitializedIfNeeded(ResumableExecContext &rctx) {
+    if (!rctx.restore_uninitialized.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    if (rctx.self_obj != nullptr && rctx.epoch == g_world_epoch.load(std::memory_order_acquire)) {
+        rctx.self_obj->initialized = 0;
+    }
+}
+
 void AbortResumableStack(ResumableExecContext &rctx, const char *reason) {
+    RestoreSelfUninitializedIfNeeded(rctx);
     char msg[256]{};
     std::snprintf(msg, sizeof(msg), "Skyrim-Wasm: Resumable %s.%s aborted (stackID=%u): %s\n",
                   rctx.script_name.c_str(), rctx.fn_name.c_str(), rctx.stack_id,
@@ -3433,7 +3471,13 @@ class ResumableCallbackFunctor final : public RE::BSScript::IStackCallbackFuncto
 
     void operator()(RE::BSScript::Variable a_result) override {
         auto rctx = rctx_;
-        if (!rctx || rctx->epoch != g_world_epoch.load(std::memory_order_acquire)) {
+        if (!rctx) {
+            return;
+        }
+
+        RestoreSelfUninitializedIfNeeded(*rctx);
+
+        if (rctx->epoch != g_world_epoch.load(std::memory_order_acquire)) {
             return;
         }
         skyrim_wasm::runtime::PreparedGuest::ScalarValue sv{};
@@ -3621,7 +3665,7 @@ void DispatchResumableCall(const std::shared_ptr<ResumableExecContext> &rctx) {
             RE::BSTSmartPointer<RE::BSScript::Object> target;
             const int32_t rk = rctx->pending.receiver_kind;
             const bool is_prop_get = (rk == 4 || rk == 5 || rk == 6);
-            if (rk == 0 || rk == 4) {
+            if (rk == 0 || rk == 2 || rk == 4) {
                 target = rctx->self_obj;
             } else if (rk == 3 || rk == 6) {
                 const std::size_t idx =
@@ -3648,6 +3692,24 @@ void DispatchResumableCall(const std::shared_ptr<ResumableExecContext> &rctx) {
                 (*cb_ptr)(RE::BSScript::Variable());
                 return;
             }
+            auto dispatch_method_on_target = [&](const RE::BSFixedString &method_name) -> bool {
+                // A resumable function invoked inside OnInit executes while self_obj->initialized
+                // is still 0. OpenPapyrus stalls child kNormal stacks on kObjectInit unless
+                // initialized is set, deadlocking OnInit. Allow this child call through and
+                // restore initialized = 0 when the callback or error path completes.
+                if (rctx->self_obj != nullptr && target.get() == rctx->self_obj.get() &&
+                    target->constructed != 0 && target->initialized == 0) {
+                    target->initialized = 1;
+                    rctx->restore_uninitialized.store(true, std::memory_order_release);
+                }
+
+                const bool ok = vm->DispatchMethodCall1(target, method_name, &fn_args, cb_ptr);
+                if (!ok) {
+                    RestoreSelfUninitializedIfNeeded(*rctx);
+                }
+
+                return ok;
+            };
             if (is_prop_get) {
                 const std::uint32_t prop_hash = HashPropNameLower(rctx->pending.fn_name.c_str());
                 if (prop_hash == HashPropNameLower("value")) {
@@ -3690,8 +3752,7 @@ void DispatchResumableCall(const std::shared_ptr<ResumableExecContext> &rctx) {
                                     return;
                                 }
                                 if (const auto *getter = props[pi].info.getFunction.get()) {
-                                    dispatched = vm->DispatchMethodCall1(target, getter->GetName(),
-                                                                         &fn_args, cb_ptr);
+                                    dispatched = dispatch_method_on_target(getter->GetName());
                                     if (!dispatched) {
                                         char log_buf[256]{};
                                         std::snprintf(log_buf, sizeof(log_buf),
@@ -3714,7 +3775,7 @@ void DispatchResumableCall(const std::shared_ptr<ResumableExecContext> &rctx) {
                 return;
             prop_get_done:;
             } else {
-                dispatched = vm->DispatchMethodCall1(target, fn_bs, &fn_args, cb_ptr);
+                dispatched = dispatch_method_on_target(fn_bs);
             }
         }
         if (!dispatched) {
@@ -3866,6 +3927,21 @@ std::uint32_t HookedScriptFunctionCall(skyrim_wasm::ScriptFunctionView *self,
 
     const bool verified = g_verified_module.load(std::memory_order_acquire);
     const bool enabled = g_observation_enabled.load(std::memory_order_acquire);
+
+#ifdef SKYRIM_BATCH_VALIDATION
+    // Bypass even the historical special-case hooks outside the fixture list.
+    const bool baseline = skyrim_wasm::EqualsIgnoreAsciiCase(metadata.script, "RustPortProbe") &&
+                          skyrim_wasm::EqualsIgnoreAsciiCase(metadata.function, "Run");
+    const bool fixture = IsBatchFixture(metadata);
+    if (!baseline && !fixture) {
+        return original(self, stack_ptr, error_logger, vm, in_script_tasklet);
+    }
+
+    if (skyrim_wasm::EqualsIgnoreAsciiCase(metadata.script, "BatchVM")) {
+        BatchLog(self->object_name, self->name, "VM");
+        return original(self, stack_ptr, error_logger, vm, in_script_tasklet);
+    }
+#endif
 
     // G12: trap recovery test (Probe.TrapTest) and memory snapshot (Probe.MemMark).
     if (verified && enabled && metadata.from_tasklet && metadata.has_caller_frame &&
@@ -4060,7 +4136,11 @@ std::uint32_t HookedScriptFunctionCall(skyrim_wasm::ScriptFunctionView *self,
         self->function_type == skyrim_wasm::kFunctionTypeNormal &&
         ToScalarKind(self->return_type, return_kind) && g_wasmtime_dll != nullptr &&
         stack->top->size >= self->parameter_count &&
+#ifdef SKYRIM_BATCH_VALIDATION
+        (baseline || fixture)) {
+#else
         skyrim_wasm::IsFunctionAllowed(g_selection_config, metadata.script, metadata.function)) {
+#endif
         const auto *frame_vars = reinterpret_cast<const skyrim_wasm::VariableView *>(
             reinterpret_cast<const std::byte *>(stack->top) + sizeof(skyrim_wasm::StackFrameView));
         std::vector<skyrim_wasm::runtime::PreparedGuest::ScalarValue> args;
@@ -4091,6 +4171,11 @@ std::uint32_t HookedScriptFunctionCall(skyrim_wasm::ScriptFunctionView *self,
 
         if (args_ok) {
             const auto entry = GetOrTranslateEntry(self);
+#ifdef SKYRIM_BATCH_VALIDATION
+            if (fixture && entry.guest) {
+                BatchLog(self->object_name, self->name, entry.is_resumable ? "RESUME" : "SYNC");
+            }
+#endif
             if (entry.is_latent && entry.guest != nullptr && entry.stage2_guest != nullptr &&
                 g_attempt_function_return != nullptr) {
                 try {
@@ -4292,6 +4377,9 @@ std::uint32_t HookedScriptFunctionCall(skyrim_wasm::ScriptFunctionView *self,
                                     ? (out_return.raw_bits != 0 ? 1ULL : 0ULL)
                                     : static_cast<std::uint64_t>(out_return.raw_bits);
                         }
+#ifdef SKYRIM_BATCH_VALIDATION
+                        BatchLog(self->object_name, self->name, "DONE");
+#endif
                         return skyrim_wasm::kCallResultCompleted;
                     }
                     if (!rctx->pending.active) {
@@ -4453,6 +4541,11 @@ std::uint32_t HookedScriptFunctionCall(skyrim_wasm::ScriptFunctionView *self,
                     }
 #endif
 
+#ifdef SKYRIM_BATCH_VALIDATION
+                    if (fixture) {
+                        BatchLog(self->object_name, self->name, "DONE", timed.exec_ns);
+                    }
+#endif
                     if (IsG09BenchmarkEnabled() && args.size() == 1 &&
                         args[0].kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::Int) {
                         RecordG09Sample(self->object_name, self->name,
@@ -4475,6 +4568,11 @@ std::uint32_t HookedScriptFunctionCall(skyrim_wasm::ScriptFunctionView *self,
         }
     }
 
+#ifdef SKYRIM_BATCH_VALIDATION
+    if (fixture) {
+        BatchLog(self->object_name, self->name, "FALLBACK");
+    }
+#endif
     return original(self, stack_ptr, error_logger, vm, in_script_tasklet);
 }
 

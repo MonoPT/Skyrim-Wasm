@@ -61,6 +61,10 @@ compare-trace file:
 prepare-rust-probe:
     @prepare-rust-probe
 
+# Prepare the isolated Windows comparison harness.
+prepare-rust-validation:
+    @prepare-rust-validation
+
 # Compile seven standalone Papyrus fixtures with Caprica.
 compile-papyrus:
     @compile-papyrus

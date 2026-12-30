@@ -1,6 +1,6 @@
 # Skyrim 3.2 instruction coverage
 
-18 December 2026 · [Heavy-modlist report](heavy-modlist-2026-12-18.md) · [R22–R25 findings](../research/phase-f/README.md) · [Inspector](../../tools/pex_info.py) · [C++ translator](../../src/runtime/pex_translator.cpp) · [Phase B compiler](../research/phase-b/compiler.py)
+30 December 2026 · [Batch 2.5 Rust validation](rust-port-validation-2026-12-30.md) · [Heavy-modlist report](heavy-modlist-2026-12-18.md) · [R22–R25 findings](../research/phase-f/README.md) · [Inspector](../../tools/pex_info.py) · [C++ translator](../../src/runtime/pex_translator.cpp) · [Phase B compiler](../research/phase-b/compiler.py)
 
 The inspector recognizes all 36 Skyrim opcode layouts. The C++ translator (`src/runtime/pex_translator.cpp`) accepts all 36 opcodes (`Int`, `Float`, `Bool`, `String`, `Object`, and `Array` parameters/locals/members/returns, plus `None`), with a general `br_table` CFG relooper and a resumable state-machine mode (`TranslateResumableFunction`) for latent and Papyrus-to-Papyrus calls. Each row gives the number of fixed operands. Calls also have a tagged argument count and argument values. Reading an instruction does not prove execution matches Skyrim.
 

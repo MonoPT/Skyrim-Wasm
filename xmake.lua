@@ -129,6 +129,10 @@ if is_plat("windows") then
 
     define_plugin("skyrim-wasm-plugin", "build/bin", has_config("rust_probe"))
     define_plugin("rust-probe-plugin", "build/probe-bin", true)
+    define_plugin("rust-validation-plugin", "build/validation-bin", true)
+    target("rust-validation-plugin")
+        add_defines("SKYRIM_BATCH_VALIDATION")
+    target_end()
 end
 
 target("windows-plugin")

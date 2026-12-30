@@ -33,6 +33,7 @@ $nativeHeaders = @(
     'src/runtime/rust_bridge.h'
     'src/runtime/rust_runtime.h'
     'src/plugin/openpapyrus_abi.h'
+    'src/plugin/batch_validation.inl'
     'src/plugin/selection.h'
     'src/plugin/skse_abi.h'
     'src/plugin/skyrim_wasm_api.h'
@@ -228,6 +229,59 @@ function Prepare-RustProbe {
     Write-Host "Prepared local probe at $root. Nothing deployed."
 }
 
+function Prepare-RustValidation {
+    if (!$IsWindows -or !$env:CAPRICA -or !$env:SKYRIM_SCRIPT_SOURCE -or !$env:SR25_QUEST) {
+        throw 'Set CAPRICA, SKYRIM_SCRIPT_SOURCE and SR25_QUEST on Windows.'
+    }
+
+    $questHash = 'FAE9DA43C646A5A5A13C66A135B44B8B85ABD6F20FED7417CED8950830415E55'
+    if ((Get-FileHash -LiteralPath $env:SR25_QUEST).Hash -ne $questHash) {
+        throw 'Expected the original D09 manual quest.'
+    }
+
+    $root = Join-Path $PWD "build/validation/$([guid]::NewGuid())"
+    $source = Join-Path $root 'source'
+    $data = Join-Path $root 'Data'
+    $scripts = Join-Path $data 'Scripts'
+    $plugins = Join-Path $data 'SKSE/Plugins'
+    New-Item -ItemType Directory -Path $source, $scripts | Out-Null
+    Copy-Item tests/validation/BatchHelper.psc, tests/validation/BatchParent.psc $source
+    Copy-Item tests/RustPortProbe.psc, tests/rust-probe/RustPortCaller.psc $source
+    Invoke-ProjectTool $python @('-B', 'tools/validation_cases.py', $source)
+
+    $imports = (Resolve-Path -LiteralPath $env:SKYRIM_SCRIPT_SOURCE).Path
+    $flags = Join-Path $imports 'TESV_Papyrus_Flags.flg'
+    Push-Location $source
+    try {
+        Invoke-ProjectTool $env:CAPRICA @('-g', 'skyrim', '-i', $imports, '-f', $flags, '--enable-debug-info=0', '.')
+        foreach ($script in Get-ChildItem -File -Filter '*.psc') {
+            Copy-Item -LiteralPath "$($script.BaseName).pex" -Destination $scripts
+        }
+    }
+    finally {
+        Pop-Location
+    }
+
+    Copy-Item -LiteralPath $env:SR25_QUEST -Destination "$data/PhaseEBaselineManual.esp"
+    Invoke-ProjectTool xmake @('config', '-y', '-m', 'release', '-o', 'build', '--plat=windows', '--arch=x64', '--toolchain=msvc', '--rust_probe=n')
+    Invoke-ProjectTool xmake @('build', 'rust-validation-plugin')
+    Invoke-ProjectTool xmake @('install', '-o', $data, 'rust-validation-plugin')
+    Copy-Item tests/rust-probe/Skyrim-Wasm.ini $plugins
+    Invoke-ProjectTool $python @(
+        '-c',
+        "import pathlib, sys, wasmtime; pathlib.Path(sys.argv[1]).write_bytes(wasmtime.wat2wasm(pathlib.Path('tests/fixtures/fixed_return.wat').read_text()))",
+        (Join-Path $plugins 'skyrim-wasm-guest.wasm')
+    )
+
+    $files = Get-ChildItem -LiteralPath $data -File -Recurse
+    if ($files.Count -ne 13 -or $files.Name -contains 'Debug.pex') {
+        throw 'Unexpected validation kit contents.'
+    }
+
+    $files | Get-FileHash -Algorithm SHA256 | Export-Csv -Path "$root/sha256.csv"
+    Write-Host "Prepared validation kit at $root. Nothing deployed."
+}
+
 function Compile-Fixtures {
     if (!$env:CAPRICA -or !(Test-Path -LiteralPath $env:CAPRICA -PathType Leaf)) {
         throw 'Set CAPRICA to the full path of Caprica.exe. See docs/development/setup.md.'
@@ -374,6 +428,9 @@ switch ($command) {
     }
     'prepare-rust-probe' {
         Prepare-RustProbe
+    }
+    'prepare-rust-validation' {
+        Prepare-RustValidation
     }
     'compile-papyrus' {
         Compile-Fixtures
