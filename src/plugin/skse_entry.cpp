@@ -1951,8 +1951,11 @@ bool G08PropGetF32Callback(void *, std::uint32_t obj_form_id, std::uint32_t prop
     const skyrim_wasm::VariableView *var = nullptr;
     std::optional<skyrim_wasm::runtime::ConstReturnValue> cval;
     if (out_value == nullptr || !ResolveAutoPropOrConst(obj_form_id, prop_hash, var, cval)) {
-        SKSE::log::info("Skyrim-Wasm: prop_get_i32 unresolved form_id=0x{:08x} prop_hash=0x{:08x}.",
-                        obj_form_id, prop_hash);
+        char log_buf[160]{};
+        std::snprintf(log_buf, sizeof(log_buf),
+                      "Skyrim-Wasm: prop_get_f32 unresolved form_id=0x%08x prop_hash=0x%08x.\n",
+                      obj_form_id, prop_hash);
+        WriteLog(log_buf);
         return false;
     }
     if (cval.has_value()) {

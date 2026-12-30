@@ -1,6 +1,6 @@
 # Rust opcode parity, unbounded compiler FFI, and runtime performance
 
-**Status:** Active (Phases 1–3 implemented and offline-verified; Phase 4 pending)
+**Status:** Implemented (Phases 1–4 implemented and offline-verified on `rust-port`; live AE 1.6.1170 / OpenPapyrus 1.1.4.0 verification pending)
 **Date:** 2026-12-30  
 **Branch:** `rust-port`  
 **Upstream reference:** Pinned OpenPapyrus 1.1.4 (`vendor/openpapyrus/`, based on `e191d51e2ed6d2160a7fa8cb6ce4c4cc09e1e953`) and `CommonLibSSE-OpenPapyrus` (`42b03c38a139de71b7a38f562cc416422e62ebe7`).
@@ -87,9 +87,9 @@ Replaced the fixed-size `RustProgramV2..V6`, `RustTextV4`, `RustOutputV2`, and `
 2. Replaced per-call `Linker::new` + import closure registration in `PreparedHost` ([host.rs](../../crates/wasm-runtime/src/host.rs), [callbacks.rs](../../crates/wasm-runtime/src/host/callbacks.rs)) with a shared `Linker<HostState>`, per-module `wasmtime::InstancePre<HostState>`, O(1) `u64` callback-presence bitmask check, and stack `[Val; 16]` argument buffer — cutting host-importing setup from `2.70–3.40 µs` to `0.90 µs` (`3.0–3.8x`).
 3. Enabled Wasmtime `PoolingAllocationConfig` (`64` concurrent slots, `4 MiB` max memory, `64 KiB` resident page, `memory_init_cow(false)`, with automatic fallback to on-demand allocation) — cutting `string_concat_loop_50` from `32.40 µs` to `17.40 µs` (`1.86x`) and `resumable_2step_cycle` from `84.50 µs` to `53.60 µs` (`1.58x`).
 
-## 5. Phase 4 · Cleanup, compatibility tooling, and roadmap
+## 5. Phase 4 · Cleanup, compatibility tooling, and CI (implemented)
 
-- Point `tools/lab.py` compatibility checks at the Rust compiler (`papyrus-pex` / `papyrus-wasm`) alongside the reference interpreter so the production compiler is tested directly (closes Alignment Audit #4).
-- Reconcile [alignment-audit.md](../development/alignment-audit.md) and superseded task records (`SR01-bridge.md`, `phase-e.md`).
-- Evaluate moving OpenPapyrus packed-bitstream decoding (`BitReader`/`DecodeInstructions`) into Rust and trimming legacy probe routes in `skse_entry.cpp`.
-- Later queued work: `SR06` guest SDK / WIT alignment, `SR05` Mudcrab backend, `G11` SE 1.5.97 / 1.7.104 runtimes.
+- Wired `tools/lab.py` (`prepare`, `compare`, `compare_trace`, `inspect-pex`) to compile and verify `Probe.pex` through the production Rust compiler (`papyrus-pex --function <name>` + `papyrus-wasm`) alongside the Phase B reference compiler across all 2,326 cases (closes Alignment Audit #4).
+- Fixed Linux cross-compilation CI in `.github/workflows/standalone.yml` (`gcc-mingw-w64-x86-64` for `windows-sys` `dlltool`/MinGW build tools) and guarded CommonLib logging in `src/plugin/skse_entry.cpp` (`G08PropGetF32Callback`) for non-CommonLib Linux cross-builds.
+- Reconciled [alignment-audit.md](../development/alignment-audit.md) and moved superseded task records (`SR01-bridge.md`, `phase-e.md`) to `.agents/tasks/completed/`.
+- Later queued work remains tracked separately: `SR06` guest SDK / WIT alignment (`pending/SR06-sdk.md`), `SR05` Mudcrab backend (`pending/SR05-mudcrab.md`), `G11` SE 1.5.97 / 1.7.104 runtimes (`blocked/G11-commonlib-multi-runtime.md`).

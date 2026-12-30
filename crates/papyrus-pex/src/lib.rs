@@ -134,19 +134,32 @@ fn scalar(
 
 /// Read one scalar function and resolve local names before emission.
 pub fn parse_program(bytes: &[u8]) -> Result<papyrus_ir::Program> {
-    parse(bytes, false)
+    parse(bytes, None, false)
 }
 
 /// Resolve additional method and property requests for a host that can suspend.
 pub fn parse_resumable(bytes: &[u8]) -> Result<papyrus_ir::Program> {
-    parse(bytes, true)
+    parse(bytes, None, true)
 }
 
-fn parse(bytes: &[u8], resumable: bool) -> Result<papyrus_ir::Program> {
+/// Select a named function (case-insensitive) from a multi-function Skyrim 3.2 PEX.
+pub fn parse_named_program(bytes: &[u8], function_name: &str) -> Result<papyrus_ir::Program> {
+    parse(bytes, Some(function_name), false)
+}
+
+/// Select a named function from a multi-function Skyrim 3.2 PEX in resumable mode.
+pub fn parse_named_resumable(bytes: &[u8], function_name: &str) -> Result<papyrus_ir::Program> {
+    parse(bytes, Some(function_name), true)
+}
+
+fn parse(bytes: &[u8], target_name: Option<&str>, resumable: bool) -> Result<papyrus_ir::Program> {
     use papyrus_ir::{MAX_INSTRUCTIONS, MAX_SLOTS, Operand, Program, Step};
     use std::collections::HashMap;
 
-    let function = read_function(bytes)?;
+    let function = match target_name {
+        None => read_function(bytes)?,
+        Some(name) => read_named_function(bytes, name)?,
+    };
     let result = slot_type(function.return_type)?;
     let parameter_count = function.params.len();
     if function.flags & !1 != 0
@@ -567,6 +580,118 @@ fn read_function(bytes: &[u8]) -> Result<Function<'_>> {
         return Err(Error::Invalid);
     }
 
+    build_cfg(&function)?;
+    Ok(function)
+}
+
+/// Read a Skyrim 3.2 PEX with optional debug info, user flags, variables/properties,
+/// and multiple functions in the unnamed state, returning the named function.
+fn read_named_function<'a>(bytes: &'a [u8], target_name: &str) -> Result<Function<'a>> {
+    let mut reader = Reader {
+        bytes,
+        strings: Vec::new(),
+    };
+    reader.expect(&[0xfa, 0x57, 0xc0, 0xde, 3, 2, 0, 1])?;
+    reader.take(8)?;
+
+    for _ in 0..3 {
+        reader.string()?;
+    }
+
+    for _ in 0..reader.word()? {
+        let string = reader.string()?;
+        reader.strings.push(string);
+    }
+
+    // Optional debug info section.
+    match reader.take(1)?[0] {
+        0 => {}
+        1 => {
+            reader.take(8)?;
+            for _ in 0..reader.word()? {
+                reader.word()?; // object
+                reader.word()?; // state
+                reader.word()?; // function
+                reader.take(1)?; // function type
+                let line_count = reader.word()?;
+                reader.take(usize::from(line_count) * 2)?;
+            }
+        }
+        _ => return Err(Error::Invalid),
+    }
+
+    // User flag definitions.
+    for _ in 0..reader.word()? {
+        reader.word()?; // flag name
+        reader.take(1)?; // flag index
+    }
+
+    // Expect one object.
+    if reader.word()? != 1 {
+        return Err(Error::Unsupported);
+    }
+    let object = reader.name()?;
+    if object.is_empty() {
+        return Err(Error::Invalid);
+    }
+
+    reader.take(4)?; // serialized object size
+    let parent = reader.name()?;
+    reader.name()?; // documentation
+    reader.take(4)?; // user flags
+    reader.name()?; // auto state name
+
+    // Skip object variables (name, type, user_flags, default value).
+    for _ in 0..reader.word()? {
+        reader.word()?;
+        reader.word()?;
+        reader.take(4)?;
+        let _ = reader.value()?;
+    }
+
+    // Skip object properties.
+    for _ in 0..reader.word()? {
+        reader.word()?; // name
+        reader.word()?; // type
+        reader.word()?; // doc
+        reader.take(4)?; // user flags
+        let flags = reader.take(1)?[0];
+        if flags & 4 != 0 {
+            reader.word()?; // auto var name
+        } else {
+            if flags & 1 != 0 {
+                let _ = parse_function(&mut reader, b"", parent)?;
+            }
+            if flags & 2 != 0 {
+                let _ = parse_function(&mut reader, b"", parent)?;
+            }
+        }
+    }
+
+    let mut matched: Option<Function<'a>> = None;
+    for _ in 0..reader.word()? {
+        let state_name = reader.name()?;
+        let fn_count = reader.word()?;
+        for _ in 0..fn_count {
+            let name = reader.name()?;
+            if name.is_empty() {
+                return Err(Error::Invalid);
+            }
+            let func = parse_function(&mut reader, name, parent)?;
+            if state_name.is_empty() && name.eq_ignore_ascii_case(target_name.as_bytes()) {
+                if matched.is_some() {
+                    return Err(Error::Invalid);
+                }
+                matched = Some(func);
+            }
+        }
+    }
+
+    if !reader.bytes.is_empty() {
+        return Err(Error::Invalid);
+    }
+
+    let function = matched.ok_or(Error::Unsupported)?;
     build_cfg(&function)?;
     Ok(function)
 }
