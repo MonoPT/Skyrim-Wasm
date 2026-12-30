@@ -21,8 +21,12 @@ Linux verification for 6080793 passed `just check` with 5 Rust tests, 5 Xmake te
 
 2026-12-30. User requests continuing Batch 2 with Mudcrab reuse. Verified main f3811df10becf379a9f02a86bf6b30227cc00d7d against the local converter. Adapt its PEX reader and CFG, then test shared integer functions with locals, guards and branches.
 
-Adapted Mudcrab function decoding and CFG checks, pinned and attributed in mudcrab.rs. Four PEX tests pass including the upstream branching shape, invalid jumps and every truncated scalar prefix.
+Adapted Mudcrab function decoding and CFG checks, pinned and attributed in the PEX crate. Four PEX tests pass including the upstream branching shape, invalid jumps and every truncated scalar prefix.
 
 Shared Program validation and Wasm emission now cover typed slots, integer arithmetic, comparisons, assignment, conditional/unconditional branches and returns. Seven Rust tests and three synthetic disk PEX Wasmtime tests passed, including a sum loop and zero/overflow division guards. Next connect the packed path.
 
 2026-12-30. Packed V2 now borrows decoded slots and steps through caller-owned buffers. Existing Sum loop matched C++ for -1, 0, 1, 10 and 100. Negative tests covered ABI versions, null pointers, invalid slot references and excessive counts. Disk tests exercised all 17 supported opcode shapes, including signed comparisons and overflow. Linux just check passed (7 Rust, 5 Xmake and 22 Python tests). No Windows, in-game or retail interpreter equivalence claim. Next extend typed operands beyond Int and Bool, then add host operations and suspension. The ordinary plugin remains on C++ unless built with the probe option.
+
+2026-12-30. User requests integrating borrowed code directly into papyrus-pex, retaining attribution, and continuing to floating-point support. Baseline 9cebc61.
+
+Integrated the decoder and control-flow checks in lib.rs. All five PEX tests passed. No source-specific module references remain.

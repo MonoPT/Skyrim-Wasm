@@ -71,8 +71,8 @@ fn with_body(count: u16, body: &[u8]) -> Vec<u8> {
 #[test]
 fn checks_relative_targets_before_lowering() {
     let bytes = with_body(3, &[22, 5, 0, 3, 0, 0, 0, 2, 26, 0, 26, 0]);
-    let function = mudcrab::read_function(&bytes).unwrap();
-    let cfg = mudcrab::build_cfg(&function).unwrap();
+    let function = read_function(&bytes).unwrap();
+    let cfg = build_cfg(&function).unwrap();
     assert_eq!(cfg.blocks[0].successors, [1, 2]);
 
     for offset in [-1_i32, 2, i32::MAX] {
@@ -86,7 +86,7 @@ fn checks_relative_targets_before_lowering() {
         Err(Error::Invalid)
     );
     let exit = with_body(1, &[20, 3, 0, 0, 0, 1]);
-    assert!(mudcrab::read_function(&exit).is_ok());
+    assert!(read_function(&exit).is_ok());
 }
 
 #[test]
