@@ -2,7 +2,7 @@ mod calls;
 mod resume;
 use crate::imports::{Host, Imports};
 use papyrus_ir::{Operand, Program, SlotType, Step};
-pub use resume::compile_resumable;
+pub use resume::{CallTarget, compile_resumable, compile_resumable_with};
 use wasm_encoder::{BlockType, Function, Instruction as Op, ValType};
 
 fn load(f: &mut Function, value: Operand) {

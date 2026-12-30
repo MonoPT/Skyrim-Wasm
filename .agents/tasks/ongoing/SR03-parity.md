@@ -60,3 +60,7 @@ Synchronous disk PEX calls verified. All 9 Rust and 25 focused Python tests pass
 Explicit resumable Wasm output passes 9 Rust and 27 focused Python tests. A synthetic wait retained 32 across a second parent suspension and completed with 42. Invalid resume index trapped before a host call. Next compare the packed loop under PreparedGuest.
 
 V6 packed comparison passed synchronous Debug.Trace plus ParentPing, a wait retaining 48 and completing with 55, and two loop suspensions on Compute(0) and Compute(1) completing with 30. A fresh Wasm instance restored String and Float slots from a synthetic snapshot. Checked ABI bounds, reviewed the diff and updated setup and opcode notes. Linux just check passed (9 Rust, 5 Xmake and 48 Python tests). All 36 opcode shapes have synthetic coverage within the subset. No live VM parity claim. Resumable mode suspends every static and parent call. Next address per-call eligibility, script state changes and wider receiver coverage. Windows and in-game traces stay deferred.
+
+2026-12-30. Continue SR03 at 46d0d3c. Let the host select synchronous parent and static calls within resumable modules. Compare a mixed call sequence against C++ and record next steps for each batch. Keep live testing deferred.
+
+Portable selector receives the original instruction index and borrowed class and method bytes. All 10 Rust tests passed, including validation of a mixed module. Next pass eligibility decisions from the C++ native filter.

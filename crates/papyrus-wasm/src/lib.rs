@@ -95,4 +95,4 @@ fn signed_constants_validate() {
 }
 
 mod program;
-pub use program::{compile_program, compile_resumable};
+pub use program::{CallTarget, compile_program, compile_resumable, compile_resumable_with};
