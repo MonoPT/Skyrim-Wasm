@@ -1,5 +1,6 @@
 use papyrus_ir::{
-    Literals, MAX_INSTRUCTIONS, MAX_SLOTS, Operand, Program, SelfMethod, SlotType, Step, TEXT_LIMIT,
+    Element, Literals, MAX_INSTRUCTIONS, MAX_SLOTS, Operand, Program, SelfMethod, SlotType, Step,
+    TEXT_LIMIT,
 };
 
 #[repr(C)]
@@ -9,18 +10,18 @@ struct RawOperand {
 }
 
 #[repr(C)]
-struct RawStep {
+struct RawStep<const N: usize> {
     opcode: u32,
     count: u32,
-    args: [RawOperand; 3],
+    args: [RawOperand; N],
 }
 
 #[repr(C)]
-pub struct RawProgram {
+pub struct RawProgram<const N: usize = 3> {
     slot_count: u32,
     step_count: u32,
     types: [u8; MAX_SLOTS],
-    steps: [RawStep; MAX_INSTRUCTIONS],
+    steps: [RawStep<N>; MAX_INSTRUCTIONS],
 }
 
 #[repr(C)]
@@ -28,8 +29,11 @@ pub struct Output {
     bytes: [u8; 32768],
 }
 
-const _: () = assert!(size_of::<RawStep>() == 32);
+const _: () = assert!(size_of::<RawStep<3>>() == 32);
 const _: () = assert!(size_of::<RawProgram>() == 8456);
+
+const _: () = assert!(size_of::<RawStep<4>>() == 40);
+const _: () = assert!(size_of::<RawProgram<4>>() == 10504);
 
 #[repr(C)]
 pub struct RawText {
@@ -38,18 +42,22 @@ pub struct RawText {
 }
 const _: () = assert!(size_of::<RawText>() == 16388);
 
-fn slot_type(kind: u8, strings: bool) -> Option<SlotType> {
+fn slot_type(kind: u8, strings: bool, arrays: bool) -> Option<SlotType> {
     match kind {
         2 if strings => Some(SlotType::String),
         3 => Some(SlotType::Int),
         4 => Some(SlotType::Float),
         5 => Some(SlotType::Bool),
+        12 if arrays => Some(SlotType::Array(Element::String)),
+        13 if arrays => Some(SlotType::Array(Element::Int)),
+        14 if arrays => Some(SlotType::Array(Element::Float)),
+        15 if arrays => Some(SlotType::Array(Element::Bool)),
         _ => None,
     }
 }
 
-fn decode(
-    input: &RawProgram,
+fn decode<const N: usize>(
+    input: &RawProgram<N>,
     signature: Option<(u32, u8)>,
     text: Option<&RawText>,
 ) -> Option<Program> {
@@ -64,7 +72,7 @@ fn decode(
             return None;
         }
 
-        slots.push(slot_type(kind, text.is_some())?);
+        slots.push(slot_type(kind, text.is_some(), N == 4)?);
     }
 
     let mut steps = Vec::new();
@@ -107,7 +115,7 @@ fn decode(
         Some((count, result)) => Program::with_literals(
             slots,
             count as usize,
-            slot_type(result, text.is_some())?,
+            slot_type(result, text.is_some(), N == 4)?,
             steps,
             literals,
         ),
@@ -177,8 +185,34 @@ pub unsafe extern "C" fn skyrim_compile_program_v4(
     }
 }
 
-unsafe fn compile_into(
-    input: *const RawProgram,
+/// # Safety
+/// V4 ownership rules apply. Input must use the four-operand V5 layout.
+/// All offsets are relative to its byte array. No pointer survives the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn skyrim_compile_program_v5(
+    version: u32,
+    input: *const RawProgram<4>,
+    output: *mut Output,
+    parameter_count: u32,
+    result_type: u8,
+    text: *const RawText,
+) -> i32 {
+    if version != 5 || text.is_null() {
+        return -2;
+    }
+    // SAFETY: the caller provides initialized, disjoint buffers for this call.
+    unsafe {
+        compile_into(
+            input,
+            output,
+            Some((parameter_count, result_type)),
+            Some(&*text),
+        )
+    }
+}
+
+unsafe fn compile_into<const N: usize>(
+    input: *const RawProgram<N>,
     output: *mut Output,
     signature: Option<(u32, u8)>,
     text: Option<&RawText>,

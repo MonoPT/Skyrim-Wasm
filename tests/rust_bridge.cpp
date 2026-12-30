@@ -137,7 +137,39 @@ static bool CheckStringBounds() {
     return output.bytes[0] == 123 && compile() > 0;
 }
 
+static bool CheckArrayBounds() {
+    RustProgramV5 input{};
+    RustOutputV2 output{};
+    RustTextV4 text{};
+    output.bytes[0] = 123;
+    input.slot_count = 1;
+    input.types[0] = 13;
+    input.step_count = 1;
+    input.steps[0].opcode = 26;
+    input.steps[0].count = 5;
+    input.steps[0].args[0] = {6, 0};
+    const auto compile = [&]() {
+        return skyrim_compile_program_v5(5, &input, &output, 1, 13, &text);
+    };
+    if (skyrim_compile_program_v5(4, &input, &output, 1, 13, &text) != -2 ||
+        skyrim_compile_program_v5(5, &input, &output, 1, 13, nullptr) != -2 || compile() != -1) {
+        return false;
+    }
+
+    input.steps[0].count = 1;
+    input.types[0] = 11;
+    if (compile() != -1) {
+        return false;
+    }
+    input.types[0] = 13;
+    return output.bytes[0] == 123 && compile() > 0;
+}
+
 int main() {
+    if (!CheckArrayBounds()) {
+        return 6;
+    }
+
     if (!CheckStringBounds()) {
         return 5;
     }

@@ -10,7 +10,9 @@ The Rust backend also supports two read-only host operations. CALLMETHOD (23) is
 
 String parameters, locals, literals and results support same-type assignment, equality, STRCAT (27) and self properties. Equality and concatenation use the host's string functions. String casts, ordering and truth tests are unsupported. PROPSET (29) accepts Int, Float, Bool and String values on `self`. It passes receiver -1 and the original name to `host_prop_set`. A host failure traps. Replaying a function after a write could duplicate side effects.
 
-These paths have standalone evidence only. The Windows Rust probe remains restricted to RustPortProbe.Run. Arbitrary native calls, other receivers, arrays and resumable functions remain outside the Rust subset.
+Array instructions 30–35 support creation, length, indexed reads and writes, Find and RFind for Int[], Float[], Bool[] and String[]. Array parameters, locals and results use host handles. Assignment copies a handle. Indices, lengths and search starts must be Int. The element type must match exactly. The host implements allocation, bounds handling and search semantics. The packed comparison uses an Int[] fixture. Synthetic PEX tests check the callback arguments for all four types.
+
+These paths have standalone evidence only. The Windows Rust probe remains restricted to RustPortProbe.Run. Arbitrary native calls, other receivers, object arrays, member arrays, array properties and resumable functions remain outside the Rust subset.
 
 The [PEX tests](../../tests/test_rust_port.py) execute synthetic functions under Wasmtime with fuel. The packed adapter is tested separately. The table below describes the wider C++ coverage.
 

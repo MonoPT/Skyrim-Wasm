@@ -81,3 +81,26 @@ extern "C" std::int32_t skyrim_compile_program_v4(std::uint32_t version, const R
                                                   RustOutputV2 *output,
                                                   std::uint32_t parameter_count,
                                                   std::uint8_t result_type, const RustTextV4 *text);
+
+// Find and RFind carry a fourth operand for the starting index. V5 retains
+// V4 buffer ownership and status codes. Arrays are host-owned i32 handles.
+struct RustStepV5 {
+    std::uint32_t opcode;
+    std::uint32_t count;
+    RustOperandV2 args[4];
+};
+
+struct RustProgramV5 {
+    std::uint32_t slot_count;
+    std::uint32_t step_count;
+    std::uint8_t types[256];
+    RustStepV5 steps[256];
+};
+
+static_assert(sizeof(RustStepV5) == 40);
+static_assert(sizeof(RustProgramV5) == 10504);
+
+extern "C" std::int32_t skyrim_compile_program_v5(std::uint32_t version, const RustProgramV5 *input,
+                                                  RustOutputV2 *output,
+                                                  std::uint32_t parameter_count,
+                                                  std::uint8_t result_type, const RustTextV4 *text);

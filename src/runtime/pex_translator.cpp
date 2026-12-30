@@ -3444,7 +3444,12 @@ std::optional<RustSelfMethod> ResolveRustMethod(std::string_view type, std::stri
     return std::nullopt;
 }
 
-bool EncodeRustHost(const PackedFunctionView &fn, const Instruction &ins, RustStepV2 &step,
+bool IsRustSlotType(std::uint64_t type) {
+    return IsSupportedScalarType(type) || type == kRawTypeString ||
+           (type >= kRawTypeStringArray && type <= kRawTypeBoolArray);
+}
+
+bool EncodeRustHost(const PackedFunctionView &fn, const Instruction &ins, RustStepV5 &step,
                     RustTextV4 &text) {
     const auto &name = ins.operands[0];
     const auto &receiver = ins.operands[1];
@@ -3504,16 +3509,16 @@ bool EncodeRustHost(const PackedFunctionView &fn, const Instruction &ins, RustSt
 
 std::optional<std::vector<std::uint8_t>> TranslateRustScalar(const PackedFunctionView &fn) {
     if (fn.param_count > fn.var_raw_types.size() || fn.var_raw_types.size() > 256 ||
-        (!IsSupportedScalarType(fn.return_raw_type) && fn.return_raw_type != kRawTypeString)) {
+        !IsRustSlotType(fn.return_raw_type)) {
         return std::nullopt;
     }
 
     auto text = std::make_unique<RustTextV4>();
-    RustProgramV2 input{};
+    RustProgramV5 input{};
     input.slot_count = static_cast<std::uint32_t>(fn.var_raw_types.size());
     for (std::size_t i = 0; i < fn.var_raw_types.size(); ++i) {
         const auto type = fn.var_raw_types[i];
-        if (!IsSupportedScalarType(type) && type != kRawTypeString) {
+        if (!IsRustSlotType(type)) {
             return std::nullopt;
         }
 
@@ -3560,7 +3565,7 @@ std::optional<std::vector<std::uint8_t>> TranslateRustScalar(const PackedFunctio
 
     auto output = std::make_unique<RustOutputV2>();
     const auto length =
-        skyrim_compile_program_v4(4, &input, output.get(), fn.param_count,
+        skyrim_compile_program_v5(5, &input, output.get(), fn.param_count,
                                   static_cast<std::uint8_t>(fn.return_raw_type), text.get());
     if (length == -1) {
         return std::nullopt;

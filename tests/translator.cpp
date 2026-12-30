@@ -1913,6 +1913,76 @@ bool TestArraysAndMemberStringStrCat() {
         return false;
     };
 
+#ifdef SKYRIM_RUST_COMPILER
+    {
+        auto callbacks = cb;
+        callbacks.array_find = [](void *user, std::int32_t handle, PreparedGuest::ScalarKind kind,
+                                  std::uint32_t bits, std::int32_t start, bool reverse,
+                                  std::int32_t *out) -> bool {
+            const auto &values = static_cast<MockState *>(user)->int_arr;
+            if (handle != 1 || kind != PreparedGuest::ScalarKind::Int || values.size() != 3 ||
+                bits != 25 || start != (reverse ? -1 : 0)) {
+                return false;
+            }
+            *out = reverse ? 2 : 0;
+            return true;
+        };
+
+        BitWriter array;
+        array.write_opcode(30);
+        array.write_local(2, 0);
+        array.write_int(3);
+        array.write_opcode(31);
+        array.write_local(2, 1);
+        array.write_local(2, 0);
+        for (const int index : {0, 2}) {
+            array.write_opcode(33);
+            array.write_local(2, 0);
+            array.write_int(index);
+            array.write_int(25);
+        }
+        array.write_opcode(32);
+        array.write_local(2, 2);
+        array.write_local(2, 0);
+        array.write_int(2);
+        for (const bool reverse : {false, true}) {
+            array.write_opcode(reverse ? 35 : 34);
+            array.write_local(2, 0);
+            array.write_local(2, 3);
+            array.write_local(2, 2);
+            array.write_int(reverse ? -1 : 0);
+            // Accumulate the length and both search results.
+            array.write_opcode(1);
+            array.write_local(2, 1);
+            array.write_local(2, 1);
+            array.write_local(2, 3);
+        }
+        array.write_opcode(26);
+        array.write_local(2, 1);
+
+        const std::array<std::uint64_t, 4> slots{13, kTypeInt, kTypeInt, kTypeInt};
+        const PackedFunctionView view{array.position(), 8, 2, 0, array.data(), 0, slots};
+        const auto rust = skyrim_wasm::runtime::TranslateRustScalar(view);
+        const auto reference = TranslatePackedFunction(view);
+        if (!Check(rust && reference, "Primitive array operations should translate")) {
+            return false;
+        }
+        MockState isolated;
+        callbacks.user_data = &isolated;
+        for (const auto *bytes : {&*rust, &*reference}) {
+            isolated.int_arr.clear();
+            const PreparedGuest guest(*bytes);
+            const auto result =
+                guest.invokeScalarTimed({}, PreparedGuest::ScalarKind::Int, &callbacks);
+            if (!Check(result.value.raw_bits == 5 &&
+                           isolated.int_arr == std::vector<std::int32_t>{25, 0, 25},
+                       "Array length, writes or search mismatch")) {
+                return false;
+            }
+        }
+    }
+#endif
+
     BitWriter bw;
     // ARRAY_CREATE loc(1) = new Int[3]
     bw.write_opcode(30);
