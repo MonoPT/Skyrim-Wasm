@@ -9,6 +9,7 @@ fn load(f: &mut Function, value: Operand) {
         }
         Operand::Local(index) => Op::LocalGet(index),
         Operand::FloatBits(bits) => Op::F32Const(f32::from_bits(bits).into()),
+        Operand::Text(handle) => Op::I32Const(handle as i32),
         Operand::Int(value) => Op::I32Const(value),
         Operand::Bool(value) => Op::I32Const(i32::from(value)),
     };
@@ -21,7 +22,7 @@ const FLOAT_MINIMUM: f32 = 0.0001;
 fn wasm_type(kind: SlotType) -> ValType {
     match kind {
         SlotType::Float => ValType::F32,
-        SlotType::Int | SlotType::Bool => ValType::I32,
+        SlotType::Int | SlotType::Bool | SlotType::String => ValType::I32,
     }
 }
 
@@ -134,6 +135,41 @@ fn store_binary(f: &mut Function, opcode: u8, dst: u32, lhs: Operand, rhs: Opera
     f.instruction(&Op::LocalSet(dst));
 }
 
+fn write_property(
+    f: &mut Function,
+    imports: &mut Imports,
+    name: u32,
+    value: Operand,
+    kind: SlotType,
+) {
+    let tag = match kind {
+        SlotType::Int => 0,
+        SlotType::Float => 1,
+        SlotType::Bool => 2,
+        SlotType::String => 4,
+    };
+    // Writes use -1 for self and the original property name, unlike reads.
+    f.instruction(&Op::I32Const(-1));
+    f.instruction(&Op::I32Const((name >> 16) as i32));
+    f.instruction(&Op::I32Const((name & 0xffff) as i32));
+    f.instruction(&Op::I32Const(tag));
+    load(f, value);
+    if kind == SlotType::String {
+        // Only locals and literals reach this path. Reloading has no side effects.
+        f.instruction(&Op::I32Const(16));
+        f.instruction(&Op::I32ShrU);
+        load(f, value);
+        f.instruction(&Op::I32Const(0xffff));
+        f.instruction(&Op::I32And);
+    } else {
+        if kind == SlotType::Float {
+            f.instruction(&Op::I32ReinterpretF32);
+        }
+        f.instruction(&Op::I32Const(0));
+    }
+    f.instruction(&Op::Call(imports.require(Host::PropertySet)));
+}
+
 fn emit(f: &mut Function, imports: &mut Imports, program: &Program, step: &Step, depth: u32) {
     let pc = program.slot_count();
     let kind = |value| program.kind(value).expect("validated slot");
@@ -151,6 +187,7 @@ fn emit(f: &mut Function, imports: &mut Imports, program: &Program, step: &Step,
         }
         (28, [Operand::PropertyHash(hash), dest @ Local(dst)]) => {
             let host = match kind(dest) {
+                SlotType::String => Host::PropertyString,
                 SlotType::Float => Host::PropertyFloat,
                 SlotType::Int | SlotType::Bool => Host::PropertyInt,
             };
@@ -158,6 +195,20 @@ fn emit(f: &mut Function, imports: &mut Imports, program: &Program, step: &Step,
             // The property ABI uses form ID zero to select the active instance.
             f.instruction(&Op::I32Const(0));
             f.instruction(&Op::I32Const(*hash as i32));
+            f.instruction(&Op::Call(imports.require(host)));
+            f.instruction(&Op::LocalSet(*dst));
+        }
+        (29, [Operand::Text(name), value]) => {
+            write_property(f, imports, *name, *value, kind(value));
+        }
+        (opcode, [Local(dst), lhs, rhs]) if kind(lhs) == SlotType::String => {
+            let host = if opcode == 27 {
+                Host::Concat
+            } else {
+                Host::StringEqual
+            };
+            load(f, *lhs);
+            load(f, *rhs);
             f.instruction(&Op::Call(imports.require(host)));
             f.instruction(&Op::LocalSet(*dst));
         }
@@ -268,5 +319,11 @@ pub fn compile_program(program: &Program) -> Vec<u8> {
         f.instruction(&Op::Unreachable);
     }
 
-    super::finish(f, &params, wasm_type(program.result()), imports)
+    super::finish(
+        f,
+        &params,
+        wasm_type(program.result()),
+        imports,
+        program.guest_data(),
+    )
 }

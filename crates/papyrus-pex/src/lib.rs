@@ -67,6 +67,7 @@ pub fn parse_scalar(bytes: &[u8]) -> Result<IntBody> {
 fn slot_type(name: &[u8]) -> Result<papyrus_ir::SlotType> {
     use papyrus_ir::SlotType;
     match name.to_ascii_lowercase().as_slice() {
+        b"string" => Ok(SlotType::String),
         b"int" => Ok(SlotType::Int),
         b"float" => Ok(SlotType::Float),
         b"bool" => Ok(SlotType::Bool),
@@ -95,7 +96,11 @@ fn property_hash(name: &[u8]) -> u32 {
     })
 }
 
-fn scalar(value: &Value<'_>, names: &std::collections::HashMap<Vec<u8>, u32>) -> Result<Operand> {
+fn scalar(
+    literals: &mut papyrus_ir::Literals,
+    value: &Value<'_>,
+    names: &std::collections::HashMap<Vec<u8>, u32>,
+) -> Result<Operand> {
     match value {
         Value::Identifier(name) => {
             let slot = names
@@ -103,6 +108,7 @@ fn scalar(value: &Value<'_>, names: &std::collections::HashMap<Vec<u8>, u32>) ->
                 .ok_or(Error::Invalid)?;
             Ok(Operand::Local(*slot))
         }
+        Value::String(text) => literals.append(text).ok_or(Error::Unsupported),
         Value::Float(value) => Ok(Operand::FloatBits(value.to_bits())),
         Value::Integer(value) => Ok(Operand::Int(*value)),
         Value::Bool(value) => Ok(Operand::Bool(*value)),
@@ -137,11 +143,12 @@ pub fn parse_program(bytes: &[u8]) -> Result<papyrus_ir::Program> {
         slots.push(kind);
     }
 
+    let mut literals = papyrus_ir::Literals::default();
     let mut steps = Vec::new();
     for (ip, instruction) in function.instructions.iter().enumerate() {
         let opcode = instruction.opcode;
         let mut args = Vec::new();
-        let operands = if matches!(opcode, 23 | 28) {
+        let operands = if matches!(opcode, 23 | 28 | 29) {
             let [
                 Value::Identifier(name),
                 Value::Identifier(receiver),
@@ -163,11 +170,13 @@ pub fn parse_program(bytes: &[u8]) -> Result<papyrus_ir::Program> {
 
             let operation = if opcode == 23 {
                 Operand::Method(self_method(function.parent, name)?)
+            } else if opcode == 29 {
+                literals.append(name).ok_or(Error::Unsupported)?
             } else {
                 Operand::PropertyHash(property_hash(name))
             };
             args.push(operation);
-            args.push(scalar(destination, &names)?);
+            args.push(scalar(&mut literals, destination, &names)?);
             &instruction.varargs
         } else {
             &instruction.args
@@ -178,14 +187,15 @@ pub fn parse_program(bytes: &[u8]) -> Result<papyrus_ir::Program> {
                 let target = jump_target(ip, value)?;
                 args.push(Operand::Int(target as i32));
             } else {
-                args.push(scalar(value, &names)?);
+                args.push(scalar(&mut literals, value, &names)?);
             }
         }
 
         steps.push(Step { opcode, args });
     }
 
-    Program::typed(slots, parameter_count, result, steps).ok_or(Error::Unsupported)
+    Program::with_literals(slots, parameter_count, result, steps, literals)
+        .ok_or(Error::Unsupported)
 }
 
 const OPCODE_ARGS: [usize; 36] = [

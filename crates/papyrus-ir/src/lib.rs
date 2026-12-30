@@ -27,6 +27,7 @@ pub enum SlotType {
     Int,
     Float,
     Bool,
+    String,
 }
 
 /// Read-only calls on the active object. A form ID is obtained at execution.
@@ -57,6 +58,7 @@ pub enum Operand {
     Int(i32),
     FloatBits(u32),
     Bool(bool),
+    Text(u32),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -66,8 +68,35 @@ pub struct Step {
     pub args: Vec<Operand>,
 }
 
+pub const TEXT_LIMIT: usize = 16384;
+pub const TEXT_BASE: u32 = 1028;
+
+/// Static guest data below the host heap. Handles pack offset and byte count.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct Literals {
+    bytes: Vec<u8>,
+    handles: Vec<u32>,
+}
+
+impl Literals {
+    pub fn append(&mut self, text: &[u8]) -> Option<Operand> {
+        if text.len() > 4096 || text.contains(&0) || self.bytes.len() + text.len() + 1 > TEXT_LIMIT
+        {
+            return None;
+        }
+        let offset = TEXT_BASE + self.bytes.len() as u32;
+        let handle = (offset << 16) | text.len() as u32;
+        self.bytes.extend_from_slice(text);
+        self.bytes.push(0);
+        self.handles.push(handle);
+
+        Some(Operand::Text(handle))
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Program {
+    literals: Literals,
     parameter_count: usize,
     result: SlotType,
     slots: Vec<SlotType>,
@@ -91,6 +120,26 @@ impl Program {
         result: SlotType,
         steps: Vec<Step>,
     ) -> Option<Self> {
+        Self::with_literals(slots, parameter_count, result, steps, Literals::default())
+    }
+
+    pub fn guest_data(&self) -> Option<&[u8]> {
+        if self.literals.bytes.is_empty()
+            && !self.slots.contains(&SlotType::String)
+            && self.result != SlotType::String
+        {
+            return None;
+        }
+        Some(&self.literals.bytes)
+    }
+
+    pub fn with_literals(
+        slots: Vec<SlotType>,
+        parameter_count: usize,
+        result: SlotType,
+        steps: Vec<Step>,
+        literals: Literals,
+    ) -> Option<Self> {
         if parameter_count > slots.len()
             || slots.len() > MAX_SLOTS
             || steps.len() > MAX_INSTRUCTIONS
@@ -100,6 +149,7 @@ impl Program {
         }
 
         let program = Self {
+            literals,
             slots,
             steps,
             parameter_count,
@@ -137,6 +187,12 @@ impl Program {
             Operand::Method(_) | Operand::PropertyHash(_) => None,
             Operand::Local(index) => self.slots.get(*index as usize).copied(),
             Operand::FloatBits(_) => Some(SlotType::Float),
+            Operand::Text(handle) => self
+                .literals
+                .handles
+                .binary_search(handle)
+                .ok()
+                .map(|_| SlotType::String),
             Operand::Int(_) => Some(SlotType::Int),
             Operand::Bool(_) => Some(SlotType::Bool),
         }
@@ -146,6 +202,8 @@ impl Program {
         use Operand::{Int, Local};
         let integer = |v| self.kind(v) == Some(SlotType::Int);
         let float = |v| self.kind(v) == Some(SlotType::Float);
+        let string = |v| self.kind(v) == Some(SlotType::String);
+        let numeric = |v| self.kind(v).is_some() && !string(v);
         let target = |index: i32| (index as usize) < self.steps.len();
 
         match (step.opcode, step.args.as_slice()) {
@@ -154,29 +212,31 @@ impl Program {
                 integer(dest) && integer(a) && integer(b)
             }
             (2 | 4 | 6 | 8, [dest @ Local(_), a, b]) => float(dest) && float(a) && float(b),
-            (10, [dest @ Local(_), a]) => {
-                self.kind(dest) == Some(SlotType::Bool) && self.kind(a).is_some()
-            }
+            (10, [dest @ Local(_), a]) => self.kind(dest) == Some(SlotType::Bool) && numeric(a),
             (11, [dest @ Local(_), a]) => integer(dest) && integer(a),
             (12, [dest @ Local(_), a]) => float(dest) && float(a),
             (13, [dest @ Local(_), a]) => {
                 self.kind(dest).is_some() && self.kind(dest) == self.kind(a)
             }
-            (14, [dest @ Local(_), a]) => self.kind(dest).is_some() && self.kind(a).is_some(),
+            (14, [dest @ Local(_), a]) => numeric(dest) && numeric(a),
             (15..=19, [dest @ Local(_), a, b]) => {
                 self.kind(dest) == Some(SlotType::Bool)
                     && self.kind(a).is_some()
                     && self.kind(a) == self.kind(b)
-                    && (step.opcode == 15 || self.kind(a) != Some(SlotType::Bool))
+                    && (step.opcode == 15 || integer(a) || float(a))
             }
             (20, [Int(index)]) => target(*index),
-            (21 | 22, [condition, Int(index)]) => self.kind(condition).is_some() && target(*index),
+            (21 | 22, [condition, Int(index)]) => numeric(condition) && target(*index),
             (23, [Operand::Method(method), dest @ Local(_), args @ ..]) => {
                 self.kind(dest) == Some(method.result())
                     && match method {
                         SelfMethod::StageDone => matches!(args, [stage] if integer(stage)),
                         _ => args.is_empty(),
                     }
+            }
+            (27, [dest @ Local(_), a, b]) => string(dest) && string(a) && string(b),
+            (29, [name @ Operand::Text(handle), value]) => {
+                string(name) && handle & 0xffff != 0 && self.kind(value).is_some()
             }
             (28, [Operand::PropertyHash(_), dest @ Local(_)]) => self.kind(dest).is_some(),
             (26, [value]) => self.kind(value) == Some(self.result),

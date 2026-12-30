@@ -7,22 +7,30 @@ pub(crate) enum Host {
     Method(SelfMethod),
     PropertyInt,
     PropertyFloat,
+    PropertyString,
+    PropertySet,
+    Concat,
+    StringEqual,
 }
 
 impl Host {
-    fn signature(self) -> (&'static str, usize, ValType) {
+    fn signature(self) -> (&'static str, usize, Option<ValType>) {
         use SelfMethod::*;
         use ValType::{F32, I32};
 
         match self {
-            Self::SelfForm => ("host_self_form_id", 0, I32),
-            Self::Method(QuestStage) => ("host_get_quest_stage", 1, I32),
-            Self::Method(StageDone) => ("host_is_quest_stage_done", 2, I32),
-            Self::Method(QuestCompleted) => ("host_is_quest_completed", 1, I32),
-            Self::Method(GlobalValue) => ("host_read_global_f32", 1, F32),
-            Self::Method(PositionZ) => ("host_get_ref_pos_z", 1, F32),
-            Self::PropertyInt => ("host_prop_get_i32", 2, I32),
-            Self::PropertyFloat => ("host_prop_get_f32", 2, F32),
+            Self::PropertyString => ("host_prop_get_str", 2, Some(I32)),
+            Self::PropertySet => ("host_prop_set", 6, None),
+            Self::Concat => ("host_strcat", 2, Some(I32)),
+            Self::StringEqual => ("host_str_eq", 2, Some(I32)),
+            Self::SelfForm => ("host_self_form_id", 0, Some(I32)),
+            Self::Method(QuestStage) => ("host_get_quest_stage", 1, Some(I32)),
+            Self::Method(StageDone) => ("host_is_quest_stage_done", 2, Some(I32)),
+            Self::Method(QuestCompleted) => ("host_is_quest_completed", 1, Some(I32)),
+            Self::Method(GlobalValue) => ("host_read_global_f32", 1, Some(F32)),
+            Self::Method(PositionZ) => ("host_get_ref_pos_z", 1, Some(F32)),
+            Self::PropertyInt => ("host_prop_get_i32", 2, Some(I32)),
+            Self::PropertyFloat => ("host_prop_get_f32", 2, Some(F32)),
         }
     }
 }
@@ -49,7 +57,7 @@ impl Imports {
             let index = types.len();
             types
                 .ty()
-                .function(std::iter::repeat_n(ValType::I32, count), [result]);
+                .function(std::iter::repeat_n(ValType::I32, count), result);
             imports.import("env", name, EntityType::Function(index));
         }
 

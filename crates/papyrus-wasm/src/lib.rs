@@ -18,7 +18,13 @@ pub fn compile(body: IntBody) -> Vec<u8> {
     function.instruction(&Instruction::LocalGet(0));
     function.instruction(&Instruction::I32Const(constant));
     function.instruction(&operation);
-    finish(function, &[ValType::I32], ValType::I32, Imports::default())
+    finish(
+        function,
+        &[ValType::I32],
+        ValType::I32,
+        Imports::default(),
+        None,
+    )
 }
 
 fn finish(
@@ -26,6 +32,7 @@ fn finish(
     params: &[ValType],
     result: ValType,
     imports: Imports,
+    guest_data: Option<&[u8]>,
 ) -> Vec<u8> {
     let mut types = TypeSection::new();
     types.ty().function(params.iter().copied(), [result]);
@@ -48,8 +55,27 @@ fn finish(
     }
 
     module.section(&functions);
+    if guest_data.is_some() {
+        let mut memory = wasm_encoder::MemorySection::new();
+        memory.memory(wasm_encoder::MemoryType {
+            minimum: 1,
+            maximum: Some(1),
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        module.section(&memory);
+        exports.export("memory", ExportKind::Memory, 0);
+    }
     module.section(&exports);
     module.section(&code);
+
+    if let Some(bytes) = guest_data.filter(|bytes| !bytes.is_empty()) {
+        let mut data = wasm_encoder::DataSection::new();
+        let base = wasm_encoder::ConstExpr::i32_const(papyrus_ir::TEXT_BASE as i32);
+        data.active(0, &base, bytes.iter().copied());
+        module.section(&data);
+    }
 
     module.finish()
 }

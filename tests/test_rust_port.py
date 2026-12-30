@@ -52,6 +52,8 @@ def script(
         parent or b"",
         member,
         b"self",
+        b"String",
+        b"hi:",
     ]
     header = bytes.fromhex("fa57c0de03020001") + bytes(14) + words(len(names))
     strings = b"".join(words(len(name)) + name for name in names)
@@ -340,6 +342,7 @@ class HostReads(unittest.TestCase):
             (3, "host_prop_get_i32", 5),
             (8, "host_prop_get_i32", 1),
             (9, "host_prop_get_f32", 2.5),
+            (15, "host_prop_get_str", 0),
         ]:
             with self.subTest(kind=kind):
                 get = bytes([28]) + local(13) + local(14) + local(5)
@@ -385,3 +388,91 @@ class HostReads(unittest.TestCase):
             ):
                 compile_pex(data)
             self.assertIn(b"Unsupported", error.exception.stderr)
+
+
+def literal(index):
+    return bytes([2]) + words(index)
+
+
+class GuestStrings(unittest.TestCase):
+    def test_write_payloads(self):
+        for value, tag, raw in [
+            (integer(-42), 0, -42),
+            (floating(1.5), 1, 0x3FC00000),
+            (bytes([5, 1]), 2, 1),
+            (literal(16), 4, b"hi:"),
+        ]:
+            with self.subTest(tag=tag):
+                data = script(
+                    bytes([29]) + local(13) + local(14) + value,
+                    bytes([26]) + local(4),
+                    parent=b"Quest",
+                    member=b"Label",
+                )
+                store, module = host_module(data)
+                writes = []
+
+                def write(caller, receiver, ptr, size, kind, payload, length):
+                    memory = caller.get("memory")
+                    name = bytes(memory.read(caller, ptr, ptr + size))
+                    if kind == 4:
+                        payload = bytes(memory.read(caller, payload, payload + length))
+                    else:
+                        self.assertEqual(length, 0)
+                    writes.append((receiver, name, kind, payload))
+
+                callback = wasmtime.Func(
+                    store, module.imports[0].type, write, access_caller=True
+                )
+                run = wasmtime.Instance(store, module, [callback]).exports(store)["run"]
+                self.assertEqual(run(store, 7), 7)
+                self.assertEqual(writes, [(-1, b"Label", tag, raw)])
+
+    def test_write_trap_propagates_once(self):
+        data = script(
+            bytes([29]) + local(13) + local(14) + local(4),
+            bytes([26]) + local(4),
+            parent=b"Quest",
+        )
+        store, module = host_module(data)
+        attempts = []
+
+        def write(*args):
+            attempts.append(args)
+            raise wasmtime.Trap("setter rejected")
+
+        run = bind(store, module, {"host_prop_set": write})
+        with self.assertRaises(wasmtime.Trap):
+            run(store, 5)
+        self.assertEqual(len(attempts), 1)
+
+    def test_string_equality_uses_host(self):
+        data = script(
+            bytes([13]) + local(5) + literal(16),
+            bytes([15]) + local(7) + local(5) + local(4),
+            bytes([26]) + local(7),
+            parameter=15,
+            accumulator=15,
+            result=8,
+        )
+        store, module = host_module(data)
+        run = bind(store, module, {"host_str_eq": lambda a, b: int(a != b)})
+        self.assertEqual(run(store, 0), 1)
+
+    def test_rejects_bad_strings_and_receivers(self):
+        write = bytes([29]) + local(13)
+        for instruction, name, parent in [
+            (write + local(14) + local(4), b"Label", None),
+            (write + local(4) + local(4), b"Label", b"Quest"),
+            (write + local(14) + local(4), b"", b"Quest"),
+            (write + local(14) + local(4), b"x" * 4097, b"Quest"),
+            (write + local(14) + literal(13), b"a\0b", b"Quest"),
+            (bytes([14]) + local(5) + literal(16), b"", None),
+            (bytes([27]) + local(5) + literal(16) + integer(1), b"", None),
+        ]:
+            with self.assertRaises(subprocess.CalledProcessError):
+                compile_pex(
+                    script(
+                        instruction, bytes([26]) + local(4), parent=parent, member=name
+                    )
+                )

@@ -40,3 +40,7 @@ V3 bridge passes parameter count, result type and raw float bits. Packed mixed s
 Standalone host slice. Added CALLMETHOD for selected self getters and PROPGET for scalar self properties. Both native targets and 13 disk compiler tests passed. Confirmed missing imports, wrong receivers, mutating calls and incorrect argument counts are rejected. Live testing is deferred.
 
 Linux just check passed with 8 Rust, 5 Xmake and 34 Python tests. The synthetic arithmetic probe returned 42, 0 and 7. Checker rejects explicit fallback even with otherwise correct results. Rust coverage reaches 26 opcode shapes within the documented subset. Windows build and in-game validation are deferred. Next work is property writes and the string ABI.
+
+Continuing SR03 from c416158. Add bounded guest strings and self property writes to both adapters. Keep the live probe deferred.
+
+Disk adapter and emitter now handle String slots, literals, equality, STRCAT and self PROPSET. All 8 Rust and 18 focused Python tests passed, including setter payloads for all four types and trap propagation. Next connect the packed adapter and check native guest execution.
