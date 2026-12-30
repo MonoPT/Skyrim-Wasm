@@ -48,6 +48,10 @@ struct ConstReturnValue {
 
 std::optional<ConstReturnValue> TryDecodeConstReturn(const PackedFunctionView &fn);
 
+#ifdef SKYRIM_RUST_COMPILER
+std::optional<std::vector<std::uint8_t>> TranslateRustScalar(const PackedFunctionView &fn);
+#endif
+
 // Translates an eligible scalar OpenPapyrus PackedInstructionStream into a standalone
 // WASM module exporting `run(...)`. Returns std::nullopt if ineligible.
 std::optional<std::vector<std::uint8_t>>

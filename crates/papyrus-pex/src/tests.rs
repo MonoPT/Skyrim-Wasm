@@ -1,0 +1,53 @@
+use super::*;
+
+fn fixture() -> Vec<u8> {
+    let mut bytes = vec![0xfa, 0x57, 0xc0, 0xde, 3, 2, 0, 1];
+    bytes.extend([0; 14]); // timestamp and three empty strings
+    bytes.extend([0, 6]);
+
+    for name in ["Probe", "", "Run", "Int", "input", "tmp"] {
+        bytes.extend((name.len() as u16).to_be_bytes());
+        bytes.extend(name.as_bytes());
+    }
+
+    bytes.extend([0, 0, 0, 0, 1, 0, 0]);
+    bytes.extend(0u32.to_be_bytes());
+    bytes.extend([0, 1, 0, 1, 0, 0, 0, 0, 0, 1]);
+    bytes.extend([0, 0, 0, 0, 0, 1, 0, 1, 0, 1]);
+    bytes.extend([0, 2, 0, 3, 0, 1, 0, 0, 0, 0, 0]);
+    bytes.extend([0, 1, 0, 4, 0, 3, 0, 1, 0, 5, 0, 3]);
+
+    bytes.extend([0, 2, 1, 1, 0, 5, 1, 0, 4, 3]);
+    bytes.extend((-7_i32).to_be_bytes());
+    bytes.extend([26, 1, 0, 5]);
+
+    bytes
+}
+
+#[test]
+fn emits_the_same_module_as_the_bridge_input() {
+    let body = parse_scalar(&fixture()).unwrap();
+    assert_eq!(body, IntBody::AddConstant(-7));
+    assert_eq!(
+        papyrus_wasm::compile(body),
+        papyrus_wasm::compile(IntBody::AddConstant(-7))
+    );
+}
+
+#[test]
+fn rejects_partial_or_ambiguous_scripts() {
+    let mut bytes = fixture();
+    for end in 0..bytes.len() {
+        assert_eq!(parse_scalar(&bytes[..end]), Err(Error::Truncated));
+    }
+
+    bytes.push(0);
+    assert_eq!(parse_scalar(&bytes), Err(Error::Invalid));
+    bytes.pop();
+
+    *bytes.last_mut().unwrap() = 4;
+    assert_eq!(parse_scalar(&bytes), Err(Error::Unsupported));
+
+    *bytes.last_mut().unwrap() = 99;
+    assert_eq!(parse_scalar(&bytes), Err(Error::Invalid));
+}

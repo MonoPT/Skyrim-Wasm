@@ -59,6 +59,14 @@ name = "papyrus-ir"
 version = "0.1.0"
 
 [[package]]
+name = "papyrus-pex"
+version = "0.1.0"
+dependencies = [
+ "papyrus-ir",
+ "papyrus-wasm",
+]
+
+[[package]]
 name = "papyrus-wasm"
 version = "0.1.0"
 dependencies = [

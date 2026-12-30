@@ -21,6 +21,7 @@ $nativeSources = @(
     'tests/skse_loader.cpp'
     'tests/g10_consumer_plugin.cpp'
     'tests/translator.cpp'
+    'tests/rust_bridge.cpp'
 )
 $portableNativeSources = $nativeSources | Where-Object {
     $_ -notin @('src/plugin/skse_entry.cpp', 'tests/skse_loader.cpp', 'tests/g10_consumer_plugin.cpp')
@@ -28,6 +29,7 @@ $portableNativeSources = $nativeSources | Where-Object {
 $nativeHeaders = @(
     'src/runtime/guest_call.h'
     'src/runtime/pex_translator.h'
+    'src/runtime/rust_bridge.h'
     'src/plugin/openpapyrus_abi.h'
     'src/plugin/selection.h'
     'src/plugin/skse_abi.h'

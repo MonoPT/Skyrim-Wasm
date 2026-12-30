@@ -5,7 +5,7 @@ Use this path to change and test developer tools without Skyrim. It does not bui
 ## Prerequisites
 
 - Windows x64 with the Visual Studio C++ x64 tools, or x86-64 Linux with GCC/G++ and standard build tools. On Windows, the build recipe selects Windows x64 and MSVC explicitly, including when launched from Git Bash. A Visual Studio developer shell is not required.
-- Git, just (tested 1.59.0), Xmake 3.0+ (tested 3.0.1), [uv](https://docs.astral.sh/uv/getting-started/installation/) and rustfmt (tested with Rust 1.88). Python and pip do not need to be on PATH.
+- Git, just (tested 1.59.0), Xmake 3.0+ (tested 3.0.1), [uv](https://docs.astral.sh/uv/getting-started/installation/) and Rust 1.85+ with Cargo and rustfmt. Python and pip do not need to be on PATH.
 - PowerShell 7 or the repository launcher. Windows bootstrap uses Windows PowerShell 5.1 and requires local scripts to be allowed. Linux bootstrap uses sh, curl, tar, gzip, GNU coreutils and [PowerShell runtime dependencies](https://learn.microsoft.com/powershell/scripting/install/install-powershell-on-linux). The launchers verify the pinned archive before installation.
 
 Run at the repository root.
@@ -32,7 +32,7 @@ The [Python lock](../../tools/requirements.txt) pins wheels for both platforms. 
 | All three and the developer tool regressions | `just test` |
 | Before review | `just fmt`, then `just check` |
 
-The formatter covers the justfile, Python tools and tests, native replay CLI, reusable guest call and the two existing Rust examples. The check also runs Ruff, clang-tidy and Git whitespace checks. The [CI definition](../../.github/workflows/standalone.yml) runs the default suite on Windows and Linux. It has no deployment step. Benchmark timings are excluded from pass criteria.
+The formatter covers the justfile, Python tools and tests, native replay CLI, reusable guest call and the Rust workspace and examples. The check also runs Ruff, clang-tidy and Git whitespace checks. The [CI definition](../../.github/workflows/standalone.yml) runs the default suite on Windows and Linux. It has no deployment step. Benchmark timings are excluded from pass criteria.
 
 `just test` and `just check` also exercise the native runner with a self-authored WAT fixture that returns 41 for input 0. They verify that a missing export, wrong result type, deliberate trap and fuel exhaustion fail without reporting a successful comparison. No game files are used.
 
@@ -146,3 +146,15 @@ On Linux, `just cross` builds the Windows replay runner. The separate `windows-p
 On Windows, build `xmake build skse-loader-test` and pass the built DLL path
 to `build/bin/skse-loader-test.exe`. The harness loads the actual DLL, checks
 the exports and calls the loader and PostLoad callback with a mock SKSE interface.
+
+## Shared Rust compiler on rust-port
+
+Use Rust 2024 (Cargo and rustfmt, Rust 1.85 or newer). Run `cargo test --workspace --locked` from the root. The guest example retains its separate workspace. After normal setup, run `xmake build rust-bridge-tests` and `xmake test "rust-bridge-tests/*"` to compare a synthetic packed function with the existing C++ translator under Wasmtime.
+
+On Windows x64, configure `xmake f -m release --rust_probe=y` and build `xmake build skyrim-wasm-plugin` with the MSVC Rust toolchain. This opt-in build tries Rust only for an already eligible `RustPortProbe.Run`. Compile [the probe](../../tests/RustPortProbe.psc) for a disposable test profile and call Run(35). Check for both the Rust selection log and 42. A correct value alone could come from C++. Disable with `--rust_probe=n`. Windows and in-game behavior await verification.
+
+The Rust compiler receives the decoded constant by value. Its V1 C result is a 32-bit status, a 32-bit length and 64 inline bytes owned by the caller. No VM pointers, Rust heap allocations or exceptions cross the interface. Unsupported bodies stay on the original path.
+
+The independent PEX reader follows the big-endian layout in [Mudcrab's parser](https://github.com/Mudcrab-Team/mudcrab/blob/f3811df10becf379a9f02a86bf6b30227cc00d7d/crates/converter/src/script.rs). It accepts a narrow Skyrim 3.2 fixture with one object, one unnamed state, one Int function, one Int parameter and one Int temporary. It rejects debug sections, fields, properties, additional functions and unsupported instructions. The tests use self-authored data.
+
+For a supported file, run `cargo run --locked -p papyrus-pex --example compile_scalar -- input.pex > output.wasm` in Bash. The binary module goes to stdout.

@@ -7,6 +7,29 @@ if is_plat("windows") then
     add_requires("commonlibsse-ng")
 end
 
+option("rust_probe")
+    set_default(false)
+    set_showmenu(true)
+option_end()
+
+target("rust-compiler")
+    set_kind("phony")
+    on_build(function ()
+        os.vrunv("cargo", {"build", "--locked", "--release", "-p", "skyrim-ffi"})
+    end)
+
+local function use_rust_compiler()
+    add_deps("rust-compiler")
+    add_defines("SKYRIM_RUST_COMPILER")
+    add_linkdirs("target/release")
+    add_links("skyrim_ffi")
+    if is_plat("windows") then
+        add_syslinks("ws2_32", "userenv", "bcrypt", "ntdll", "advapi32", "dbghelp", "synchronization")
+    else
+        add_syslinks("dl", "pthread", "m")
+    end
+end
+
 target("replay")
     set_kind("binary")
     set_targetdir("build/bin")
@@ -77,6 +100,9 @@ if is_plat("windows") then
     target("skyrim-wasm-plugin")
         set_kind("shared")
         set_basename("Skyrim-Wasm")
+        if has_config("rust_probe") then
+            use_rust_compiler()
+        end
         set_targetdir("build/bin")
         set_default(false)
         set_languages("c++23")
@@ -145,3 +171,18 @@ target("windows-loader-test")
             "tests/skse_loader.cpp", "-o", "build/windows/skse-loader-test.exe"
         })
     end)
+
+target("rust-bridge-tests")
+    set_kind("binary")
+    set_targetdir("build/bin")
+    use_rust_compiler()
+    add_files("tests/rust_bridge.cpp", "src/runtime/pex_translator.cpp", "src/runtime/guest_call.cpp")
+    add_sysincludedirs(".tools/wasmtime-$(plat)/include")
+    add_linkdirs(".tools/wasmtime-$(plat)/lib")
+    add_tests("rust-bridge")
+    if is_plat("windows") then
+        add_links("wasmtime.dll")
+    else
+        add_links("wasmtime")
+        add_rpathdirs(path.absolute(".tools/wasmtime-linux/lib"))
+    end

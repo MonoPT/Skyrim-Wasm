@@ -950,8 +950,27 @@ TranslatedEntry GetOrTranslateEntry(const skyrim_wasm::ScriptFunctionView *self)
     };
 
     std::string reject_reason;
-    const auto wasm = skyrim_wasm::runtime::TranslatePackedFunction(
+    auto wasm = skyrim_wasm::runtime::TranslatePackedFunction(
         packed, &reject_reason, &IsNativeCallEligible, const_cast<char *>(self->object_name));
+#ifdef SKYRIM_RUST_COMPILER
+    // Keep the existing eligibility check and confine the experiment to the probe.
+    if (wasm && packed.object_name == "RustPortProbe" &&
+        skyrim_wasm::FixedStringView(self->name) == "Run") {
+        try {
+            auto candidate = skyrim_wasm::runtime::TranslateRustScalar(packed);
+            if (candidate) {
+                wasm = std::move(candidate);
+                WriteLog("Skyrim-Wasm: selected Rust compiler for RustPortProbe.Run.\n");
+            } else {
+                WriteLog("Skyrim-Wasm: unsupported RustPortProbe body, keeping C++ module.\n");
+            }
+        } catch (const std::exception &) {
+            WriteLog("Skyrim-Wasm: Rust compiler failed for RustPortProbe.Run.\n");
+            return {};
+        }
+    }
+#endif
+
     if (!wasm.has_value()) {
         std::string latent_reason;
         const auto latent = skyrim_wasm::runtime::TranslateLatentFunction(packed, &latent_reason);

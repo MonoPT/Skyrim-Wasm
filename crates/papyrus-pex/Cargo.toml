@@ -1,0 +1,11 @@
+[package]
+name = "papyrus-pex"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+papyrus-ir = { path = "../papyrus-ir" }
+
+[dev-dependencies]
+papyrus-wasm = { path = "../papyrus-wasm" }

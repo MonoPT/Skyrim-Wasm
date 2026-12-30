@@ -1,5 +1,10 @@
 #include "pex_translator.h"
 
+#ifdef SKYRIM_RUST_COMPILER
+#include "rust_bridge.h"
+#include <stdexcept>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -3376,6 +3381,37 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedInternal(const PackedFun
 
     return wasm;
 }
+
+#ifdef SKYRIM_RUST_COMPILER
+std::optional<std::vector<std::uint8_t>> TranslateRustScalar(const PackedFunctionView &fn) {
+    if (fn.param_count != 1 || fn.return_raw_type != kRawTypeInt || fn.var_raw_types.size() != 2 ||
+        fn.var_raw_types[0] != kRawTypeInt || fn.var_raw_types[1] != kRawTypeInt) {
+        return std::nullopt;
+    }
+
+    std::vector<Instruction> body;
+    if (!DecodeInstructions(fn, body, nullptr) || body.size() != 2 ||
+        body[0].opcode != Opcode::kIadd || body[1].opcode != Opcode::kReturn) {
+        return std::nullopt;
+    }
+
+    const auto &args = body[0].operands;
+    const auto &returned = body[1].operands[0];
+    if (args[0].kind != ArgKind::kLocal || args[0].local_index != 1 ||
+        args[1].kind != ArgKind::kLocal || args[1].local_index != 0 ||
+        args[2].kind != ArgKind::kInt || returned.kind != ArgKind::kLocal ||
+        returned.local_index != 1) {
+        return std::nullopt;
+    }
+
+    const auto module = skyrim_compile_add_v1(1, args[2].int_value);
+    if (module.status != 0 || module.length == 0 || module.length > sizeof(module.bytes)) {
+        throw std::runtime_error("Rust scalar module generation failed");
+    }
+
+    return std::vector<std::uint8_t>(module.bytes, module.bytes + module.length);
+}
+#endif
 
 std::optional<std::vector<std::uint8_t>> TranslatePackedFunction(const PackedFunctionView &fn,
                                                                  std::string *reject_reason,
