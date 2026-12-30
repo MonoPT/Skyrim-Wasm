@@ -6,7 +6,7 @@ Read the [alignment audit](docs/development/alignment-audit.md) before testing i
 
 ## Quick start
 
-Install Git, [just](https://just.systems/), [Xmake](https://xmake.io/) 3.0+, [uv](https://docs.astral.sh/uv/), a C++20 compiler and rustfmt. On Windows, install the Visual Studio C++ x64 tools; Xmake locates them at build time. Setup uses uv to create a Python 3.12 virtual environment. The launcher uses PowerShell 7 or downloads a verified local copy.
+Install Git, [just](https://just.systems/), [Xmake](https://xmake.io/) 3.0+, [uv](https://docs.astral.sh/uv/), a C++20 compiler and Rust 1.85+ with Cargo and rustfmt. On Windows, install the Visual Studio C++ x64 tools; Xmake locates them at build time. Setup uses uv to create a Python 3.12 virtual environment. The launcher uses PowerShell 7 or downloads a verified local copy.
 
 ```sh
 just doctor
@@ -42,3 +42,5 @@ See the [experimental loader build instructions](docs/development/setup.md#exper
 ## License
 
 Skyrim-Wasm uses the [GNU General Public License, version 3](LICENSE).
+
+The experimental Rust workspace compiles a single Int parameter plus a constant to a core Wasm module. Run `cargo test --workspace --locked` without Skyrim. The [port plan](docs/proposals/shared-rust.md) tracks the remaining work.

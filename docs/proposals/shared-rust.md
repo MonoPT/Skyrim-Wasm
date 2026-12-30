@@ -46,3 +46,7 @@ Start Mudcrab integration with a pinned Cargo dependency and an opt-in backend. 
 ## Pending work
 
 Follow the SR tasks in the [task tracker](../../.agents/tasks/). SR01 proves linkage and compilation. SR02 adds PEX. SR03 expands semantic coverage. SR04 shares runtime ownership. SR05 tests Mudcrab integration. SR06 exercises the mod SDK. No upstream change or runtime switch is part of this proposal.
+
+## Branch and batches
+
+Use `rust-port` for all three batches. Batch 1 covers SR01 and SR02 (bridge and PEX). Batch 2 covers SR03 and SR04 (translation and runtime). Batch 3 covers SR05 and SR06 (Mudcrab and SDK).

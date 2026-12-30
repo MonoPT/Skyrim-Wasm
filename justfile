@@ -29,7 +29,7 @@ dist:
 deploy:
     @deploy
 
-# Check formatting, static analysis, build and tests.
+# Check formatting, static analysis, the Rust workspace and native tests.
 check:
     @check
 

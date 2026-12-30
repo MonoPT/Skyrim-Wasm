@@ -96,6 +96,7 @@ function Test-Compatibility {
 }
 
 function Test-Project {
+    Invoke-ProjectTool cargo @('test', '--workspace', '--locked')
     Build-Project
     Test-Papyrus
     Test-Wasm
@@ -120,6 +121,7 @@ function Format-Rust([switch]$Check) {
 }
 
 function Test-Formatting {
+    Invoke-ProjectTool cargo @('fmt', '--all', '--check')
     Format-Rust -Check
     Invoke-ProjectTool just @('--unstable', '--fmt', '--check')
     Invoke-ProjectTool git @('diff', '--check')
@@ -136,7 +138,7 @@ function Test-Formatting {
 function Show-Environment {
     $missing = @()
 
-    foreach ($tool in @('git', 'just', 'xmake', 'rustfmt', 'uv')) {
+    foreach ($tool in @('git', 'just', 'xmake', 'cargo', 'rustfmt', 'uv')) {
         $path = Get-Command $tool -CommandType Application -ErrorAction SilentlyContinue |
             Select-Object -First 1
 
@@ -296,6 +298,7 @@ switch ($command) {
         Test-Project
     }
     'fmt' {
+        Invoke-ProjectTool cargo @('fmt', '--all')
         Format-Rust
         Invoke-ProjectTool just @('--unstable', '--fmt')
         Invoke-ProjectTool "$bin/ruff" @('format', 'tools', 'tests')
