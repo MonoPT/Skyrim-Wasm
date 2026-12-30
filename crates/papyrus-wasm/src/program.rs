@@ -1,10 +1,11 @@
+mod calls;
 use crate::imports::{Host, Imports};
 use papyrus_ir::{Operand, Program, SlotType, Step};
 use wasm_encoder::{BlockType, Function, Instruction as Op, ValType};
 
 fn load(f: &mut Function, value: Operand) {
     let op = match value {
-        Operand::Method(_) | Operand::PropertyHash(_) => {
+        Operand::Discard | Operand::Method(_) | Operand::PropertyHash(_) => {
             unreachable!("host metadata is not a scalar")
         }
         Operand::Local(index) => Op::LocalGet(index),
@@ -135,13 +136,13 @@ fn store_binary(f: &mut Function, opcode: u8, dst: u32, lhs: Operand, rhs: Opera
     f.instruction(&Op::LocalSet(dst));
 }
 
-fn scalar_tag(kind: SlotType) -> i32 {
+fn host_tag(kind: SlotType) -> i32 {
     match kind {
         SlotType::Int => 0,
         SlotType::Float => 1,
         SlotType::Bool => 2,
         SlotType::String => 4,
-        SlotType::Array(_) => unreachable!("expected a scalar"),
+        SlotType::Array(_) => 6,
     }
 }
 
@@ -161,7 +162,7 @@ fn array_value(f: &mut Function, value: Operand, kind: SlotType) {
         return;
     }
 
-    f.instruction(&Op::I32Const(scalar_tag(kind)));
+    f.instruction(&Op::I32Const(host_tag(kind)));
     load(f, value);
     if kind == SlotType::Float {
         f.instruction(&Op::I32ReinterpretF32);
@@ -182,7 +183,7 @@ fn write_property(
     f.instruction(&Op::I32Const(-1));
     f.instruction(&Op::I32Const((name >> 16) as i32));
     f.instruction(&Op::I32Const((name & 0xffff) as i32));
-    f.instruction(&Op::I32Const(scalar_tag(kind)));
+    f.instruction(&Op::I32Const(host_tag(kind)));
     if kind == SlotType::String {
         string_span(f, value);
     } else {
@@ -197,10 +198,11 @@ fn write_property(
 
 fn emit(f: &mut Function, imports: &mut Imports, program: &Program, step: &Step, depth: u32) {
     let pc = program.slot_count();
-    let kind = |value| program.kind(value).expect("validated slot");
+    let kind = |value: &Operand| program.kind(value).expect("validated slot");
     use Operand::{Int, Local};
     match (step.opcode, step.args.as_slice()) {
         (0, []) => {}
+        (24 | 25, _) => calls::emit_call(f, imports, step, kind),
         (30, [dest @ Local(dst), length]) => {
             let SlotType::Array(element) = kind(dest) else {
                 unreachable!("validated array destination");
@@ -222,7 +224,7 @@ fn emit(f: &mut Function, imports: &mut Imports, program: &Program, step: &Step,
             if element == SlotType::String {
                 f.instruction(&Op::Call(imports.require(Host::ArrayGetString)));
             } else {
-                f.instruction(&Op::I32Const(scalar_tag(element)));
+                f.instruction(&Op::I32Const(host_tag(element)));
                 f.instruction(&Op::Call(imports.require(Host::ArrayGet)));
                 if element == SlotType::Float {
                     f.instruction(&Op::F32ReinterpretI32);

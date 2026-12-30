@@ -152,7 +152,24 @@ pub fn parse_program(bytes: &[u8]) -> Result<papyrus_ir::Program> {
     for (ip, instruction) in function.instructions.iter().enumerate() {
         let opcode = instruction.opcode;
         let mut args = Vec::new();
-        let operands = if matches!(opcode, 23 | 28 | 29) {
+        let operands = if matches!(opcode, 24 | 25) {
+            if opcode == 24 && (function.flags & 1 != 0 || function.parent.is_empty()) {
+                return Err(Error::Unsupported);
+            }
+            let (destination, names_in_call) =
+                instruction.args.split_last().ok_or(Error::Invalid)?;
+            for name in names_in_call {
+                let Value::Identifier(text) = name else {
+                    return Err(Error::Unsupported);
+                };
+                args.push(literals.append(text).ok_or(Error::Unsupported)?);
+            }
+            args.push(match destination {
+                Value::None => Operand::Discard,
+                _ => scalar(&mut literals, destination, &names)?,
+            });
+            &instruction.varargs
+        } else if matches!(opcode, 23 | 28 | 29) {
             let [
                 Value::Identifier(name),
                 Value::Identifier(receiver),

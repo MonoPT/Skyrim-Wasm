@@ -3,6 +3,8 @@ use wasm_encoder::{EntityType, ImportSection, TypeSection, ValType};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Host {
+    NativeStatic,
+    NativeMethod,
     SelfForm,
     Method(SelfMethod),
     PropertyInt,
@@ -39,6 +41,8 @@ impl Host {
             Self::PropertySet => ("host_prop_set", 6, None),
             Self::Concat => ("host_strcat", 2, Some(I32)),
             Self::StringEqual => ("host_str_eq", 2, Some(I32)),
+            Self::NativeStatic => ("host_call_native_static", 7, Some(I32)),
+            Self::NativeMethod => ("host_call_native_method", 7, Some(I32)),
             Self::SelfForm => ("host_self_form_id", 0, Some(I32)),
             Self::Method(QuestStage) => ("host_get_quest_stage", 1, Some(I32)),
             Self::Method(StageDone) => ("host_is_quest_stage_done", 2, Some(I32)),

@@ -52,3 +52,7 @@ Continuing from cf9e9ab. Implement array instructions 30–35 for typed primitiv
 Disk PEX path now lowers all six primitive array instructions. Nine Rust tests and 22 focused Python tests passed, including type rejection, search direction, Float bits and unsigned String offsets. Next wire four-operand instructions to the C++ caller.
 
 V5 packed bridge accepts four operands and primitive array slot IDs while retaining earlier layouts. Native comparison of all six array instructions produced 5 and [25, 0, 25] on both compilers. Confirmed invalid type, count, buffer and version rejection. Reviewed diff and updated setup and opcode coverage. Linux just check passed (9 Rust, 5 Xmake and 42 Python). Synthetic coverage reaches 34 of 36 opcode shapes. Remaining families are CALLPARENT and CALLSTATIC. Wider receiver support, object and member arrays, suspension and interpreter traces remain open. No Windows build or game launch.
+
+2026-12-30. Continuing SR03 from c773112. Add parent and static host calls and explicit resumable compilation. Compare offline with the C++ host, including a wait and a loop. Keep scheduling and the plugin probe unchanged.
+
+Synchronous disk PEX calls verified. All 9 Rust and 25 focused Python tests passed, including mixed native arguments, parent dispatch, ignored results, Float results and malformed call rejection. Next add resumable output and the explicit packed entry point.

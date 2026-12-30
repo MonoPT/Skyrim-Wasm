@@ -74,6 +74,7 @@ impl SelfMethod {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operand {
+    Discard,
     Method(SelfMethod),
     PropertyHash(u32),
     Local(u32),
@@ -206,7 +207,7 @@ impl Program {
 
     pub fn kind(&self, value: &Operand) -> Option<SlotType> {
         match value {
-            Operand::Method(_) | Operand::PropertyHash(_) => None,
+            Operand::Discard | Operand::Method(_) | Operand::PropertyHash(_) => None,
             Operand::Local(index) => self.slots.get(*index as usize).copied(),
             Operand::FloatBits(_) => Some(SlotType::Float),
             Operand::Text(handle) => self
@@ -258,6 +259,18 @@ impl Program {
                         SelfMethod::StageDone => matches!(args, [stage] if integer(stage)),
                         _ => args.is_empty(),
                     }
+            }
+            (24 | 25, operands) => {
+                let name_count = if step.opcode == 25 { 2 } else { 1 };
+                let Some((names, [dest, args @ ..])) = operands.split_at_checked(name_count) else {
+                    return false;
+                };
+                names.iter().all(
+                    |v| matches!(v, Operand::Text(handle) if handle & 0xffff != 0 && string(v)),
+                ) && (*dest == Operand::Discard
+                    || matches!(dest, Local(_)) && self.kind(dest).is_some())
+                    && args.len() <= 32
+                    && args.iter().all(|arg| self.kind(arg).is_some())
             }
             (27, [dest @ Local(_), a, b]) => string(dest) && string(a) && string(b),
             (29, [name @ Operand::Text(handle), value]) => {

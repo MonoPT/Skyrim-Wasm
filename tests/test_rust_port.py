@@ -602,3 +602,100 @@ class PrimitiveArrays(unittest.TestCase):
                         parent=b"Quest",
                     )
                 )
+
+
+class NativeCalls(unittest.TestCase):
+    def test_static_then_parent(self):
+        data = script(
+            bytes([25])
+            + local(12)
+            + local(13)
+            + local(5)
+            + integer(3)
+            + local(4)
+            + literal(16)
+            + floating(1.5),
+            bytes([24]) + local(2) + local(6) + integer(1) + local(5),
+            bytes([26]) + local(6),
+            parent=b"Helper",
+            member=b"Compute",
+        )
+        store, module = host_module(data)
+        events = []
+
+        def static(caller, cls, size, name, length, base, count, kind):
+            memory = caller.get("memory")
+            events.append(
+                (
+                    bytes(memory.read(caller, cls, cls + size)),
+                    bytes(memory.read(caller, name, name + length)),
+                    count,
+                    kind,
+                )
+            )
+            records = memory.read(caller, base, base + 48)
+            self.assertEqual(struct.unpack_from("<iii", records), (0, -7, 0))
+            tag, ptr, length = struct.unpack_from("<iii", records, 16)
+            self.assertEqual((tag, memory.read(caller, ptr, ptr + length)), (4, b"hi:"))
+            self.assertEqual(struct.unpack_from("<ifi", records, 32), (1, 1.5, 0))
+            return 40
+
+        def parent(caller, receiver, member, name, length, base, count, kind):
+            memory = caller.get("memory")
+            events.append(
+                (
+                    receiver,
+                    member,
+                    bytes(memory.read(caller, name, name + length)),
+                    count,
+                    kind,
+                )
+            )
+            return struct.unpack("<i", memory.read(caller, base + 4, base + 8))[0] + 2
+
+        callbacks = {
+            "host_call_native_static": static,
+            "host_call_native_method": parent,
+        }
+        functions = [
+            wasmtime.Func(store, item.type, callbacks[item.name], access_caller=True)
+            for item in module.imports
+        ]
+        run = wasmtime.Instance(store, module, functions).exports(store)["run"]
+        self.assertEqual(run(store, -7), 42)
+        self.assertEqual(events, [(b"Helper", b"Compute", 3, 0), (2, 0, b"Run", 1, 0)])
+
+    def test_discard_and_float_result(self):
+        data = script(
+            bytes([25]) + local(0) + local(13) + bytes([0]) + integer(0),
+            bytes([25]) + local(0) + local(2) + local(5) + integer(0),
+            bytes([26]) + local(5),
+            accumulator=9,
+            result=9,
+        )
+        store, module = host_module(data)
+        tags = []
+
+        def call(*args):
+            tags.append(args[-1])
+            return 0x3FC00000
+
+        run = bind(store, module, {"host_call_native_static": call})
+        self.assertEqual(run(store, 0), 1.5)
+        self.assertEqual(tags, [3, 1])
+
+    def test_rejects_malformed_calls(self):
+        for call in [
+            bytes([24]) + local(13) + local(5) + integer(0),
+            bytes([25]) + local(1) + local(2) + local(5) + integer(0),
+            bytes([25]) + local(0) + literal(2) + local(5) + integer(0),
+            bytes([25]) + local(0) + local(2) + integer(1) + integer(0),
+            bytes([25])
+            + local(0)
+            + local(2)
+            + local(5)
+            + integer(33)
+            + integer(0) * 33,
+        ]:
+            with self.assertRaises(subprocess.CalledProcessError):
+                compile_pex(script(call, bytes([26]) + local(4)))
