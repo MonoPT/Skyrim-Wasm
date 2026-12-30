@@ -1,6 +1,6 @@
 # Rust opcode parity, unbounded compiler FFI, and runtime performance
 
-**Status:** Active (Phases 1 and 2 implemented and offline-verified; Phases 3 and 4 pending)  
+**Status:** Active (Phases 1–3 implemented and offline-verified; Phase 4 pending)
 **Date:** 2026-12-30  
 **Branch:** `rust-port`  
 **Upstream reference:** Pinned OpenPapyrus 1.1.4 (`vendor/openpapyrus/`, based on `e191d51e2ed6d2160a7fa8cb6ce4c4cc09e1e953`) and `CommonLibSSE-OpenPapyrus` (`42b03c38a139de71b7a38f562cc416422e62ebe7`).
@@ -81,11 +81,11 @@ Replaced the fixed-size `RustProgramV2..V6`, `RustTextV4`, `RustOutputV2`, and `
 - Added 2-level chunked Wasm `br_table` dispatch (`128` instructions per chunk) for functions over `256` instructions so control-frame nesting stays at most `258` blocks.
 - Eliminated the 122 KiB of fixed per-compile heap allocations in `pex_translator.cpp` and raised the `skse_entry.cpp` entry-count guard to `2,048`.
 
-## 4. Phase 3 · Wasmtime `InstancePre` and standalone benchmarks
+## 4. Phase 3 · Wasmtime `InstancePre`, pooling allocator, and standalone benchmarks (implemented)
 
-1. Implement the pending standalone workload benchmark ([bench-standalone-workloads.md](../../.agents/tasks/pending/bench-standalone-workloads.md)) measuring tight math, array, string, and mocked-callback loops (separating store/instance setup from inner execution) and record baseline numbers in `docs/benchmarks/`.
-2. Replace per-call `Linker::new` + import closure registration in `PreparedHost::instantiate` ([host.rs](../../crates/wasm-runtime/src/host.rs)) with a pre-linked `wasmtime::InstancePre<HostState>` built once per compiled module (safe because `RawHostCallbacks` lives inside `Store<HostState>`).
-3. Evaluate Wasmtime's `PoolingAllocationConfig` under bounded memory/table limits; keep only changes backed by before/after benchmark measurements.
+1. Added standalone release benchmark [`crates/wasm-runtime/examples/bench_workloads.rs`](../../crates/wasm-runtime/examples/bench_workloads.rs) covering tight math, array, string, host-callback, single-call, and resumable workloads, and recorded before/after measurements in [`docs/benchmarks/standalone-wasm-runtime-2026-12-30.md`](../benchmarks/standalone-wasm-runtime-2026-12-30.md).
+2. Replaced per-call `Linker::new` + import closure registration in `PreparedHost` ([host.rs](../../crates/wasm-runtime/src/host.rs), [callbacks.rs](../../crates/wasm-runtime/src/host/callbacks.rs)) with a shared `Linker<HostState>`, per-module `wasmtime::InstancePre<HostState>`, O(1) `u64` callback-presence bitmask check, and stack `[Val; 16]` argument buffer — cutting host-importing setup from `2.70–3.40 µs` to `0.90 µs` (`3.0–3.8x`).
+3. Enabled Wasmtime `PoolingAllocationConfig` (`64` concurrent slots, `4 MiB` max memory, `64 KiB` resident page, `memory_init_cow(false)`, with automatic fallback to on-demand allocation) — cutting `string_concat_loop_50` from `32.40 µs` to `17.40 µs` (`1.86x`) and `resumable_2step_cycle` from `84.50 µs` to `53.60 µs` (`1.58x`).
 
 ## 5. Phase 4 · Cleanup, compatibility tooling, and roadmap
 

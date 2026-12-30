@@ -1221,3 +1221,58 @@ fn large_chunked_programs_execute_scalar_and_resumable() {
     // 1000 (resume value) + 174 (post-suspend adds) + 175 (preserved slot 499) = 1349.
     assert_eq!(ret.raw_bits, 1349);
 }
+
+#[test]
+fn pooled_instance_pre_isolates_memory_and_supports_concurrent_calls() {
+    use std::sync::Arc;
+    use std::thread;
+
+    let mut literals = Literals::default();
+    let suffix = literals.append(b"!").unwrap();
+    let program = Program::with_literals(
+        vec![SlotType::String, SlotType::String],
+        1,
+        SlotType::String,
+        vec![
+            Step {
+                opcode: 27,
+                args: vec![Operand::Local(1), Operand::Local(0), suffix],
+            },
+            Step {
+                opcode: 26,
+                args: vec![Operand::Local(1)],
+            },
+        ],
+        literals,
+    )
+    .unwrap();
+    let wasm = papyrus_wasm::compile_program(&program);
+    let host = Arc::new(PreparedHost::new(&wasm).unwrap());
+
+    // Run 8 concurrent threads x 50 calls each to verify pooled memory zeroing and Send+Sync.
+    let mut handles = Vec::new();
+    for tid in 0..8u32 {
+        let h = Arc::clone(&host);
+        handles.push(thread::spawn(move || {
+            for iter in 0..50u32 {
+                let input = format!("t{tid}_i{iter}");
+                let expected = format!("{input}!");
+                let out = h
+                    .invoke_scalar_timed(
+                        &[HostScalar {
+                            kind: ScalarKind::String,
+                            raw_bits: 0,
+                            str_value: input.into_bytes(),
+                        }],
+                        ScalarKind::String,
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(out.value.str_value, expected.as_bytes());
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+}

@@ -14,12 +14,11 @@ mod callbacks;
 
 pub use callbacks::{RawHostCallbacks, RawNativeArg, ScalarKind};
 
-use std::collections::HashSet;
 use std::sync::OnceLock;
 use std::time::Instant;
 use wasmtime::{
-    Config, Engine, Func, Instance, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder,
-    Val,
+    Config, Engine, Func, Instance, InstanceAllocationStrategy, InstancePre, Linker, Memory,
+    Module, PoolingAllocationConfig, Store, StoreLimits, StoreLimitsBuilder, Val,
 };
 
 pub(crate) const FUEL_BUDGET: u64 = 5_000_000;
@@ -66,14 +65,51 @@ impl HostState {
     }
 }
 
+const POOL_MAX_CONCURRENT_INSTANCES: u32 = 64;
+
 fn shared_engine() -> Result<&'static Engine, String> {
     static ENGINE: OnceLock<Result<Engine, String>> = OnceLock::new();
     match ENGINE.get_or_init(|| {
-        let mut config = Config::new();
-        config.consume_fuel(true);
-        Engine::new(&config).map_err(|err| err.to_string())
+        let mut pooled_config = Config::new();
+        pooled_config.consume_fuel(true);
+        pooled_config.memory_init_cow(false);
+        pooled_config.memory_reservation(MEMORY_LIMIT_BYTES as u64);
+        pooled_config.memory_guard_size(64 * 1024);
+
+        let mut pooling = PoolingAllocationConfig::new();
+        pooling
+            .total_core_instances(POOL_MAX_CONCURRENT_INSTANCES)
+            .total_memories(POOL_MAX_CONCURRENT_INSTANCES)
+            .total_tables(POOL_MAX_CONCURRENT_INSTANCES)
+            .max_memories_per_module(1)
+            .max_tables_per_module(1)
+            .max_memory_size(MEMORY_LIMIT_BYTES)
+            .linear_memory_keep_resident(64 * 1024)
+            .table_elements(TABLE_ELEMENT_LIMIT);
+        pooled_config.allocation_strategy(InstanceAllocationStrategy::Pooling(pooling));
+
+        if let Ok(engine) = Engine::new(&pooled_config) {
+            return Ok(engine);
+        }
+
+        // Fall back to on-demand allocation if virtual-address reservation is constrained.
+        let mut fallback = Config::new();
+        fallback.consume_fuel(true);
+        Engine::new(&fallback).map_err(|err| err.to_string())
     }) {
         Ok(engine) => Ok(engine),
+        Err(message) => Err(message.clone()),
+    }
+}
+
+fn shared_linker(engine: &'static Engine) -> Result<&'static Linker<HostState>, String> {
+    static LINKER: OnceLock<Result<Linker<HostState>, String>> = OnceLock::new();
+    match LINKER.get_or_init(|| {
+        let mut linker = Linker::new(engine);
+        callbacks::define_all_host_callbacks(&mut linker)?;
+        Ok(linker)
+    }) {
+        Ok(linker) => Ok(linker),
         Err(message) => Err(message.clone()),
     }
 }
@@ -169,25 +205,33 @@ impl HostGuest {
     }
 }
 
-/// Pre-compiled module that instantiates a fresh isolated store per call.
+/// Pre-compiled, pre-linked module that instantiates a fresh isolated store per call.
 pub struct PreparedHost {
-    module: Module,
-    imported_env_names: HashSet<String>,
+    engine: &'static Engine,
+    instance_pre: InstancePre<HostState>,
+    required_callbacks: u64,
 }
 
 impl PreparedHost {
     pub fn new(wasm: &[u8]) -> Result<Self, String> {
         let engine = shared_engine()?;
         let module = Module::new(engine, wasm).map_err(|err| err.to_string())?;
-        let mut imported_env_names = HashSet::new();
+        let mut required_callbacks = 0u64;
         for import in module.imports() {
-            if import.module() == "env" {
-                imported_env_names.insert(import.name().to_owned());
+            if import.module() == "env"
+                && let Some(bit) = callbacks::required_callback_bit(import.name())
+            {
+                required_callbacks |= bit;
             }
         }
+        let linker = shared_linker(engine)?;
+        let instance_pre = linker
+            .instantiate_pre(&module)
+            .map_err(|err| err.to_string())?;
         Ok(Self {
-            module,
-            imported_env_names,
+            engine,
+            instance_pre,
+            required_callbacks,
         })
     }
 
@@ -195,17 +239,12 @@ impl PreparedHost {
         &self,
         store: &mut Store<HostState>,
         callbacks: &RawHostCallbacks,
-        filter_imports: bool,
     ) -> Result<Instance, String> {
-        if self.imported_env_names.is_empty() && filter_imports {
-            return Instance::new(store, &self.module, &[]).map_err(|err| err.to_string());
+        if (callbacks.present_mask() & self.required_callbacks) != self.required_callbacks {
+            return Err("Missing required host callback".to_owned());
         }
-
-        let mut linker = Linker::new(self.module.engine());
-        let needed = filter_imports.then_some(&self.imported_env_names);
-        callbacks::define_host_callbacks(&mut linker, callbacks, needed)?;
-        linker
-            .instantiate(store, &self.module)
+        self.instance_pre
+            .instantiate(store)
             .map_err(|err| err.to_string())
     }
 
@@ -229,13 +268,10 @@ impl PreparedHost {
         input: i32,
         callbacks: &RawHostCallbacks,
     ) -> Result<i32, String> {
-        let mut store = new_store(self.module.engine(), *callbacks)?;
-        let instance = self.instantiate(&mut store, callbacks, false)?;
+        let mut store = new_store(self.engine, *callbacks)?;
+        let instance = self.instantiate(&mut store, callbacks)?;
         let run = instance
             .get_typed_func::<i32, i32>(&mut store, "run")
-            .map_err(|err| format!("{err:#}"))?;
-        store
-            .set_fuel(FUEL_BUDGET)
             .map_err(|err| format!("{err:#}"))?;
         run.call(&mut store, input)
             .map_err(|err| format!("{err:#}"))
@@ -250,8 +286,8 @@ impl PreparedHost {
         let t0 = Instant::now();
 
         let effective = callbacks.copied().unwrap_or_default();
-        let mut store = new_store(self.module.engine(), effective)?;
-        let instance = self.instantiate(&mut store, &effective, true)?;
+        let mut store = new_store(self.engine, effective)?;
+        let instance = self.instantiate(&mut store, &effective)?;
         let run = instance
             .get_func(&mut store, "run")
             .ok_or_else(|| "Missing export run".to_owned())?;
@@ -266,9 +302,16 @@ impl PreparedHost {
             None
         };
 
-        let mut wasm_args = Vec::with_capacity(args.len());
-        for arg in args {
-            let val = match arg.kind {
+        let mut stack_args = [Val::I32(0); 16];
+        let mut heap_args: Vec<Val> = Vec::new();
+        let wasm_args: &mut [Val] = if args.len() <= stack_args.len() {
+            &mut stack_args[..args.len()]
+        } else {
+            heap_args.resize(args.len(), Val::I32(0));
+            &mut heap_args
+        };
+        for (slot, arg) in wasm_args.iter_mut().zip(args.iter()) {
+            *slot = match arg.kind {
                 ScalarKind::Float => Val::F32(arg.raw_bits),
                 ScalarKind::String => {
                     let handle = if arg.str_value.is_empty() {
@@ -283,11 +326,9 @@ impl PreparedHost {
                 }
                 _ => Val::I32(arg.raw_bits as i32),
             };
-            wasm_args.push(val);
         }
 
         let t1 = Instant::now();
-        store.set_fuel(FUEL_BUDGET).map_err(|err| err.to_string())?;
 
         let mut single_result = [Val::I32(0)];
         let results: &mut [Val] = if expected_return == ScalarKind::None {
@@ -295,7 +336,7 @@ impl PreparedHost {
         } else {
             &mut single_result
         };
-        run.call(&mut store, &wasm_args, results)
+        run.call(&mut store, wasm_args, results)
             .map_err(|err| format!("{err:#}"))?;
         let t2 = Instant::now();
 
@@ -349,8 +390,8 @@ impl PreparedHost {
         callbacks: Option<&RawHostCallbacks>,
     ) -> Result<(i32, HostScalar), String> {
         let effective = callbacks.copied().unwrap_or_default();
-        let mut store = new_store(self.module.engine(), effective)?;
-        let instance = self.instantiate(&mut store, &effective, true)?;
+        let mut store = new_store(self.engine, effective)?;
+        let instance = self.instantiate(&mut store, &effective)?;
         let run = instance
             .get_typed_func::<i32, i32>(&mut store, "run")
             .map_err(|err| err.to_string())?;
@@ -409,7 +450,6 @@ impl PreparedHost {
             }
         }
 
-        store.set_fuel(FUEL_BUDGET).map_err(|err| err.to_string())?;
         let status = run
             .call(&mut store, state_ptr as i32)
             .map_err(|err| format!("{err:#}"))?;
