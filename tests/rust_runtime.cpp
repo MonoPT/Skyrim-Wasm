@@ -4,28 +4,51 @@
 #include <bit>
 #include <cstring>
 #include <memory>
+#include <vector>
 
 namespace {
 using Session = std::unique_ptr<RustSession, decltype(&skyrim_runtime_free_v1)>;
 
-// Same latent fixture as TestLatentLowering and wasm-runtime/tests/lifecycle.rs.
+// Same latent fixture as wasm-runtime/tests/lifecycle.rs.
 // The caller owns scheduling. No Wasmtime headers or C runtime are linked here.
-std::int32_t CompileWait(RustOutputV2 &output) {
-    RustProgramV6 program{};
+bool CompileWait(std::vector<std::uint8_t> &out_wasm) {
+    const std::uint8_t slot_types[2]{3, 3};
+    const RustStepV8 steps[4]{
+        {5, 0, 3},
+        {25, 3, 4},
+        {1, 7, 3},
+        {26, 10, 1},
+    };
+    const RustOperandV8 args[11]{
+        {6, 1}, {6, 0}, {3, 3}, {2, 0}, {2, 8}, {0, 0}, {4, std::bit_cast<std::int32_t>(5.0F)},
+        {6, 1}, {6, 1}, {3, 7}, {6, 1},
+    };
+    constexpr std::uint8_t text[] = {'U', 't', 'i', 'l', 'i', 't', 'y', 0, 'W', 'a', 'i', 't', 0};
+    const std::uint8_t sync_flags[4]{0, 0, 0, 0};
+
+    RustProgramV8 program{};
+    program.slot_types = slot_types;
+    program.steps = steps;
+    program.args = args;
+    program.text = text;
+    program.sync_flags = sync_flags;
     program.slot_count = 2;
-    program.types[0] = 3;
-    program.types[1] = 3;
+    program.parameter_count = 1;
     program.step_count = 4;
-    program.steps[0] = {5, 3, {{6, 1}, {6, 0}, {3, 3}}};
-    program.steps[1] = {25, 4, {{2, 0}, {2, 8}, {0, 0}, {4, std::bit_cast<std::int32_t>(5.0F)}}};
-    program.steps[2] = {1, 3, {{6, 1}, {6, 1}, {3, 7}}};
-    program.steps[3] = {26, 1, {{6, 1}}};
-    RustTextV4 text{};
-    constexpr char names[] = "Utility\0Wait";
-    text.length = sizeof(names);
-    std::memcpy(text.bytes, names, sizeof(names));
-    RustCallPolicyV7 policy{};
-    return skyrim_compile_resumable_v7(7, &program, &output, 1, 3, &text, &policy);
+    program.arg_count = 11;
+    program.text_len = sizeof(text);
+    program.result_type = 3;
+    program.mode = 1;
+    program.reserved = 0;
+
+    RustCompileBuffer buf{};
+    if (skyrim_compile_program_v8(8, &program, &buf) != 0 || buf.ptr == nullptr || buf.len == 0) {
+        skyrim_compile_buffer_free_v8(buf);
+        return false;
+    }
+    out_wasm.assign(buf.ptr, buf.ptr + buf.len);
+    skyrim_compile_buffer_free_v8(buf);
+    return true;
 }
 
 bool VerifyReload(RustSession *session) {
@@ -56,15 +79,14 @@ bool VerifyReload(RustSession *session) {
 } // namespace
 
 int main() {
-    RustOutputV2 module{};
-    const auto length = CompileWait(module);
-    if (length <= 0 || static_cast<std::size_t>(length) > sizeof(module.bytes)) {
+    std::vector<std::uint8_t> module;
+    if (!CompileWait(module)) {
         return 1;
     }
     const auto create = [&](std::uint64_t fuel) {
-        return Session(
-            skyrim_runtime_new_v1(1, module.bytes, static_cast<std::uint32_t>(length), fuel),
-            skyrim_runtime_free_v1);
+        return Session(skyrim_runtime_new_v1(1, module.data(),
+                                             static_cast<std::uint32_t>(module.size()), fuel),
+                       skyrim_runtime_free_v1);
     };
     const auto session = create(10000);
     if (!session || !VerifyReload(session.get())) {

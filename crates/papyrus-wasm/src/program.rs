@@ -619,8 +619,14 @@ fn emit(
     }
 }
 
+const FLAT_DISPATCH_LIMIT: usize = 256;
+const DISPATCH_CHUNK: usize = 128;
+const DISPATCH_SHIFT: i32 = 7;
+
 /// A branch selects an instruction through the loop's table. Consecutive
 /// instructions fall through without dispatching. Straight-line bodies omit it.
+/// Large functions (> 256 steps) use 2-level chunked dispatch so block nesting
+/// stays well below WebAssembly's control-frame depth limit.
 pub fn compile_program(program: &Program) -> Vec<u8> {
     let mut imports = Imports::default();
     let steps = program.steps();
@@ -641,7 +647,19 @@ pub fn compile_program(program: &Program) -> Vec<u8> {
     let mut f = Function::new_with_locals_types(locals);
     let count = steps.len() as u32;
 
-    if dispatch {
+    if !dispatch {
+        for (ip, step) in steps.iter().enumerate() {
+            emit(
+                &mut f,
+                &mut imports,
+                step,
+                count - ip as u32 - 1,
+                pc,
+                program.result(),
+                |value| program.kind(value).expect("validated slot"),
+            );
+        }
+    } else if steps.len() <= FLAT_DISPATCH_LIMIT {
         f.instruction(&Op::Loop(BlockType::Empty));
         for _ in steps {
             f.instruction(&Op::Block(BlockType::Empty));
@@ -650,25 +668,70 @@ pub fn compile_program(program: &Program) -> Vec<u8> {
         f.instruction(&Op::LocalGet(pc));
         let labels: Vec<_> = (0..count).collect();
         f.instruction(&Op::BrTable(labels.into(), 0));
-    }
 
-    for (ip, step) in steps.iter().enumerate() {
-        if dispatch {
+        for (ip, step) in steps.iter().enumerate() {
             f.instruction(&Op::End);
+            emit(
+                &mut f,
+                &mut imports,
+                step,
+                count - ip as u32 - 1,
+                pc,
+                program.result(),
+                |value| program.kind(value).expect("validated slot"),
+            );
         }
 
-        emit(
-            &mut f,
-            &mut imports,
-            step,
-            count - ip as u32 - 1,
-            pc,
-            program.result(),
-            |value| program.kind(value).expect("validated slot"),
-        );
-    }
+        f.instruction(&Op::End);
+        f.instruction(&Op::Unreachable);
+    } else {
+        let chunks: Vec<&[Step]> = steps.chunks(DISPATCH_CHUNK).collect();
+        let chunk_count = chunks.len() as u32;
+        f.instruction(&Op::Loop(BlockType::Empty));
+        for _ in &chunks {
+            f.instruction(&Op::Block(BlockType::Empty));
+        }
+        f.instruction(&Op::LocalGet(pc));
+        f.instruction(&Op::I32Const(DISPATCH_SHIFT));
+        f.instruction(&Op::I32ShrU);
+        let outer_labels: Vec<_> = (0..chunk_count).collect();
+        f.instruction(&Op::BrTable(outer_labels.into(), 0));
 
-    if dispatch {
+        for (chunk_idx, chunk) in chunks.iter().enumerate() {
+            f.instruction(&Op::End);
+            let outer_depth = chunk_count - chunk_idx as u32 - 1;
+            let chunk_len = chunk.len() as u32;
+            for _ in *chunk {
+                f.instruction(&Op::Block(BlockType::Empty));
+            }
+            f.instruction(&Op::LocalGet(pc));
+            f.instruction(&Op::I32Const((DISPATCH_CHUNK as i32) - 1));
+            f.instruction(&Op::I32And);
+            let inner_labels: Vec<_> = (0..chunk_len).collect();
+            f.instruction(&Op::BrTable(inner_labels.into(), 0));
+
+            for (local_idx, step) in chunk.iter().enumerate() {
+                f.instruction(&Op::End);
+                let inner_depth = chunk_len - local_idx as u32 - 1;
+                emit(
+                    &mut f,
+                    &mut imports,
+                    step,
+                    inner_depth + outer_depth,
+                    pc,
+                    program.result(),
+                    |value| program.kind(value).expect("validated slot"),
+                );
+            }
+
+            if chunk_idx + 1 < chunks.len() {
+                let next_pc = ((chunk_idx + 1) * DISPATCH_CHUNK) as i32;
+                f.instruction(&Op::I32Const(next_pc));
+                f.instruction(&Op::LocalSet(pc));
+                f.instruction(&Op::Br(outer_depth));
+            }
+        }
+
         f.instruction(&Op::End);
         f.instruction(&Op::Unreachable);
     }

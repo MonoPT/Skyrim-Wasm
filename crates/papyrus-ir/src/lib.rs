@@ -18,9 +18,9 @@ impl IntBody {
     }
 }
 
-/// Shared limits also bound the Wasm branch table and native bridge inputs.
-pub const MAX_INSTRUCTIONS: usize = 256;
-pub const MAX_SLOTS: usize = 256;
+/// Shared limits bound compiler memory usage and Wasm dispatch tables.
+pub const MAX_INSTRUCTIONS: usize = 16384;
+pub const MAX_SLOTS: usize = 2048;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlotType {
@@ -102,8 +102,21 @@ pub struct Step {
     pub args: Vec<Operand>,
 }
 
-pub const TEXT_LIMIT: usize = 16384;
+pub const TEXT_LIMIT: usize = 28672;
 pub const TEXT_BASE: u32 = 1028;
+pub const RESUMABLE_MIN_DATA_BASE: u32 = 2560;
+/// Dynamic guest string heap starts at 32 KiB; static frame + literals must fit below it.
+pub const STATIC_DATA_LIMIT: usize = 32768;
+
+/// Start offset of static literals in resumable linear memory (4-byte aligned).
+pub const fn resumable_data_base(slot_count: usize) -> u32 {
+    let frame_end = TEXT_BASE + 12 + (slot_count as u32) * 4;
+    if frame_end > RESUMABLE_MIN_DATA_BASE {
+        frame_end
+    } else {
+        RESUMABLE_MIN_DATA_BASE
+    }
+}
 
 /// Static guest data below the host heap. Handles pack offset and byte count.
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -185,6 +198,8 @@ impl Program {
             || slots[..parameter_count].contains(&SlotType::None)
             || slots.len() > MAX_SLOTS
             || steps.len() > MAX_INSTRUCTIONS
+            || (resumable_data_base(slots.len()) as usize) + literals.bytes.len()
+                > STATIC_DATA_LIMIT
             || steps.last()?.opcode != 26
         {
             return None;
@@ -414,7 +429,7 @@ fn literal_pool_bounds_and_handles() {
     let mut literals = Literals::default();
     assert!(literals.append(&[1; 4097]).is_none());
     assert!(literals.append(b"a\0b").is_none());
-    for _ in 0..4 {
+    for _ in 0..7 {
         assert!(literals.append(&[1; 4095]).is_some());
     }
     assert!(literals.append(b"").is_none());
@@ -424,4 +439,24 @@ fn literal_pool_bounds_and_handles() {
         args: vec![Operand::Text((TEXT_BASE << 16) | 4094)],
     };
     assert!(Program::with_literals(vec![], 0, SlotType::String, vec![forged], literals).is_none());
+
+    // Combined resumable frame + static literals cannot collide with the 32 KiB string heap.
+    let mut overflow = Literals::default();
+    for _ in 0..6 {
+        assert!(overflow.append(&[b'a'; 4095]).is_some());
+    }
+    let ret = Step {
+        opcode: 26,
+        args: vec![Operand::Int(0)],
+    };
+    assert!(
+        Program::with_literals(
+            vec![SlotType::Int; MAX_SLOTS],
+            0,
+            SlotType::Int,
+            vec![ret],
+            overflow,
+        )
+        .is_none()
+    );
 }

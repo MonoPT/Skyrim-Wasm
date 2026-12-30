@@ -953,6 +953,50 @@ bool TestPhase1OpcodeParity() {
     return true;
 }
 
+bool TestLargePackedFunctions() {
+    // 320-slot, 350-instruction packed loop exceeds both legacy 256-slot and 256-instruction caps.
+    BitWriter bw;
+    constexpr std::uint8_t kLocalBits = 9;
+    constexpr std::uint16_t kJumpBits = 16;
+    const std::uint32_t loop_bit = bw.position();
+    bw.write_opcode(16); // CMP_LT cond(1), i(2), n(0)
+    bw.write_local(kLocalBits, 1);
+    bw.write_local(kLocalBits, 2);
+    bw.write_local(kLocalBits, 0);
+    bw.write_opcode(22); // JMPF cond(1) -> exit
+    bw.write_local(kLocalBits, 1);
+    const std::uint32_t exit_patch = bw.position();
+    bw.write_bits(kJumpBits, 0);
+
+    for (int k = 0; k < 340; ++k) {
+        bw.write_opcode(1); // IADD acc(319), acc(319), 1
+        bw.write_local(kLocalBits, 319);
+        bw.write_local(kLocalBits, 319);
+        bw.write_int(1);
+    }
+    bw.write_opcode(1); // IADD i(2), i(2), 1
+    bw.write_local(kLocalBits, 2);
+    bw.write_local(kLocalBits, 2);
+    bw.write_int(1);
+    bw.write_opcode(20); // JMP loop_bit
+    bw.write_bits(kJumpBits, loop_bit);
+
+    bw.patch_bits(exit_patch, kJumpBits, bw.position());
+    bw.write_opcode(26);
+    bw.write_local(kLocalBits, 319);
+
+    std::vector<std::uint64_t> types(320, kTypeInt);
+    types[1] = kTypeBool;
+    const auto wasm = TranslateRustScalar(
+        {bw.position(), kJumpBits, kLocalBits, 0, bw.data(), 1, types, kTypeInt});
+    if (!Check(wasm.has_value(), "320-slot 345-instruction packed loop should translate")) {
+        return false;
+    }
+    const PreparedGuest guest(*wasm);
+    return Check(guest.invoke(0) == 0 && guest.invoke(4) == 1360,
+                 "Large packed loop result mismatch");
+}
+
 } // namespace
 
 int main() {
@@ -960,7 +1004,8 @@ int main() {
         if (!TestAffineAndLargeInt() || !TestSumLoop() || !TestIntDivModAndWraparoundCmp() ||
             !TestFloatAndCast() || !TestVoidReturnAndNoneLocal() || !TestStringsAndArrays() ||
             !TestHostCallbacks() || !TestMixedCallEligibility() || !TestResumableLoop() ||
-            !TestConstReturnAndRejections() || !TestPhase1OpcodeParity()) {
+            !TestConstReturnAndRejections() || !TestPhase1OpcodeParity() ||
+            !TestLargePackedFunctions()) {
             return 1;
         }
         std::puts("Translator checks passed.");

@@ -2,103 +2,120 @@ use papyrus_ir::{
     Element, Literals, MAX_INSTRUCTIONS, MAX_SLOTS, Operand, Program, SelfMethod, SlotType, Step,
     TEXT_LIMIT,
 };
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+const MAX_CALL_ARGS: usize = 35;
+const MAX_TOTAL_ARGS: usize = MAX_INSTRUCTIONS * MAX_CALL_ARGS;
+const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
 #[repr(C)]
-struct RawOperand {
+pub struct RawOperand {
     kind: u32,
     value: i32,
 }
 
 #[repr(C)]
-struct RawStep<const N: usize> {
+pub struct RawStep {
     opcode: u32,
-    count: u32,
-    args: [RawOperand; N],
+    arg_offset: u32,
+    arg_count: u32,
 }
 
 #[repr(C)]
-pub struct RawProgram<const N: usize = 3> {
+pub struct RawProgramV8 {
+    slot_types: *const u8,
+    steps: *const RawStep,
+    args: *const RawOperand,
+    text: *const u8,
+    sync_flags: *const u8,
     slot_count: u32,
+    parameter_count: u32,
     step_count: u32,
-    types: [u8; MAX_SLOTS],
-    steps: [RawStep<N>; MAX_INSTRUCTIONS],
+    arg_count: u32,
+    text_len: u32,
+    result_type: u8,
+    mode: u8,
+    reserved: u16,
 }
 
+/// Rust-owned compiled Wasm buffer returned by `skyrim_compile_program_v8`.
+/// Release exactly once via `skyrim_compile_buffer_free_v8`.
 #[repr(C)]
-pub struct Output {
-    bytes: [u8; 32768],
+pub struct CompileBuffer {
+    ptr: *mut u8,
+    len: usize,
+    cap: usize,
 }
 
-const _: () = assert!(size_of::<RawStep<3>>() == 32);
-const _: () = assert!(size_of::<RawProgram>() == 8456);
-
-const CALL_WIDTH: usize = 35;
-const _: () = assert!(size_of::<RawStep<CALL_WIDTH>>() == 288);
-const _: () = assert!(size_of::<RawProgram<CALL_WIDTH>>() == 73992);
-const _: () = assert!(size_of::<RawStep<4>>() == 40);
-const _: () = assert!(size_of::<RawProgram<4>>() == 10504);
-
-#[repr(C)]
-pub struct RawText {
-    length: u32,
-    bytes: [u8; TEXT_LIMIT],
+impl CompileBuffer {
+    fn from_vec(mut bytes: Vec<u8>) -> Self {
+        let ptr = bytes.as_mut_ptr();
+        let len = bytes.len();
+        let cap = bytes.capacity();
+        std::mem::forget(bytes);
+        Self { ptr, len, cap }
+    }
 }
-const _: () = assert!(size_of::<RawText>() == 16388);
 
-fn slot_type(kind: u8, strings: bool, arrays: bool, objects: bool) -> Option<SlotType> {
+const _: () = assert!(size_of::<RawOperand>() == 8);
+const _: () = assert!(size_of::<RawStep>() == 12);
+const _: () = assert!(size_of::<RawProgramV8>() == 64);
+const _: () = assert!(size_of::<CompileBuffer>() == 24);
+
+fn slot_type(kind: u8) -> Option<SlotType> {
     match kind {
-        0 if objects => Some(SlotType::None),
-        1 if objects => Some(SlotType::Object),
-        11 if objects => Some(SlotType::Array(Element::Object)),
-        2 if strings => Some(SlotType::String),
+        0 => Some(SlotType::None),
+        1 => Some(SlotType::Object),
+        2 => Some(SlotType::String),
         3 => Some(SlotType::Int),
         4 => Some(SlotType::Float),
         5 => Some(SlotType::Bool),
-        12 if arrays => Some(SlotType::Array(Element::String)),
-        13 if arrays => Some(SlotType::Array(Element::Int)),
-        14 if arrays => Some(SlotType::Array(Element::Float)),
-        15 if arrays => Some(SlotType::Array(Element::Bool)),
+        11 => Some(SlotType::Array(Element::Object)),
+        12 => Some(SlotType::Array(Element::String)),
+        13 => Some(SlotType::Array(Element::Int)),
+        14 => Some(SlotType::Array(Element::Float)),
+        15 => Some(SlotType::Array(Element::Bool)),
         _ => None,
     }
 }
 
-fn decode<const N: usize>(
-    input: &RawProgram<N>,
-    signature: Option<(u32, u8)>,
-    text: Option<&RawText>,
+fn decode(
+    slot_types: &[u8],
+    parameter_count: u32,
+    result_type: u8,
+    raw_steps: &[RawStep],
+    raw_args: &[RawOperand],
+    text_bytes: &[u8],
 ) -> Option<Program> {
     let mut literals = Literals::default();
-    let bytes = match text {
-        Some(pool) => pool.bytes.get(..pool.length as usize)?,
-        None => &[],
-    };
-    let mut slots = Vec::new();
-    for &kind in input.types.get(..input.slot_count as usize)? {
-        if signature.is_none() && kind == 4 {
-            return None;
-        }
-
-        slots.push(slot_type(kind, text.is_some(), N >= 4, N == CALL_WIDTH)?);
+    let mut slots = Vec::with_capacity(slot_types.len());
+    for &kind in slot_types {
+        slots.push(slot_type(kind)?);
     }
 
-    let mut steps = Vec::new();
-    for raw in input.steps.get(..input.step_count as usize)? {
+    let mut steps = Vec::with_capacity(raw_steps.len());
+    for raw in raw_steps {
         let opcode = u8::try_from(raw.opcode).ok()?;
-        if matches!(opcode, 24 | 25) && N != CALL_WIDTH {
+        let start = raw.arg_offset as usize;
+        let count = raw.arg_count as usize;
+        if count > MAX_CALL_ARGS {
             return None;
         }
-        let mut args = Vec::new();
-        for arg in raw.args.get(..raw.count as usize)? {
+        let end = start.checked_add(count)?;
+        let slice = raw_args.get(start..end)?;
+        let mut args = Vec::with_capacity(count);
+        for arg in slice {
             args.push(match (arg.kind, arg.value) {
-                (18, value) if N == CALL_WIDTH => Operand::Receiver(u32::try_from(value).ok()?),
-                (kind @ 21..=25, value) if N == CALL_WIDTH => {
-                    let SlotType::Array(element) = slot_type(kind as u8 - 10, true, true, true)?
-                    else {
+                (0, 0) => Operand::Discard,
+                (19, 0) => Operand::Null,
+                (18, value) => Operand::Receiver(u32::try_from(value).ok()?),
+                (kind @ 21..=25, value) => {
+                    let SlotType::Array(element) = slot_type(kind as u8 - 10)? else {
                         return None;
                     };
                     Operand::MemberArray(u32::try_from(value).ok()?, element)
                 }
-                (kind @ 31..=35, value) if N == CALL_WIDTH => {
+                (kind @ 31..=35, value) => {
                     let element = match kind - 30 {
                         1 => Element::Object,
                         2 => Element::String,
@@ -109,23 +126,21 @@ fn decode<const N: usize>(
                     };
                     Operand::Member(u32::try_from(value).ok()?, element)
                 }
-                (0, 0) if N == CALL_WIDTH => Operand::Discard,
-                (19, 0) if N == CALL_WIDTH => Operand::Null,
                 (2, offset) => {
                     let start = usize::try_from(offset).ok()?;
-                    if start != 0 && *bytes.get(start - 1)? != 0 {
+                    if start != 0 && *text_bytes.get(start - 1)? != 0 {
                         return None;
                     }
-                    let tail = bytes.get(start..)?;
+                    let tail = text_bytes.get(start..)?;
                     let length = tail.iter().position(|&byte| byte == 0)?;
                     literals.append(&tail[..length])?
                 }
                 (3, value) => Operand::Int(value),
-                (4, bits) if signature.is_some() => Operand::FloatBits(bits as u32),
+                (4, bits) => Operand::FloatBits(bits as u32),
                 (5, value @ 0..=1) => Operand::Bool(value != 0),
                 (6, index) => Operand::Local(u32::try_from(index).ok()?),
-                // Numeric host metadata from rust_bridge.h. V2 has no host calls.
-                (16, method) if signature.is_some() => Operand::Method(match method {
+                // Numeric host metadata from rust_bridge.h.
+                (16, method) => Operand::Method(match method {
                     1 => SelfMethod::QuestStage,
                     2 => SelfMethod::StageDone,
                     3 => SelfMethod::QuestCompleted,
@@ -133,7 +148,7 @@ fn decode<const N: usize>(
                     5 => SelfMethod::PositionZ,
                     _ => return None,
                 }),
-                (17, hash) if signature.is_some() => Operand::PropertyHash(hash as u32),
+                (17, hash) => Operand::PropertyHash(hash as u32),
                 _ => return None,
             });
         }
@@ -141,216 +156,122 @@ fn decode<const N: usize>(
         steps.push(Step { opcode, args });
     }
 
-    match signature {
-        Some((count, result)) => Program::with_literals(
-            slots,
-            count as usize,
-            slot_type(result, text.is_some(), N >= 4, N == CALL_WIDTH)?,
-            steps,
-            literals,
-        ),
-        None => Program::new(slots, steps),
+    Program::with_literals(
+        slots,
+        parameter_count as usize,
+        slot_type(result_type)?,
+        steps,
+        literals,
+    )
+}
+
+unsafe fn slice_from_raw<'a, T>(ptr: *const T, len: usize) -> Option<&'a [T]> {
+    if len == 0 {
+        return Some(&[]);
     }
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: caller guarantees `ptr` is aligned and readable for `len` elements during this call.
+    Some(unsafe { std::slice::from_raw_parts(ptr, len) })
 }
 
 /// # Safety
-/// Non-null pointers must reference aligned, initialized, disjoint V2 buffers
-/// for the call. The caller retains ownership and grants exclusive output access.
+/// `input` and `out_wasm` must be valid, aligned, non-overlapping pointers for this call.
+/// Non-empty slices referenced by `input` must remain readable until the call returns.
+/// On return `0`, `*out_wasm` owns a Rust allocation that must be freed via
+/// `skyrim_compile_buffer_free_v8`. On negative return, `*out_wasm` is untouched.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn skyrim_compile_program_v2(
+pub unsafe extern "C" fn skyrim_compile_program_v8(
     version: u32,
-    input: *const RawProgram,
-    output: *mut Output,
+    input: *const RawProgramV8,
+    out_wasm: *mut CompileBuffer,
 ) -> i32 {
-    if version != 2 {
+    if version != 8 || input.is_null() || out_wasm.is_null() {
         return -2;
     }
 
-    // SAFETY: the caller provides the buffers described above.
-    unsafe { compile_into(input, output, None, None, None) }
-}
-
-/// # Safety
-/// Same ownership and layout as V2. Slot types start with the parameters.
-/// Float operands carry raw IEEE 754 bits in the signed value field.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn skyrim_compile_program_v3(
-    version: u32,
-    input: *const RawProgram,
-    output: *mut Output,
-    parameter_count: u32,
-    result_type: u8,
-) -> i32 {
-    if version != 3 {
+    // SAFETY: caller provides a valid initialized `RawProgramV8` for this call.
+    let raw = unsafe { &*input };
+    if raw.reserved != 0 || raw.mode > 1 || (raw.mode == 0 && !raw.sync_flags.is_null()) {
         return -2;
     }
 
-    // SAFETY: the caller provides the buffers described above.
-    unsafe {
-        compile_into(
-            input,
-            output,
-            Some((parameter_count, result_type)),
-            None,
-            None,
-        )
-    }
-}
+    let slot_count = raw.slot_count as usize;
+    let step_count = raw.step_count as usize;
+    let arg_count = raw.arg_count as usize;
+    let text_len = raw.text_len as usize;
 
-/// # Safety
-/// V3 buffer rules also apply to the additional read-only literal buffer.
-/// All offsets are relative to its byte array. No pointer survives the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn skyrim_compile_program_v4(
-    version: u32,
-    input: *const RawProgram,
-    output: *mut Output,
-    parameter_count: u32,
-    result_type: u8,
-    text: *const RawText,
-) -> i32 {
-    if version != 4 || text.is_null() {
-        return -2;
-    }
-    // SAFETY: the caller provides initialized, disjoint buffers for this call.
-    unsafe {
-        compile_into(
-            input,
-            output,
-            Some((parameter_count, result_type)),
-            Some(&*text),
-            None,
-        )
-    }
-}
-
-/// # Safety
-/// V4 ownership rules apply. Input must use the four-operand V5 layout.
-/// All offsets are relative to its byte array. No pointer survives the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn skyrim_compile_program_v5(
-    version: u32,
-    input: *const RawProgram<4>,
-    output: *mut Output,
-    parameter_count: u32,
-    result_type: u8,
-    text: *const RawText,
-) -> i32 {
-    if version != 5 || text.is_null() {
-        return -2;
-    }
-    // SAFETY: the caller provides initialized, disjoint buffers for this call.
-    unsafe {
-        compile_into(
-            input,
-            output,
-            Some((parameter_count, result_type)),
-            Some(&*text),
-            None,
-        )
-    }
-}
-
-/// # Safety
-/// Caller provides a V6 program and disjoint V4 text and V2 output
-/// buffers, aligned and initialized for this call. No pointer is retained.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn skyrim_compile_program_v6(
-    version: u32,
-    input: *const RawProgram<CALL_WIDTH>,
-    output: *mut Output,
-    parameter_count: u32,
-    result_type: u8,
-    text: *const RawText,
-    mode: u8,
-) -> i32 {
-    if version != 6 || text.is_null() || mode > 1 {
-        return -2;
-    }
-    // SAFETY: the caller provides the buffers described above.
-    unsafe {
-        compile_into(
-            input,
-            output,
-            Some((parameter_count, result_type)),
-            Some(&*text),
-            (mode == 1).then_some(&SUSPEND_ALL),
-        )
-    }
-}
-
-#[repr(C)]
-pub struct RawCallPolicy {
-    synchronous: [u8; MAX_INSTRUCTIONS],
-}
-
-const SUSPEND_ALL: RawCallPolicy = RawCallPolicy {
-    synchronous: [0; MAX_INSTRUCTIONS],
-};
-const _: () = assert!(size_of::<RawCallPolicy>() == 256);
-
-/// # Safety
-/// V6 ownership rules apply. The additional read-only policy buffer must
-/// be initialized, disjoint and valid until the compiler returns.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn skyrim_compile_resumable_v7(
-    version: u32,
-    input: *const RawProgram<CALL_WIDTH>,
-    output: *mut Output,
-    parameter_count: u32,
-    result_type: u8,
-    text: *const RawText,
-    policy: *const RawCallPolicy,
-) -> i32 {
-    if version != 7 || text.is_null() || policy.is_null() {
-        return -2;
-    }
-    // SAFETY: the caller provides the borrowed buffers described above.
-    unsafe {
-        compile_into(
-            input,
-            output,
-            Some((parameter_count, result_type)),
-            Some(&*text),
-            Some(&*policy),
-        )
-    }
-}
-
-unsafe fn compile_into<const N: usize>(
-    input: *const RawProgram<N>,
-    output: *mut Output,
-    signature: Option<(u32, u8)>,
-    text: Option<&RawText>,
-    policy: Option<&RawCallPolicy>,
-) -> i32 {
-    if input.is_null() || output.is_null() {
+    // Validate null pointers before safety-limit rejections so ABI errors return -2.
+    if (slot_count > 0 && raw.slot_types.is_null())
+        || (step_count > 0 && raw.steps.is_null())
+        || (arg_count > 0 && raw.args.is_null())
+        || (text_len > 0 && raw.text.is_null())
+    {
         return -2;
     }
 
-    // SAFETY: the C++ owner supplies a fully initialized input for this call.
-    let input = unsafe { &*input };
-    let compiled = std::panic::catch_unwind(|| {
-        let program = decode(input, signature, text)?;
-        let Some(policy) = policy else {
-            return Some(papyrus_wasm::compile_program(&program));
+    if slot_count > MAX_SLOTS
+        || step_count > MAX_INSTRUCTIONS
+        || arg_count > MAX_TOTAL_ARGS
+        || text_len > TEXT_LIMIT
+    {
+        return -1;
+    }
+
+    // SAFETY: counts are bounded above and non-empty pointers were verified non-null.
+    let Some(slot_types) = (unsafe { slice_from_raw(raw.slot_types, slot_count) }) else {
+        return -2;
+    };
+    let Some(raw_steps) = (unsafe { slice_from_raw(raw.steps, step_count) }) else {
+        return -2;
+    };
+    let Some(raw_args) = (unsafe { slice_from_raw(raw.args, arg_count) }) else {
+        return -2;
+    };
+    let Some(text_bytes) = (unsafe { slice_from_raw(raw.text, text_len) }) else {
+        return -2;
+    };
+    let sync_flags = if raw.mode == 1 && !raw.sync_flags.is_null() {
+        let Some(flags) = (unsafe { slice_from_raw(raw.sync_flags, step_count) }) else {
+            return -2;
         };
-        for (ip, &flag) in policy.synchronous.iter().enumerate() {
-            if flag == 0 {
-                continue;
-            }
-            let step = program.steps().get(ip)?;
-            if flag != 1
-                || !matches!(step.opcode, 23..=25)
-                || !matches!(step.args.first(), Some(Operand::Text(_)))
-            {
-                return None;
-            }
+        Some(flags)
+    } else {
+        None
+    };
+
+    let compiled = catch_unwind(AssertUnwindSafe(|| {
+        let program = decode(
+            slot_types,
+            raw.parameter_count,
+            raw.result_type,
+            raw_steps,
+            raw_args,
+            text_bytes,
+        )?;
+        if raw.mode == 0 {
+            return Some(papyrus_wasm::compile_program(&program));
         }
-        Some(papyrus_wasm::compile_resumable_with(&program, |ip, _| {
-            policy.synchronous[ip] == 1
-        }))
-    });
+        if let Some(flags) = sync_flags {
+            for (ip, &flag) in flags.iter().enumerate() {
+                if flag == 0 {
+                    continue;
+                }
+                let step = program.steps().get(ip)?;
+                if flag != 1
+                    || !matches!(step.opcode, 23..=25)
+                    || !matches!(step.args.first(), Some(Operand::Text(_)))
+                {
+                    return None;
+                }
+            }
+            return Some(papyrus_wasm::compile_resumable_with(&program, |ip, _| {
+                flags[ip] == 1
+            }));
+        }
+        Some(papyrus_wasm::compile_resumable(&program))
+    }));
 
     let module = match compiled {
         Ok(Some(bytes)) => bytes,
@@ -358,12 +279,26 @@ unsafe fn compile_into<const N: usize>(
         Err(_) => return -3,
     };
 
-    // SAFETY: the caller holds exclusive access and the slice bounds the copy.
-    let output = unsafe { &mut *output };
-    let Some(destination) = output.bytes.get_mut(..module.len()) else {
-        return if N == CALL_WIDTH { -1 } else { -3 };
-    };
+    if module.len() > MAX_OUTPUT_BYTES {
+        return -1;
+    }
 
-    destination.copy_from_slice(&module);
-    module.len() as i32
+    // SAFETY: caller grants exclusive write access to `out_wasm`.
+    unsafe {
+        *out_wasm = CompileBuffer::from_vec(module);
+    }
+    0
+}
+
+/// # Safety
+/// `buffer` must be zero-initialized or returned by `skyrim_compile_program_v8`
+/// and freed at most once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn skyrim_compile_buffer_free_v8(buffer: CompileBuffer) {
+    if !buffer.ptr.is_null() && buffer.cap > 0 {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: pointer, len and cap originated from `CompileBuffer::from_vec`.
+            let _ = unsafe { Vec::from_raw_parts(buffer.ptr, buffer.len, buffer.cap) };
+        }));
+    }
 }

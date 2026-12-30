@@ -6,8 +6,53 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <span>
+#include <vector>
 
-static int CheckArithmetic(std::uint8_t opcode, int expected) {
+namespace {
+
+struct ScopedCompileBuffer {
+    RustCompileBuffer buf{};
+
+    ScopedCompileBuffer() = default;
+
+    ~ScopedCompileBuffer() {
+        skyrim_compile_buffer_free_v8(buf);
+    }
+
+    ScopedCompileBuffer(const ScopedCompileBuffer &) = delete;
+    ScopedCompileBuffer &operator=(const ScopedCompileBuffer &) = delete;
+
+    std::span<const std::uint8_t> bytes() const noexcept {
+        return {buf.ptr, buf.len};
+    }
+};
+
+RustProgramV8 MakeProgram(const std::vector<std::uint8_t> &slot_types,
+                          const std::vector<RustStepV8> &steps,
+                          const std::vector<RustOperandV8> &args,
+                          const std::vector<std::uint8_t> &text, std::uint32_t param_count,
+                          std::uint8_t result_type, std::uint8_t mode = 0,
+                          const std::vector<std::uint8_t> *sync_flags = nullptr) {
+    RustProgramV8 input{};
+    input.slot_types = slot_types.empty() ? nullptr : slot_types.data();
+    input.steps = steps.empty() ? nullptr : steps.data();
+    input.args = args.empty() ? nullptr : args.data();
+    input.text = text.empty() ? nullptr : text.data();
+    input.sync_flags =
+        (sync_flags != nullptr && !sync_flags->empty()) ? sync_flags->data() : nullptr;
+    input.slot_count = static_cast<std::uint32_t>(slot_types.size());
+    input.parameter_count = param_count;
+    input.step_count = static_cast<std::uint32_t>(steps.size());
+    input.arg_count = static_cast<std::uint32_t>(args.size());
+    input.text_len = static_cast<std::uint32_t>(text.size());
+    input.result_type = result_type;
+    input.mode = mode;
+    input.reserved = 0;
+    return input;
+}
+
+int CheckArithmetic(std::uint8_t opcode, int expected) {
     using namespace skyrim_wasm::runtime;
     // Packed binary operation on local1, local0, -7 then RETURN local1. One bit per local.
     constexpr std::uint64_t local1 = 14;
@@ -50,198 +95,183 @@ static int CheckArithmetic(std::uint8_t opcode, int expected) {
     return 0;
 }
 
-static bool CheckProgramBounds() {
-    RustProgramV2 input{};
-    RustOutputV2 output{};
-    output.bytes[0] = 123;
-    if (skyrim_compile_program_v2(1, &input, &output) != -2 ||
-        skyrim_compile_program_v2(2, nullptr, &output) != -2 ||
-        skyrim_compile_program_v2(2, &input, nullptr) != -2 ||
-        skyrim_compile_program_v2(2, &input, &output) != -1) {
+bool CheckAbiAndBounds() {
+    RustProgramV8 empty{};
+    RustCompileBuffer sentinel{};
+    sentinel.len = 999;
+
+    // Wrong version, null pointers, non-zero reserved, bad mode, sync_flags in mode 0.
+    if (skyrim_compile_program_v8(7, &empty, &sentinel) != -2 ||
+        skyrim_compile_program_v8(8, nullptr, &sentinel) != -2 ||
+        skyrim_compile_program_v8(8, &empty, nullptr) != -2 || sentinel.len != 999) {
         return false;
     }
 
-    input.slot_count = 1;
-    input.types[0] = 3;
-    input.step_count = 257;
-    if (skyrim_compile_program_v2(2, &input, &output) != -1) {
+    RustProgramV8 bad = empty;
+    bad.reserved = 1;
+    if (skyrim_compile_program_v8(8, &bad, &sentinel) != -2) {
+        return false;
+    }
+    bad = empty;
+    bad.mode = 2;
+    if (skyrim_compile_program_v8(8, &bad, &sentinel) != -2) {
+        return false;
+    }
+    std::uint8_t dummy_flag = 0;
+    bad = empty;
+    bad.mode = 0;
+    bad.sync_flags = &dummy_flag;
+    if (skyrim_compile_program_v8(8, &bad, &sentinel) != -2) {
         return false;
     }
 
-    input.step_count = 1;
-    input.steps[0].opcode = 26;
-    input.steps[0].count = 4;
-    if (skyrim_compile_program_v2(2, &input, &output) != -1) {
+    // Null slice pointer with non-zero count must return -2.
+    bad = empty;
+    bad.slot_count = 1;
+    if (skyrim_compile_program_v8(8, &bad, &sentinel) != -2) {
+        return false;
+    }
+    bad = empty;
+    bad.step_count = 1;
+    if (skyrim_compile_program_v8(8, &bad, &sentinel) != -2) {
+        return false;
+    }
+    bad = empty;
+    bad.arg_count = 1;
+    if (skyrim_compile_program_v8(8, &bad, &sentinel) != -2) {
+        return false;
+    }
+    bad = empty;
+    bad.text_len = 1;
+    if (skyrim_compile_program_v8(8, &bad, &sentinel) != -2) {
         return false;
     }
 
-    input.steps[0].count = 1;
-    input.steps[0].args[0] = {6, 1};
-    return skyrim_compile_program_v2(2, &input, &output) == -1 && output.bytes[0] == 123;
-}
-
-static bool CheckTypedSignature() {
-    RustProgramV2 input{};
-    RustOutputV2 output{};
-    output.bytes[0] = 123;
-    input.slot_count = 1;
-    input.types[0] = 4;
-    input.step_count = 1;
-    input.steps[0].opcode = 26;
-    input.steps[0].count = 1;
-    input.steps[0].args[0] = {6, 0};
-
-    if (skyrim_compile_program_v3(2, &input, &output, 1, 4) != -2 ||
-        skyrim_compile_program_v3(3, nullptr, &output, 1, 4) != -2 ||
-        skyrim_compile_program_v3(3, &input, nullptr, 1, 4) != -2 ||
-        skyrim_compile_program_v3(3, &input, &output, 2, 4) != -1 ||
-        skyrim_compile_program_v3(3, &input, &output, 1, 3) != -1 ||
-        skyrim_compile_program_v3(3, &input, &output, 1, 0) != -1 ||
-        skyrim_compile_program_v2(2, &input, &output) != -1 || output.bytes[0] != 123) {
+    // Hard safety bounds (slots > 2048, steps > 16384, text > 28672) must return -1.
+    std::uint8_t one_slot = 3;
+    RustStepV8 one_step{26, 0, 1};
+    RustOperandV8 one_arg{3, 0};
+    bad = empty;
+    bad.slot_types = &one_slot;
+    bad.slot_count = 2049;
+    if (skyrim_compile_program_v8(8, &bad, &sentinel) != -1) {
+        return false;
+    }
+    bad = empty;
+    bad.steps = &one_step;
+    bad.step_count = 16385;
+    if (skyrim_compile_program_v8(8, &bad, &sentinel) != -1) {
+        return false;
+    }
+    bad = empty;
+    bad.text = &one_slot;
+    bad.text_len = 28673;
+    if (skyrim_compile_program_v8(8, &bad, &sentinel) != -1) {
         return false;
     }
 
-    return skyrim_compile_program_v3(3, &input, &output, 1, 4) > 0;
-}
+    // Out-of-bounds arg_offset / arg_count must return -1 without touching out buffer.
+    const std::vector<std::uint8_t> slots{3};
+    const std::vector<RustOperandV8> args{one_arg};
+    const std::vector<RustStepV8> bad_slice_step{{26, 1, 1}};
+    const auto bad_input = MakeProgram(slots, bad_slice_step, args, {}, 1, 3);
+    if (skyrim_compile_program_v8(8, &bad_input, &sentinel) != -1 || sentinel.len != 999) {
+        return false;
+    }
 
-static bool CheckStringBounds() {
-    RustProgramV2 input{};
-    RustOutputV2 output{};
-    RustTextV4 text{};
-    output.bytes[0] = 123;
-    input.step_count = 1;
-    auto &step = input.steps[0];
-    step.opcode = 26;
-    step.count = 1;
-    step.args[0] = {2, 0};
-    const auto compile = [&]() {
-        return skyrim_compile_program_v4(4, &input, &output, 0, 2, &text);
-    };
-    if (skyrim_compile_program_v4(3, &input, &output, 0, 2, &text) != -2 ||
-        skyrim_compile_program_v4(4, &input, &output, 0, 2, nullptr) != -2 ||
-        skyrim_compile_program_v3(3, &input, &output, 0, 2) != -1 || compile() != -1) {
+    // Invalid parameter count, result mismatch, bad text offsets.
+    const std::vector<std::uint8_t> float_slots{4};
+    const std::vector<RustStepV8> ret_local{{26, 0, 1}};
+    const std::vector<RustOperandV8> local0{{6, 0}};
+    const auto bad_param = MakeProgram(float_slots, ret_local, local0, {}, 2, 4);
+    const auto bad_ret = MakeProgram(float_slots, ret_local, local0, {}, 1, 3);
+    if (skyrim_compile_program_v8(8, &bad_param, &sentinel) != -1 ||
+        skyrim_compile_program_v8(8, &bad_ret, &sentinel) != -1) {
         return false;
     }
-    text.length = sizeof(text.bytes) + 1;
-    if (compile() != -1) {
-        return false;
-    }
-    text.length = 1;
-    text.bytes[0] = 'x';
-    if (compile() != -1) {
-        return false;
-    }
-    text.length = 2;
+
+    // String text offset boundary checks.
+    const std::vector<std::uint8_t> text{'x', 0};
+    const std::vector<RustStepV8> ret_str{{26, 0, 1}};
     for (const auto offset : {-1, 1, 2}) {
-        step.args[0].value = offset;
-        if (compile() != -1) {
+        const std::vector<RustOperandV8> str_arg{{2, offset}};
+        const auto prog = MakeProgram({}, ret_str, str_arg, text, 0, 2);
+        if (skyrim_compile_program_v8(8, &prog, &sentinel) != -1) {
             return false;
         }
     }
-    step.args[0].value = 0;
-    return output.bytes[0] == 123 && compile() > 0;
+    const std::vector<RustOperandV8> good_str{{2, 0}};
+    const auto good_prog = MakeProgram({}, ret_str, good_str, text, 0, 2);
+    ScopedCompileBuffer out;
+    return skyrim_compile_program_v8(8, &good_prog, &out.buf) == 0 && out.buf.len > 0 &&
+           sentinel.len == 999;
 }
 
-static bool CheckArrayBounds() {
-    RustProgramV5 input{};
-    RustOutputV2 output{};
-    RustTextV4 text{};
-    output.bytes[0] = 123;
-    input.slot_count = 1;
-    input.types[0] = 13;
-    input.step_count = 1;
-    input.steps[0].opcode = 26;
-    input.steps[0].count = 5;
-    input.steps[0].args[0] = {6, 0};
-    const auto compile = [&]() {
-        return skyrim_compile_program_v5(5, &input, &output, 1, 13, &text);
+bool CheckCallPolicyAndSyncFlags() {
+    const std::vector<std::uint8_t> text{'X', 0};
+    const std::vector<RustStepV8> steps{
+        {25, 0, 3},
+        {26, 3, 1},
     };
-    if (skyrim_compile_program_v5(4, &input, &output, 1, 13, &text) != -2 ||
-        skyrim_compile_program_v5(5, &input, &output, 1, 13, nullptr) != -2 || compile() != -1) {
+    const std::vector<RustOperandV8> args{
+        {2, 0},
+        {2, 0},
+        {0, 0},
+        {3, 42},
+    };
+
+    RustCompileBuffer sentinel{};
+    sentinel.len = 77;
+    std::vector<std::uint8_t> bad_flags{2, 0};
+    auto prog = MakeProgram({}, steps, args, text, 0, 3, 1, &bad_flags);
+    if (skyrim_compile_program_v8(8, &prog, &sentinel) != -1) {
+        return false;
+    }
+    bad_flags = {1, 1};
+    prog = MakeProgram({}, steps, args, text, 0, 3, 1, &bad_flags);
+    if (skyrim_compile_program_v8(8, &prog, &sentinel) != -1 || sentinel.len != 77) {
         return false;
     }
 
-    input.steps[0].count = 1;
-    input.types[0] = 11;
-    if (compile() != -1) {
-        return false;
-    }
-    input.types[0] = 13;
-    return output.bytes[0] == 123 && compile() > 0;
-}
-
-static bool CheckCallBounds() {
-    RustProgramV6 input{};
-    RustOutputV2 output{};
-    RustTextV4 text{};
-    output.bytes[0] = 123;
-    input.step_count = 2;
-    input.steps[0].opcode = 25;
-    input.steps[0].count = 36;
-    input.steps[1].opcode = 26;
-    input.steps[1].count = 1;
-    input.steps[1].args[0] = {3, 42};
-    const auto compile = [&](std::uint8_t mode) {
-        return skyrim_compile_program_v6(6, &input, &output, 0, 3, &text, mode);
-    };
-    if (compile(2) != -2 || compile(0) != -1 || compile(1) != -1) {
-        return false;
-    }
-    input.steps[0].count = 3;
-    input.steps[0].args[0] = {2, 0};
-    input.steps[0].args[1] = {2, 0};
-    text.length = 2;
-    text.bytes[0] = 'X';
-    RustCallPolicyV7 policy{};
-    const auto mixed = [&]() {
-        return skyrim_compile_resumable_v7(7, &input, &output, 0, 3, &text, &policy);
-    };
-    if (skyrim_compile_resumable_v7(6, &input, &output, 0, 3, &text, &policy) != -2 ||
-        skyrim_compile_resumable_v7(7, &input, &output, 0, 3, &text, nullptr) != -2) {
-        return false;
-    }
-    policy.synchronous[0] = 2;
-    if (mixed() != -1) {
-        return false;
-    }
-    policy.synchronous[0] = 1;
-    for (const auto index : {1, 2, 255}) {
-        policy.synchronous[index] = 1;
-        if (mixed() != -1) {
-            return false;
-        }
-        policy.synchronous[index] = 0;
-    }
-    return output.bytes[0] == 123 && mixed() > 0 && compile(0) > 0 && compile(1) > 0;
+    const std::vector<std::uint8_t> good_flags{1, 0};
+    const auto sync_prog = MakeProgram({}, steps, args, text, 0, 3, 0);
+    const auto suspend_prog = MakeProgram({}, steps, args, text, 0, 3, 1);
+    const auto mixed_prog = MakeProgram({}, steps, args, text, 0, 3, 1, &good_flags);
+    ScopedCompileBuffer out_sync;
+    ScopedCompileBuffer out_suspend;
+    ScopedCompileBuffer out_mixed;
+    return skyrim_compile_program_v8(8, &sync_prog, &out_sync.buf) == 0 &&
+           skyrim_compile_program_v8(8, &suspend_prog, &out_suspend.buf) == 0 &&
+           skyrim_compile_program_v8(8, &mixed_prog, &out_mixed.buf) == 0 && out_sync.buf.len > 0 &&
+           out_suspend.buf.len > 0 && out_mixed.buf.len > 0;
 }
 
 bool CheckScalarMembers() {
-    auto input = std::make_unique<RustProgramV6>();
-    auto output = std::make_unique<RustOutputV2>();
-    auto text = std::make_unique<RustTextV4>();
-
-    // Reject member indices < 2 and type mismatches.
-    input->slot_count = 1;
-    input->types[0] = 3;
-    input->step_count = 2;
-    input->steps[0] = {13, 2, {{33, 1}, {6, 0}}};
-    input->steps[1] = {26, 1, {{33, 1}}};
-    if (skyrim_compile_program_v6(6, input.get(), output.get(), 1, 3, text.get(), 0) != -1) {
-        return false;
+    // Reject member index 1 for Int and negative indices.
+    const std::vector<std::uint8_t> int_slots{3};
+    const std::vector<RustStepV8> steps{{13, 0, 2}, {26, 2, 1}};
+    {
+        const std::vector<RustOperandV8> bad_idx1{{33, 1}, {6, 0}, {33, 1}};
+        const auto prog = MakeProgram(int_slots, steps, bad_idx1, {}, 1, 3);
+        RustCompileBuffer out{};
+        if (skyrim_compile_program_v8(8, &prog, &out) != -1) {
+            return false;
+        }
+    }
+    {
+        const std::vector<RustOperandV8> bad_neg{{33, -1}, {6, 0}, {33, 2}};
+        const auto prog = MakeProgram(int_slots, steps, bad_neg, {}, 1, 3);
+        RustCompileBuffer out{};
+        if (skyrim_compile_program_v8(8, &prog, &out) != -1) {
+            return false;
+        }
     }
 
-    input->steps[0] = {13, 2, {{33, -1}, {6, 0}}};
-    input->steps[1] = {26, 1, {{33, 2}}};
-    if (skyrim_compile_program_v6(6, input.get(), output.get(), 1, 3, text.get(), 0) != -1) {
-        return false;
-    }
-
-    // Int member write + read through PreparedGuest verifies guest_call.cpp arg order.
-    input->steps[0] = {13, 2, {{33, 2}, {6, 0}}};
-    input->steps[1] = {26, 1, {{33, 2}}};
-    const auto int_len =
-        skyrim_compile_program_v6(6, input.get(), output.get(), 1, 3, text.get(), 0);
-    if (int_len <= 0) {
+    // Int member write + read through PreparedGuest verifies arg order.
+    const std::vector<RustOperandV8> int_args{{33, 2}, {6, 0}, {33, 2}};
+    const auto int_prog = MakeProgram(int_slots, steps, int_args, {}, 1, 3);
+    ScopedCompileBuffer int_buf;
+    if (skyrim_compile_program_v8(8, &int_prog, &int_buf.buf) != 0) {
         return false;
     }
 
@@ -284,8 +314,7 @@ bool CheckScalarMembers() {
         return true;
     };
 
-    const skyrim_wasm::runtime::PreparedGuest int_guest(
-        std::span<const std::uint8_t>(output->bytes, static_cast<std::size_t>(int_len)));
+    const skyrim_wasm::runtime::PreparedGuest int_guest(int_buf.bytes());
     const skyrim_wasm::runtime::PreparedGuest::ScalarValue int_arg{
         skyrim_wasm::runtime::PreparedGuest::ScalarKind::Int, 42};
     const auto int_result = int_guest.invokeScalarTimed(
@@ -295,17 +324,15 @@ bool CheckScalarMembers() {
     }
 
     // Float member write + read verifies (f32, i32) Wasm import signature.
-    input->types[0] = 4;
-    input->steps[0] = {13, 2, {{34, 3}, {6, 0}}};
-    input->steps[1] = {26, 1, {{34, 3}}};
-    const auto float_len =
-        skyrim_compile_program_v6(6, input.get(), output.get(), 1, 4, text.get(), 0);
-    if (float_len <= 0) {
+    const std::vector<std::uint8_t> float_slots{4};
+    const std::vector<RustOperandV8> float_args{{34, 3}, {6, 0}, {34, 3}};
+    const auto float_prog = MakeProgram(float_slots, steps, float_args, {}, 1, 4);
+    ScopedCompileBuffer float_buf;
+    if (skyrim_compile_program_v8(8, &float_prog, &float_buf.buf) != 0) {
         return false;
     }
 
-    const skyrim_wasm::runtime::PreparedGuest float_guest(
-        std::span<const std::uint8_t>(output->bytes, static_cast<std::size_t>(float_len)));
+    const skyrim_wasm::runtime::PreparedGuest float_guest(float_buf.bytes());
     const float expected_float = 3.5f;
     std::uint32_t expected_bits = 0;
     std::memcpy(&expected_bits, &expected_float, sizeof(expected_bits));
@@ -319,93 +346,127 @@ bool CheckScalarMembers() {
            float_result.value.raw_bits == expected_bits;
 }
 
-static bool CheckNoneSlotAndVoidReturn() {
-    auto input = std::make_unique<RustProgramV6>();
-    auto output = std::make_unique<RustOutputV2>();
-    auto text = std::make_unique<RustTextV4>();
+bool CheckNoneSlotAndVoidReturn() {
+    const std::vector<std::uint8_t> slots{0};
+    const std::vector<std::uint8_t> text{'U', 't', 'i', 'l', 'i', 't', 'y',
+                                         0,   'W', 'a', 'i', 't', 0};
+    const std::vector<RustStepV8> steps{{25, 0, 4}, {26, 4, 1}};
+    const std::vector<RustOperandV8> args{
+        {2, 0}, {2, 8}, {6, 0}, {4, 0x3dcccccd}, {0, 0},
+    };
+    const std::vector<std::uint8_t> flags{0, 0};
 
-    // ::nonevar local (slot 0, type 0) used as call destination in a void function (result_type 0).
-    input->slot_count = 1;
-    input->types[0] = 0;
-    input->step_count = 2;
-    const char cls[] = "Utility";
-    const char fn[] = "Wait";
-    std::memcpy(text->bytes, cls, sizeof(cls));
-    std::memcpy(text->bytes + sizeof(cls), fn, sizeof(fn));
-    text->length = static_cast<std::uint32_t>(sizeof(cls) + sizeof(fn));
-
-    input->steps[0].opcode = 25;
-    input->steps[0].count = 4;
-    input->steps[0].args[0] = {2, 0};
-    input->steps[0].args[1] = {2, static_cast<std::int32_t>(sizeof(cls))};
-    input->steps[0].args[2] = {6, 0};
-    input->steps[0].args[3] = {4, 0x3dcccccd}; // 0.1f
-
-    input->steps[1].opcode = 26;
-    input->steps[1].count = 1;
-    input->steps[1].args[0] = {0, 0};
-
-    RustCallPolicyV7 policy{};
-    const auto len =
-        skyrim_compile_resumable_v7(7, input.get(), output.get(), 0, 0, text.get(), &policy);
-    if (len <= 0) {
+    const auto good = MakeProgram(slots, steps, args, text, 0, 0, 1, &flags);
+    ScopedCompileBuffer out;
+    if (skyrim_compile_program_v8(8, &good, &out.buf) != 0 || out.buf.len == 0) {
         return false;
     }
 
     // Parameter slot with type 0 must still be rejected.
-    if (skyrim_compile_resumable_v7(7, input.get(), output.get(), 1, 0, text.get(), &policy) !=
-        -1) {
-        return false;
+    const auto bad = MakeProgram(slots, steps, args, text, 1, 0, 1, &flags);
+    RustCompileBuffer rejected{};
+    return skyrim_compile_program_v8(8, &bad, &rejected) == -1;
+}
+
+bool CheckNullAndReservedMembers() {
+    const std::vector<RustStepV8> ret_step{{26, 0, 1}};
+
+    // Tag 19 (Null) with value 0 is accepted for Object return; non-zero value is rejected.
+    {
+        const std::vector<RustOperandV8> bad_null{{19, 1}};
+        const auto prog = MakeProgram({}, ret_step, bad_null, {}, 0, 1);
+        RustCompileBuffer out{};
+        if (skyrim_compile_program_v8(8, &prog, &out) != -1) {
+            return false;
+        }
+    }
+    {
+        const std::vector<RustOperandV8> good_null{{19, 0}};
+        const auto prog = MakeProgram({}, ret_step, good_null, {}, 0, 1);
+        ScopedCompileBuffer out;
+        if (skyrim_compile_program_v8(8, &prog, &out.buf) != 0) {
+            return false;
+        }
+    }
+
+    const std::vector<RustStepV8> two_steps{{13, 0, 2}, {26, 2, 1}};
+
+    // mem(0) (self) is readable as Object, but writing to mem(0) is rejected.
+    {
+        const std::vector<std::uint8_t> obj_slots{1};
+        const std::vector<RustOperandV8> bad_write{{31, 0}, {6, 0}, {6, 0}};
+        const auto bad = MakeProgram(obj_slots, two_steps, bad_write, {}, 1, 1);
+        RustCompileBuffer rejected{};
+        if (skyrim_compile_program_v8(8, &bad, &rejected) != -1) {
+            return false;
+        }
+
+        const std::vector<RustOperandV8> good_read{{6, 0}, {31, 0}, {6, 0}};
+        const auto good = MakeProgram(obj_slots, two_steps, good_read, {}, 0, 1);
+        ScopedCompileBuffer out;
+        if (skyrim_compile_program_v8(8, &good, &out.buf) != 0) {
+            return false;
+        }
+    }
+
+    // mem(1) (::State) accepts String read/write and rejects Int type at index 1.
+    {
+        const std::vector<std::uint8_t> str_slots{2};
+        const std::vector<RustOperandV8> good_state{{32, 1}, {6, 0}, {32, 1}};
+        const auto good = MakeProgram(str_slots, two_steps, good_state, {}, 1, 2);
+        ScopedCompileBuffer out;
+        if (skyrim_compile_program_v8(8, &good, &out.buf) != 0) {
+            return false;
+        }
+
+        const std::vector<std::uint8_t> int_slots{3};
+        const std::vector<RustOperandV8> bad_state{{33, 1}, {6, 0}, {33, 1}};
+        const auto bad = MakeProgram(int_slots, two_steps, bad_state, {}, 1, 3);
+        RustCompileBuffer rejected{};
+        if (skyrim_compile_program_v8(8, &bad, &rejected) != -1) {
+            return false;
+        }
     }
 
     return true;
 }
 
-static bool CheckNullAndReservedMembers() {
-    auto input = std::make_unique<RustProgramV6>();
-    auto output = std::make_unique<RustOutputV2>();
-    auto text = std::make_unique<RustTextV4>();
+bool CheckLargeProgramsExceedLegacyCaps() {
+    // Exceeds all legacy V6 caps simultaneously: 400 slots (>256), 5000 instructions (>256),
+    // >32 KiB compiled Wasm output.
+    const std::vector<std::uint8_t> slots(400, 3);
+    std::vector<RustStepV8> steps;
+    std::vector<RustOperandV8> args;
+    steps.reserve(5001);
+    args.reserve(15001);
+    for (std::uint32_t i = 0; i < 5000; ++i) {
+        const auto offset = static_cast<std::uint32_t>(args.size());
+        args.push_back({6, 399});
+        args.push_back({6, 399});
+        args.push_back({3, 1});
+        steps.push_back({1, offset, 3});
+    }
+    const auto ret_offset = static_cast<std::uint32_t>(args.size());
+    args.push_back({6, 399});
+    steps.push_back({26, ret_offset, 1});
 
-    // Tag 19 (Null) with value 0 is accepted for Object return; non-zero value is rejected.
-    input->slot_count = 0;
-    input->step_count = 1;
-    input->steps[0] = {26, 1, {{19, 1}}};
-    if (skyrim_compile_program_v6(6, input.get(), output.get(), 0, 1, text.get(), 0) != -1) {
-        return false;
-    }
-    input->steps[0] = {26, 1, {{19, 0}}};
-    if (skyrim_compile_program_v6(6, input.get(), output.get(), 0, 1, text.get(), 0) <= 0) {
-        return false;
-    }
-
-    // mem(0) (self) is readable as Object, but writing to mem(0) is rejected.
-    input->slot_count = 1;
-    input->types[0] = 1;
-    input->step_count = 2;
-    input->steps[0] = {13, 2, {{31, 0}, {6, 0}}};
-    input->steps[1] = {26, 1, {{6, 0}}};
-    if (skyrim_compile_program_v6(6, input.get(), output.get(), 1, 1, text.get(), 0) != -1) {
-        return false;
-    }
-    input->steps[0] = {13, 2, {{6, 0}, {31, 0}}};
-    if (skyrim_compile_program_v6(6, input.get(), output.get(), 0, 1, text.get(), 0) <= 0) {
+    const auto prog = MakeProgram(slots, steps, args, {}, 1, 3, 0);
+    ScopedCompileBuffer out;
+    if (skyrim_compile_program_v8(8, &prog, &out.buf) != 0 || out.buf.len <= 32768) {
         return false;
     }
 
-    // mem(1) (::State) accepts String read/write and rejects Int type at index 1.
-    input->types[0] = 2;
-    input->steps[0] = {13, 2, {{32, 1}, {6, 0}}};
-    input->steps[1] = {26, 1, {{32, 1}}};
-    if (skyrim_compile_program_v6(6, input.get(), output.get(), 1, 2, text.get(), 0) <= 0) {
-        return false;
-    }
-    input->types[0] = 3;
-    input->steps[0] = {13, 2, {{33, 1}, {6, 0}}};
-    input->steps[1] = {26, 1, {{33, 1}}};
-    return skyrim_compile_program_v6(6, input.get(), output.get(), 1, 3, text.get(), 0) == -1;
+    const skyrim_wasm::runtime::PreparedGuest guest(out.bytes());
+    return guest.invoke(0) == 5000;
 }
 
+} // namespace
+
 int main() {
+    if (!CheckLargeProgramsExceedLegacyCaps()) {
+        return 11;
+    }
+
     if (!CheckNullAndReservedMembers()) {
         return 10;
     }
@@ -418,23 +479,11 @@ int main() {
         return 8;
     }
 
-    if (!CheckCallBounds()) {
+    if (!CheckCallPolicyAndSyncFlags()) {
         return 7;
     }
 
-    if (!CheckArrayBounds()) {
-        return 6;
-    }
-
-    if (!CheckStringBounds()) {
-        return 5;
-    }
-
-    if (!CheckTypedSignature()) {
-        return 4;
-    }
-
-    if (!CheckProgramBounds()) {
+    if (!CheckAbiAndBounds()) {
         return 3;
     }
 

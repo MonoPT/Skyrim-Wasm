@@ -886,7 +886,7 @@ bool IsNativeCallEligible(void *user_data, const skyrim_wasm::runtime::NativeCal
 
 TranslatedEntry GetOrTranslateEntry(const skyrim_wasm::ScriptFunctionView *self) {
     if (self->desc_entries == nullptr || self->total_entries < self->parameter_count ||
-        self->total_entries > 256) {
+        self->total_entries > 2048) {
         return {};
     }
 

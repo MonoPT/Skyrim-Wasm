@@ -1,6 +1,6 @@
 # Rust opcode parity, unbounded compiler FFI, and runtime performance
 
-**Status:** Proposed (Phase 1 authorized and in progress)  
+**Status:** Active (Phases 1 and 2 implemented and offline-verified; Phases 3 and 4 pending)  
 **Date:** 2026-12-30  
 **Branch:** `rust-port`  
 **Upstream reference:** Pinned OpenPapyrus 1.1.4 (`vendor/openpapyrus/`, based on `e191d51e2ed6d2160a7fa8cb6ce4c4cc09e1e953`) and `CommonLibSSE-OpenPapyrus` (`42b03c38a139de71b7a38f562cc416422e62ebe7`).
@@ -16,7 +16,7 @@ All 36 Papyrus opcode IDs (`0..=35`) are wired in Rust, and Batch 2.5 verified s
 3. **Per-call Wasmtime instantiation overhead** (`22.3 µs` store/linker setup vs `3.6 µs` execution in Run 2 G09 measurements).
 4. **Standalone test/doc consolidation and later roadmap items** (`lab.py` Rust integration, `SR06` guest SDK, `SR05` Mudcrab, `G11` multi-runtime).
 
-## 2. Phase 1 · Rust opcode and operand parity (in progress)
+## 2. Phase 1 · Rust opcode and operand parity (implemented)
 
 Every semantic rule below is verified against `vendor/openpapyrus/src/engine/BSScript/Internal/CodeTasklet.cpp`, `Util.cpp`, and `CommonLibSSE-OpenPapyrus/src/RE/V/Variable.cpp`:
 
@@ -73,13 +73,13 @@ Distinct from `Operand::Discard` (discarded call destination / void `RETURN`), `
   - `arr1 == arr2`: OpenPapyrus (`CodeTasklet.cpp:54-84`) performs element-wise equality (and treats a null array as equal to an empty array). Add a `host_array_eq(h0, h1) -> i32` callback for exact parity rather than misleading pointer equality.
 - **Self `PROPSET` and member call destinations:** Allow member/array/object/`None` values in self `PROPSET` (using `RustValue` instead of `RustScalarOperand`) and check `native_filter` for `GlobalVariable.value`.
 
-## 3. Phase 2 · Unbounded slice-based compiler FFI
+## 3. Phase 2 · Unbounded slice-based compiler FFI (implemented)
 
-Replace the fixed-size `RustProgramV6` (74 KiB), `RustTextV4` (16 KiB), and `RustOutputV2` (32 KiB) structs with a slice-based C ABI (`ptr + len` inputs and `HostBuffer` output):
+Replaced the fixed-size `RustProgramV2..V6`, `RustTextV4`, `RustOutputV2`, and `RustCallPolicyV7` structs with the slice-based V8 C ABI (`RustProgramV8`, `RustStepV8`, `RustOperandV8`, `RustCompileBuffer`, `skyrim_compile_program_v8`, `skyrim_compile_buffer_free_v8`):
 
-- Removes `MAX_INSTRUCTIONS = 256`, `MAX_SLOTS = 256`, `TEXT_LIMIT = 16 KiB`, and the `32 KiB` output cap so large MCM and quest framework scripts compile without skipping.
-- Eliminates 122 KiB of per-compile heap allocations in `pex_translator.cpp`.
-- Keeps hard safety bounds (e.g., 65,536 instructions, 1 MiB text/output) so malformed inputs cannot exhaust memory.
+- Raised hard limits from `256` instructions / `256` slots / `16 KiB` text / `32 KiB` output to `16,384` instructions, `2,048` slots, `28 KiB` static text (validated jointly with the dynamic resumable frame offset below the 32 KiB string heap), and `1 MiB` Wasm output.
+- Added 2-level chunked Wasm `br_table` dispatch (`128` instructions per chunk) for functions over `256` instructions so control-frame nesting stays at most `258` blocks.
+- Eliminated the 122 KiB of fixed per-compile heap allocations in `pex_translator.cpp` and raised the `skse_entry.cpp` entry-count guard to `2,048`.
 
 ## 4. Phase 3 · Wasmtime `InstancePre` and standalone benchmarks
 

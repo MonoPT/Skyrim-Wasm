@@ -1048,3 +1048,176 @@ fn null_operand_reserved_members_and_array_equality() {
     assert!(obj_log.find_ok);
     assert_eq!(out.value.raw_bits, 1);
 }
+
+#[test]
+fn large_chunked_programs_execute_scalar_and_resumable() {
+    // 1. 420-instruction scalar loop spanning multiple 128-instruction chunks:
+    //    loops `n` times across chunk boundaries, accumulating +300 per iteration.
+    let mut scalar_steps = Vec::with_capacity(306);
+    // ip 0: CMP_LT cond(2), i(1), n(0)
+    scalar_steps.push(Step {
+        opcode: 16,
+        args: vec![Operand::Local(2), Operand::Local(1), Operand::Local(0)],
+    });
+    // ip 1: JMPF cond(2) -> exit (ip 304)
+    scalar_steps.push(Step {
+        opcode: 22,
+        args: vec![Operand::Local(2), Operand::Int(304)],
+    });
+    // ip 2..302: 300 x (acc(3) = acc(3) + 1) across chunks 0, 1, and 2
+    for _ in 0..300 {
+        scalar_steps.push(Step {
+            opcode: 1,
+            args: vec![Operand::Local(3), Operand::Local(3), Operand::Int(1)],
+        });
+    }
+    // ip 302: i(1) = i(1) + 1
+    scalar_steps.push(Step {
+        opcode: 1,
+        args: vec![Operand::Local(1), Operand::Local(1), Operand::Int(1)],
+    });
+    // ip 303: JMP 0 (cross-chunk backward branch from chunk 2 to chunk 0)
+    scalar_steps.push(Step {
+        opcode: 20,
+        args: vec![Operand::Int(0)],
+    });
+    // ip 304: RETURN acc(3)
+    scalar_steps.push(Step {
+        opcode: 26,
+        args: vec![Operand::Local(3)],
+    });
+    let scalar_program = Program::typed(
+        vec![SlotType::Int, SlotType::Int, SlotType::Bool, SlotType::Int],
+        1,
+        SlotType::Int,
+        scalar_steps,
+    )
+    .unwrap();
+    let scalar_wasm = papyrus_wasm::compile_program(&scalar_program);
+    let scalar_host = PreparedHost::new(&scalar_wasm).unwrap();
+    assert_eq!(scalar_host.invoke(0).unwrap(), 0);
+    assert_eq!(scalar_host.invoke(5).unwrap(), 1500);
+
+    // 2. 500-slot, 350-instruction resumable function exercising dynamic data_base (> 2560),
+    //    2-level dispatch, string literals, and high local preservation across suspension.
+    let mut literals = Literals::default();
+    let class = literals.append(b"Helper").unwrap();
+    let method = literals.append(b"Step").unwrap();
+    let mut res_steps = Vec::with_capacity(352);
+    for _ in 0..175 {
+        res_steps.push(Step {
+            opcode: 1,
+            args: vec![Operand::Local(499), Operand::Local(499), Operand::Int(1)],
+        });
+    }
+    res_steps.push(Step {
+        opcode: 25,
+        args: vec![class, method, Operand::Local(498), Operand::Local(499)],
+    });
+    for _ in 0..174 {
+        res_steps.push(Step {
+            opcode: 1,
+            args: vec![Operand::Local(498), Operand::Local(498), Operand::Int(1)],
+        });
+    }
+    res_steps.push(Step {
+        opcode: 1,
+        args: vec![
+            Operand::Local(498),
+            Operand::Local(498),
+            Operand::Local(499),
+        ],
+    });
+    res_steps.push(Step {
+        opcode: 26,
+        args: vec![Operand::Local(498)],
+    });
+    let res_program = Program::with_literals(
+        vec![SlotType::Int; 500],
+        1,
+        SlotType::Int,
+        res_steps,
+        literals,
+    )
+    .unwrap();
+    let res_wasm = papyrus_wasm::compile_resumable(&res_program);
+    let res_host = PreparedHost::new(&res_wasm).unwrap();
+
+    #[derive(Default)]
+    struct BigSuspend {
+        saw_call: bool,
+        dst_local: i32,
+        arg0: u32,
+    }
+    unsafe extern "C" fn suspend_cb(
+        ud: *mut c_void,
+        is_static: bool,
+        _rk: i32,
+        _obj: u32,
+        cls_ptr: *const c_char,
+        cls_len: usize,
+        fn_ptr: *const c_char,
+        fn_len: usize,
+        args_ptr: *const wasm_runtime::host::RawNativeArg,
+        args_len: usize,
+        _ret_kind: u32,
+        dst_local: i32,
+    ) -> bool {
+        let log = unsafe { &mut *(ud.cast::<BigSuspend>()) };
+        let cls = unsafe { std::slice::from_raw_parts(cls_ptr.cast::<u8>(), cls_len) };
+        let func = unsafe { std::slice::from_raw_parts(fn_ptr.cast::<u8>(), fn_len) };
+        let args = unsafe { std::slice::from_raw_parts(args_ptr, args_len) };
+        if !is_static || cls != b"Helper" || func != b"Step" || args.len() != 1 {
+            return false;
+        }
+        log.saw_call = true;
+        log.dst_local = dst_local;
+        log.arg0 = args[0].raw_bits;
+        true
+    }
+    let mut big = BigSuspend::default();
+    let callbacks = RawHostCallbacks {
+        user_data: (&mut big as *mut BigSuspend).cast::<c_void>(),
+        suspend_call: Some(suspend_cb),
+        ..Default::default()
+    };
+    let mut snapshot = Vec::new();
+    let (s0, _) = res_host
+        .invoke_resumable_step(
+            &mut snapshot,
+            1028,
+            &[HostScalar {
+                kind: ScalarKind::Int,
+                raw_bits: 0,
+                str_value: Vec::new(),
+            }],
+            -1,
+            None,
+            ScalarKind::Int,
+            Some(&callbacks),
+        )
+        .unwrap();
+    assert_eq!(s0, 1);
+    assert!(big.saw_call);
+    assert_eq!(big.dst_local, 498);
+    assert_eq!(big.arg0, 175);
+
+    let (s1, ret) = res_host
+        .invoke_resumable_step(
+            &mut snapshot,
+            1028,
+            &[],
+            big.dst_local,
+            Some(&HostScalar {
+                kind: ScalarKind::Int,
+                raw_bits: 1000,
+                str_value: Vec::new(),
+            }),
+            ScalarKind::Int,
+            Some(&callbacks),
+        )
+        .unwrap();
+    assert_eq!(s1, 0);
+    // 1000 (resume value) + 174 (post-suspend adds) + 175 (preserved slot 499) = 1349.
+    assert_eq!(ret.raw_bits, 1349);
+}
