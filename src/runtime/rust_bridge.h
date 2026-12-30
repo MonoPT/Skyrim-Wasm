@@ -104,3 +104,28 @@ extern "C" std::int32_t skyrim_compile_program_v5(std::uint32_t version, const R
                                                   RustOutputV2 *output,
                                                   std::uint32_t parameter_count,
                                                   std::uint8_t result_type, const RustTextV4 *text);
+
+// V6 fits three fixed operands and up to 32 call arguments. Tag zero is
+// the discarded destination. Mode 0 runs calls synchronously, mode 1
+// suspends on each static or parent call. Buffers are borrowed as in V4.
+struct RustStepV6 {
+    std::uint32_t opcode;
+    std::uint32_t count;
+    RustOperandV2 args[35];
+};
+
+struct RustProgramV6 {
+    std::uint32_t slot_count;
+    std::uint32_t step_count;
+    std::uint8_t types[256];
+    RustStepV6 steps[256];
+};
+
+static_assert(sizeof(RustStepV6) == 288);
+static_assert(sizeof(RustProgramV6) == 73992);
+
+extern "C" std::int32_t skyrim_compile_program_v6(std::uint32_t version, const RustProgramV6 *input,
+                                                  RustOutputV2 *output,
+                                                  std::uint32_t parameter_count,
+                                                  std::uint8_t result_type, const RustTextV4 *text,
+                                                  std::uint8_t mode);

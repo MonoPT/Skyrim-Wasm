@@ -32,6 +32,9 @@ pub struct Output {
 const _: () = assert!(size_of::<RawStep<3>>() == 32);
 const _: () = assert!(size_of::<RawProgram>() == 8456);
 
+const CALL_WIDTH: usize = 35;
+const _: () = assert!(size_of::<RawStep<CALL_WIDTH>>() == 288);
+const _: () = assert!(size_of::<RawProgram<CALL_WIDTH>>() == 73992);
 const _: () = assert!(size_of::<RawStep<4>>() == 40);
 const _: () = assert!(size_of::<RawProgram<4>>() == 10504);
 
@@ -72,15 +75,19 @@ fn decode<const N: usize>(
             return None;
         }
 
-        slots.push(slot_type(kind, text.is_some(), N == 4)?);
+        slots.push(slot_type(kind, text.is_some(), N >= 4)?);
     }
 
     let mut steps = Vec::new();
     for raw in input.steps.get(..input.step_count as usize)? {
         let opcode = u8::try_from(raw.opcode).ok()?;
+        if matches!(opcode, 24 | 25) && N != CALL_WIDTH {
+            return None;
+        }
         let mut args = Vec::new();
         for arg in raw.args.get(..raw.count as usize)? {
             args.push(match (arg.kind, arg.value) {
+                (0, 0) if N == CALL_WIDTH => Operand::Discard,
                 (2, offset) => {
                     let start = usize::try_from(offset).ok()?;
                     if start != 0 && *bytes.get(start - 1)? != 0 {
@@ -115,7 +122,7 @@ fn decode<const N: usize>(
         Some((count, result)) => Program::with_literals(
             slots,
             count as usize,
-            slot_type(result, text.is_some(), N == 4)?,
+            slot_type(result, text.is_some(), N >= 4)?,
             steps,
             literals,
         ),
@@ -137,7 +144,7 @@ pub unsafe extern "C" fn skyrim_compile_program_v2(
     }
 
     // SAFETY: the caller provides the buffers described above.
-    unsafe { compile_into(input, output, None, None) }
+    unsafe { compile_into(input, output, None, None, false) }
 }
 
 /// # Safety
@@ -156,7 +163,15 @@ pub unsafe extern "C" fn skyrim_compile_program_v3(
     }
 
     // SAFETY: the caller provides the buffers described above.
-    unsafe { compile_into(input, output, Some((parameter_count, result_type)), None) }
+    unsafe {
+        compile_into(
+            input,
+            output,
+            Some((parameter_count, result_type)),
+            None,
+            false,
+        )
+    }
 }
 
 /// # Safety
@@ -181,6 +196,7 @@ pub unsafe extern "C" fn skyrim_compile_program_v4(
             output,
             Some((parameter_count, result_type)),
             Some(&*text),
+            false,
         )
     }
 }
@@ -207,6 +223,35 @@ pub unsafe extern "C" fn skyrim_compile_program_v5(
             output,
             Some((parameter_count, result_type)),
             Some(&*text),
+            false,
+        )
+    }
+}
+
+/// # Safety
+/// Caller provides a V6 program and disjoint V4 text and V2 output
+/// buffers, aligned and initialized for this call. No pointer is retained.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn skyrim_compile_program_v6(
+    version: u32,
+    input: *const RawProgram<CALL_WIDTH>,
+    output: *mut Output,
+    parameter_count: u32,
+    result_type: u8,
+    text: *const RawText,
+    mode: u8,
+) -> i32 {
+    if version != 6 || text.is_null() || mode > 1 {
+        return -2;
+    }
+    // SAFETY: the caller provides the buffers described above.
+    unsafe {
+        compile_into(
+            input,
+            output,
+            Some((parameter_count, result_type)),
+            Some(&*text),
+            mode == 1,
         )
     }
 }
@@ -216,6 +261,7 @@ unsafe fn compile_into<const N: usize>(
     output: *mut Output,
     signature: Option<(u32, u8)>,
     text: Option<&RawText>,
+    resumable: bool,
 ) -> i32 {
     if input.is_null() || output.is_null() {
         return -2;
@@ -224,7 +270,13 @@ unsafe fn compile_into<const N: usize>(
     // SAFETY: the C++ owner supplies a fully initialized input for this call.
     let input = unsafe { &*input };
     let compiled = std::panic::catch_unwind(|| {
-        decode(input, signature, text).map(|program| papyrus_wasm::compile_program(&program))
+        decode(input, signature, text).map(|program| {
+            if resumable {
+                papyrus_wasm::compile_resumable(&program)
+            } else {
+                papyrus_wasm::compile_program(&program)
+            }
+        })
     });
 
     let module = match compiled {
@@ -236,7 +288,7 @@ unsafe fn compile_into<const N: usize>(
     // SAFETY: the caller holds exclusive access and the slice bounds the copy.
     let output = unsafe { &mut *output };
     let Some(destination) = output.bytes.get_mut(..module.len()) else {
-        return -3;
+        return if N == CALL_WIDTH { -1 } else { -3 };
     };
 
     destination.copy_from_slice(&module);

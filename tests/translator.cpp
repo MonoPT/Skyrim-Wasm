@@ -902,6 +902,41 @@ bool TestLatentLowering() {
     const PreparedGuest s2(plan->stage2_wasm);
     const std::int32_t acc = s1.invoke(16);
     const std::int32_t final_val = s2.invoke(acc);
+#ifdef SKYRIM_RUST_COMPILER
+    const auto rust = skyrim_wasm::runtime::TranslateRustResumable(
+        {bw.position(), 8, 2, 0, bw.data(), 1, types, kTypeInt});
+    if (!Check(rust.has_value(), "Rust Wait should translate")) {
+        return false;
+    }
+    PreparedGuest::HostCallbacks callbacks{};
+    callbacks.suspend_call = [](void *, bool is_static, std::int32_t, std::uint32_t,
+                                const char *cls, std::size_t cls_len, const char *name,
+                                std::size_t name_len,
+                                std::span<const PreparedGuest::NativeArg> args,
+                                PreparedGuest::ScalarKind kind, std::int32_t dst) -> bool {
+        return is_static && std::string_view(cls, cls_len) == "Utility" &&
+               std::string_view(name, name_len) == "Wait" && dst == -1 &&
+               kind == PreparedGuest::ScalarKind::None && args.size() == 1 &&
+               args[0].kind == PreparedGuest::NativeArg::Kind::Float &&
+               args[0].raw_bits == 0x40a00000;
+    };
+    const PreparedGuest guest(rust->wasm);
+    std::vector<std::uint8_t> snapshot;
+    const PreparedGuest::ScalarValue input{PreparedGuest::ScalarKind::Int, 16};
+    PreparedGuest::ScalarValue result{};
+    const auto paused =
+        guest.invokeResumableStep(snapshot, rust->state_ptr, {&input, 1}, -1, nullptr,
+                                  PreparedGuest::ScalarKind::Int, result, &callbacks);
+    if (!Check(paused == 1, "Rust Wait should suspend")) {
+        return false;
+    }
+    const auto done = guest.invokeResumableStep(snapshot, rust->state_ptr, {}, -1, nullptr,
+                                                PreparedGuest::ScalarKind::Int, result, &callbacks);
+    if (!Check(done == 0 && static_cast<std::int32_t>(result.raw_bits) == final_val,
+               "Rust Wait retained local mismatch")) {
+        return false;
+    }
+#endif
     return Check(acc == 48 && final_val == 55, "S6 stage1(16)==48 and stage2(48)==55");
 }
 
@@ -1643,6 +1678,45 @@ bool TestStrCatMemberArgsAndCallParent() {
         }
         return false;
     };
+
+#ifdef SKYRIM_RUST_COMPILER
+    {
+        BitWriter calls;
+        calls.write_opcode(25);
+        calls.write_bits(9, 2);
+        calls.write_string("Debug");
+        calls.write_string("Trace");
+        calls.write_none();
+        calls.write_string("probe");
+        calls.write_int(0);
+        calls.write_opcode(24);
+        calls.write_bits(9, 0);
+        calls.write_string("ParentPing");
+        calls.write_local(1, 0);
+        calls.write_opcode(26);
+        calls.write_local(1, 0);
+        const std::array<std::uint64_t, 1> slots{kTypeInt};
+        const PackedFunctionView view{calls.position(), 8, 1, 0, calls.data(), 0, slots};
+        const auto rust = skyrim_wasm::runtime::TranslateRustScalar(view);
+        const auto reference = TranslatePackedFunction(view);
+        if (!Check(rust && reference, "Static and parent calls should translate")) {
+            return false;
+        }
+        for (const auto *bytes : {&*rust, &*reference}) {
+            MockState observed{};
+            auto callbacks = cb;
+            callbacks.user_data = &observed;
+            const PreparedGuest guest(*bytes);
+            const auto result =
+                guest.invokeScalarTimed({}, PreparedGuest::ScalarKind::Int, &callbacks);
+            if (!Check(result.value.raw_bits == 7 && observed.saw_parent &&
+                           observed.traced_msg == "probe",
+                       "Static and parent callbacks mismatch")) {
+                return false;
+            }
+        }
+    }
+#endif
 
     BitWriter bw;
     // CAST loc(1) = (string)loc(0)
@@ -2439,36 +2513,57 @@ bool TestResumableSuspendAndResume() {
         return false;
     }
 
-    const PreparedGuest guest(plan->wasm);
-    std::vector<std::uint8_t> mem;
-    const PreparedGuest::ScalarValue init_arg{PreparedGuest::ScalarKind::Int, 2};
-    PreparedGuest::ScalarValue out_ret{};
+    const auto verify = [&](const skyrim_wasm::runtime::ResumablePlan &compiled) {
+        st = {};
+        const PreparedGuest guest(compiled.wasm);
+        std::vector<std::uint8_t> mem;
+        const PreparedGuest::ScalarValue init_arg{PreparedGuest::ScalarKind::Int, 2};
+        PreparedGuest::ScalarValue out_ret{};
 
-    // Step 0 -> suspends on Helper.Compute(0)
-    int32_t status = guest.invokeResumableStep(mem, plan->state_ptr, {&init_arg, 1}, -1, nullptr,
-                                               PreparedGuest::ScalarKind::Int, out_ret, &cb);
-    if (!Check(status == 1 && st.active && st.fn_name == "Compute" && st.arg0 == 0,
-               "Resumable step 0 should suspend on Compute(0)")) {
+        // Step 0 -> suspends on Helper.Compute(0)
+        int32_t status =
+            guest.invokeResumableStep(mem, compiled.state_ptr, {&init_arg, 1}, -1, nullptr,
+                                      PreparedGuest::ScalarKind::Int, out_ret, &cb);
+        if (!Check(status == 1 && st.dst_local == 4 && st.active && st.fn_name == "Compute" &&
+                       st.arg0 == 0,
+                   "Resumable step 0 should suspend on Compute(0)")) {
+            return false;
+        }
+
+        // Resume with 10 -> suspends on Helper.Compute(1)
+        st.active = false;
+        const PreparedGuest::ScalarValue r0{PreparedGuest::ScalarKind::Int, 10};
+        status = guest.invokeResumableStep(mem, compiled.state_ptr, {}, st.dst_local, &r0,
+                                           PreparedGuest::ScalarKind::Int, out_ret, &cb);
+        if (!Check(status == 1 && st.dst_local == 4 && st.active && st.fn_name == "Compute" &&
+                       st.arg0 == 1,
+                   "Resumable step 1 should suspend on Compute(1)")) {
+            return false;
+        }
+
+        // Resume with 20 -> completes with 10 + 20 = 30
+        st.active = false;
+        const PreparedGuest::ScalarValue r1{PreparedGuest::ScalarKind::Int, 20};
+        status = guest.invokeResumableStep(mem, compiled.state_ptr, {}, st.dst_local, &r1,
+                                           PreparedGuest::ScalarKind::Int, out_ret, &cb);
+        return Check(status == 0 && !st.active && static_cast<std::int32_t>(out_ret.raw_bits) == 30,
+                     "Resumable completion value mismatch");
+    };
+    if (!verify(*plan)) {
         return false;
     }
-
-    // Resume with 10 -> suspends on Helper.Compute(1)
-    st.active = false;
-    const PreparedGuest::ScalarValue r0{PreparedGuest::ScalarKind::Int, 10};
-    status = guest.invokeResumableStep(mem, plan->state_ptr, {}, st.dst_local, &r0,
-                                       PreparedGuest::ScalarKind::Int, out_ret, &cb);
-    if (!Check(status == 1 && st.active && st.fn_name == "Compute" && st.arg0 == 1,
-               "Resumable step 1 should suspend on Compute(1)")) {
+#ifdef SKYRIM_RUST_COMPILER
+    const auto rust = skyrim_wasm::runtime::TranslateRustResumable(
+        {bw.position(), 10, 3, 0, bw.data(), 1, types, kTypeInt});
+    if (!Check(rust && rust->local_count == plan->local_count &&
+                   rust->var_raw_types == plan->var_raw_types,
+               "Rust resumable plan metadata mismatch")) {
         return false;
     }
-
-    // Resume with 20 -> completes with 10 + 20 = 30
-    st.active = false;
-    const PreparedGuest::ScalarValue r1{PreparedGuest::ScalarKind::Int, 20};
-    status = guest.invokeResumableStep(mem, plan->state_ptr, {}, st.dst_local, &r1,
-                                       PreparedGuest::ScalarKind::Int, out_ret, &cb);
-    return Check(status == 0 && static_cast<std::int32_t>(out_ret.raw_bits) == 30,
-                 "Resumable completion value mismatch");
+    return verify(*rust);
+#else
+    return true;
+#endif
 }
 
 } // namespace

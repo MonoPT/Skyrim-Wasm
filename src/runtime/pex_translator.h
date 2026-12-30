@@ -78,6 +78,11 @@ struct ResumablePlan {
     std::vector<std::uint64_t> var_raw_types;
 };
 
+#ifdef SKYRIM_RUST_COMPILER
+// Standalone comparison path. Every static and parent call suspends.
+std::optional<ResumablePlan> TranslateRustResumable(const PackedFunctionView &fn);
+#endif
+
 // Translates a general function with arbitrary CFG and suspending calls (latent or
 // Papyrus-to-Papyrus) into a resumable WASM state machine.
 std::optional<ResumablePlan> TranslateResumableFunction(const PackedFunctionView &fn,

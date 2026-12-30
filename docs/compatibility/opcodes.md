@@ -12,7 +12,9 @@ String parameters, locals, literals and results support same-type assignment, eq
 
 Array instructions 30–35 support creation, length, indexed reads and writes, Find and RFind for Int[], Float[], Bool[] and String[]. Array parameters, locals and results use host handles. Assignment copies a handle. Indices, lengths and search starts must be Int. The element type must match exactly. The host implements allocation, bounds handling and search semantics. The packed comparison uses an Int[] fixture. Synthetic PEX tests check the callback arguments for all four types.
 
-These paths have standalone evidence only. The Windows Rust probe remains restricted to RustPortProbe.Run. Arbitrary native calls, other receivers, object arrays, member arrays, array properties and resumable functions remain outside the Rust subset.
+CALLPARENT (24) and CALLSTATIC (25) accept up to 32 typed arguments and a local or discarded destination. The disk reader requires an instance function with a declared parent for CALLPARENT. Synchronous modules import `host_call_native_method` for parent calls and `host_call_native_static` for static calls. In [resumable mode](../development/setup.md) both instructions use `host_suspend_call`. Selected self getters and property accesses still run synchronously. A host must choose which callees to allow.
+
+Synthetic tests now exercise all 36 opcode shapes within these limits. The packed tests compare a trace followed by a parent call, a wait with a retained local and a loop with two suspensions. These paths have standalone evidence only. The Windows Rust probe remains restricted to RustPortProbe.Run. General method dispatch, object and member arrays, array properties, script state transitions and mixed synchronous and suspending parent or static calls remain outside the Rust subset.
 
 The [PEX tests](../../tests/test_rust_port.py) execute synthetic functions under Wasmtime with fuel. The packed adapter is tested separately. The table below describes the wider C++ coverage.
 

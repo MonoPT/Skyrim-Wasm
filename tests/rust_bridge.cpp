@@ -165,7 +165,36 @@ static bool CheckArrayBounds() {
     return output.bytes[0] == 123 && compile() > 0;
 }
 
+static bool CheckCallBounds() {
+    RustProgramV6 input{};
+    RustOutputV2 output{};
+    RustTextV4 text{};
+    output.bytes[0] = 123;
+    input.step_count = 2;
+    input.steps[0].opcode = 25;
+    input.steps[0].count = 36;
+    input.steps[1].opcode = 26;
+    input.steps[1].count = 1;
+    input.steps[1].args[0] = {3, 42};
+    const auto compile = [&](std::uint8_t mode) {
+        return skyrim_compile_program_v6(6, &input, &output, 0, 3, &text, mode);
+    };
+    if (compile(2) != -2 || compile(0) != -1 || compile(1) != -1) {
+        return false;
+    }
+    input.steps[0].count = 3;
+    input.steps[0].args[0] = {2, 0};
+    input.steps[0].args[1] = {2, 0};
+    text.length = 2;
+    text.bytes[0] = 'X';
+    return output.bytes[0] == 123 && compile(0) > 0 && compile(1) > 0;
+}
+
 int main() {
+    if (!CheckCallBounds()) {
+        return 7;
+    }
+
     if (!CheckArrayBounds()) {
         return 6;
     }

@@ -3449,7 +3449,7 @@ bool IsRustSlotType(std::uint64_t type) {
            (type >= kRawTypeStringArray && type <= kRawTypeBoolArray);
 }
 
-bool EncodeRustHost(const PackedFunctionView &fn, const Instruction &ins, RustStepV5 &step,
+bool EncodeRustHost(const PackedFunctionView &fn, const Instruction &ins, RustStepV6 &step,
                     RustTextV4 &text) {
     const auto &name = ins.operands[0];
     const auto &receiver = ins.operands[1];
@@ -3505,16 +3505,17 @@ bool EncodeRustHost(const PackedFunctionView &fn, const Instruction &ins, RustSt
 
     return true;
 }
-} // namespace
 
-std::optional<std::vector<std::uint8_t>> TranslateRustScalar(const PackedFunctionView &fn) {
+std::optional<std::vector<std::uint8_t>> CompileRustProgram(const PackedFunctionView &fn,
+                                                            bool resumable) {
     if (fn.param_count > fn.var_raw_types.size() || fn.var_raw_types.size() > 256 ||
         !IsRustSlotType(fn.return_raw_type)) {
         return std::nullopt;
     }
 
     auto text = std::make_unique<RustTextV4>();
-    RustProgramV5 input{};
+    auto storage = std::make_unique<RustProgramV6>();
+    auto &input = *storage;
     input.slot_count = static_cast<std::uint32_t>(fn.var_raw_types.size());
     for (std::size_t i = 0; i < fn.var_raw_types.size(); ++i) {
         const auto type = fn.var_raw_types[i];
@@ -3547,12 +3548,30 @@ std::optional<std::vector<std::uint8_t>> TranslateRustScalar(const PackedFunctio
             continue;
         }
 
+        const bool call = ins.opcode == Opcode::kCallStatic || ins.opcode == Opcode::kCallParent;
+        if (call && ins.call_args.size() > 32) {
+            return std::nullopt;
+        }
         for (std::uint32_t j = 0; j < ins.operand_count; ++j) {
+            if (call && j + 1 == ins.operand_count && ins.operands[j].kind == ArgKind::kNone) {
+                step.args[step.count++] = {0, 0};
+                continue;
+            }
             const auto arg = RustScalarOperand(ins.operands[j], input.slot_count, *text);
             if (!arg) {
                 return std::nullopt;
             }
             step.args[step.count++] = *arg;
+        }
+
+        if (call) {
+            for (const auto &value : ins.call_args) {
+                const auto arg = RustScalarOperand(value, input.slot_count, *text);
+                if (!arg) {
+                    return std::nullopt;
+                }
+                step.args[step.count++] = *arg;
+            }
         }
 
         if (ins.opcode == Opcode::kJmp || ins.opcode == Opcode::kJmpT ||
@@ -3564,9 +3583,9 @@ std::optional<std::vector<std::uint8_t>> TranslateRustScalar(const PackedFunctio
     }
 
     auto output = std::make_unique<RustOutputV2>();
-    const auto length =
-        skyrim_compile_program_v5(5, &input, output.get(), fn.param_count,
-                                  static_cast<std::uint8_t>(fn.return_raw_type), text.get());
+    const auto length = skyrim_compile_program_v6(6, &input, output.get(), fn.param_count,
+                                                  static_cast<std::uint8_t>(fn.return_raw_type),
+                                                  text.get(), resumable ? 1 : 0);
     if (length == -1) {
         return std::nullopt;
     }
@@ -3576,6 +3595,23 @@ std::optional<std::vector<std::uint8_t>> TranslateRustScalar(const PackedFunctio
     }
 
     return std::vector<std::uint8_t>(output->bytes, output->bytes + length);
+}
+} // namespace
+
+std::optional<std::vector<std::uint8_t>> TranslateRustScalar(const PackedFunctionView &fn) {
+    return CompileRustProgram(fn, false);
+}
+
+std::optional<ResumablePlan> TranslateRustResumable(const PackedFunctionView &fn) {
+    auto wasm = CompileRustProgram(fn, true);
+    if (!wasm) {
+        return std::nullopt;
+    }
+    ResumablePlan plan{};
+    plan.wasm = std::move(*wasm);
+    plan.local_count = static_cast<std::uint32_t>(fn.var_raw_types.size());
+    plan.var_raw_types.assign(fn.var_raw_types.begin(), fn.var_raw_types.end());
+    return plan;
 }
 #endif
 

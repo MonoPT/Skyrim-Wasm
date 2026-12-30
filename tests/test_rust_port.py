@@ -795,3 +795,32 @@ class ResumableCalls(unittest.TestCase):
         memory.write(store, struct.pack("<i", -1), 1028)
         with self.assertRaises(wasmtime.Trap):
             run(store, 1028)
+
+    def test_float_and_string_survive_snapshot(self):
+        data = script(
+            bytes([13]) + local(5) + literal(16),
+            bytes([25]) + local(0) + local(2) + bytes([0]) + integer(0),
+            bytes([25]) + local(0) + local(13) + bytes([0]) + integer(1) + local(5),
+            bytes([26]) + local(4),
+            parameter=9,
+            accumulator=15,
+            result=9,
+        )
+        strings = []
+
+        def suspend(caller, *args):
+            if args[8] == 1:
+                memory = caller.get("memory")
+                tag, ptr, size = struct.unpack("<iii", memory.read(caller, 0, 12))
+                strings.append((tag, bytes(memory.read(caller, ptr, ptr + size))))
+
+        store, run, memory = self.instantiate(data, suspend)
+        memory.write(store, struct.pack("<f", -2.5), 1040)
+        self.assertEqual(run(store, 1028), 1)
+        snapshot = memory.read(store)
+        store, run, memory = self.instantiate(data, suspend)
+        memory.write(store, snapshot)
+        self.assertEqual(run(store, 1028), 1)
+        self.assertEqual(run(store, 1028), 0)
+        self.assertEqual(strings, [(4, b"hi:")])
+        self.assertEqual(struct.unpack("<f", memory.read(store, 1032, 1036)), (-2.5,))
