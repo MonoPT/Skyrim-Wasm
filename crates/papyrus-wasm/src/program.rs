@@ -1,24 +1,84 @@
 mod calls;
 mod resume;
 use crate::imports::{Host, Imports};
-use papyrus_ir::{Operand, Program, SlotType, Step};
+use papyrus_ir::{Element, Operand, Program, SlotType, Step};
 pub use resume::{CallTarget, compile_resumable, compile_resumable_with};
 use wasm_encoder::{BlockType, Function, Instruction as Op, ValType};
 
-fn load(f: &mut Function, value: Operand) {
-    let op = match value {
-        Operand::MemberArray(index, _) => Op::I32Const(-(index as i32)),
+fn load(f: &mut Function, imports: &mut Imports, value: Operand) {
+    match value {
+        Operand::Member(index, element) => {
+            let host = match element {
+                Element::Object => Host::MemberObject,
+                Element::String => Host::MemberReadString,
+                Element::Int | Element::Bool => Host::MemberReadInt,
+                Element::Float => Host::MemberReadFloat,
+            };
+            f.instruction(&Op::I32Const(index as i32));
+            f.instruction(&Op::Call(imports.require(host)));
+        }
+        Operand::MemberArray(index, _) => {
+            f.instruction(&Op::I32Const(-(index as i32)));
+        }
         Operand::Receiver(_) | Operand::Discard | Operand::Method(_) | Operand::PropertyHash(_) => {
             unreachable!("host metadata is not a scalar")
         }
-        Operand::Local(index) => Op::LocalGet(index),
-        Operand::FloatBits(bits) => Op::F32Const(f32::from_bits(bits).into()),
-        Operand::Text(handle) => Op::I32Const(handle as i32),
-        Operand::Int(value) => Op::I32Const(value),
-        Operand::Bool(value) => Op::I32Const(i32::from(value)),
-    };
+        Operand::Local(index) => {
+            f.instruction(&Op::LocalGet(index));
+        }
+        Operand::FloatBits(bits) => {
+            f.instruction(&Op::F32Const(f32::from_bits(bits).into()));
+        }
+        Operand::Text(handle) => {
+            f.instruction(&Op::I32Const(handle as i32));
+        }
+        Operand::Int(value) => {
+            f.instruction(&Op::I32Const(value));
+        }
+        Operand::Bool(value) => {
+            f.instruction(&Op::I32Const(i32::from(value)));
+        }
+    }
+}
 
-    f.instruction(&op);
+fn store_to(
+    f: &mut Function,
+    imports: &mut Imports,
+    dst: Operand,
+    emit_value: impl FnOnce(&mut Function, &mut Imports),
+) {
+    match dst {
+        Operand::Local(index) => {
+            emit_value(f, imports);
+            f.instruction(&Op::LocalSet(index));
+        }
+        Operand::Member(index, Element::Int | Element::Bool) => {
+            emit_value(f, imports);
+            f.instruction(&Op::I32Const(index as i32));
+            f.instruction(&Op::Call(imports.require(Host::MemberWriteInt)));
+        }
+        Operand::Member(index, Element::Float) => {
+            emit_value(f, imports);
+            f.instruction(&Op::I32Const(index as i32));
+            f.instruction(&Op::Call(imports.require(Host::MemberWriteFloat)));
+        }
+        Operand::Member(index, Element::String) => {
+            f.instruction(&Op::I32Const(index as i32));
+            emit_value(f, imports);
+            f.instruction(&Op::Call(imports.require(Host::MemberWriteString)));
+        }
+        Operand::Member(index, Element::Object) => {
+            f.instruction(&Op::I32Const(index as i32));
+            emit_value(f, imports);
+            f.instruction(&Op::Call(imports.require(Host::MemberWriteObject)));
+        }
+        Operand::MemberArray(index, _) => {
+            f.instruction(&Op::I32Const(index as i32));
+            emit_value(f, imports);
+            f.instruction(&Op::Call(imports.require(Host::MemberWriteArray)));
+        }
+        _ => unreachable!("validated assignment target"),
+    }
 }
 
 const FLOAT_MINIMUM: f32 = 0.0001;
@@ -34,49 +94,57 @@ fn wasm_type(kind: SlotType) -> ValType {
     }
 }
 
-fn store_float(f: &mut Function, opcode: u8, dst: u32, lhs: Operand, rhs: Operand) {
+fn store_float(
+    f: &mut Function,
+    imports: &mut Imports,
+    opcode: u8,
+    dst: Operand,
+    lhs: Operand,
+    rhs: Operand,
+) {
     if opcode == 8 {
         // Skip the store for tiny divisors and NaN, as the C++ translator does.
-        load(f, rhs);
+        load(f, imports, rhs);
         f.instruction(&Op::F32Abs);
         f.instruction(&Op::F32Const(FLOAT_MINIMUM.into()));
         f.instruction(&Op::F32Ge);
         f.instruction(&Op::If(BlockType::Empty));
     }
 
-    load(f, lhs);
-    load(f, rhs);
-    let operation = match opcode {
-        2 => Op::F32Add,
-        4 => Op::F32Sub,
-        6 => Op::F32Mul,
-        8 => Op::F32Div,
-        15..=19 => {
-            // Papyrus compares the signed difference with a tolerance.
-            f.instruction(&Op::F32Sub);
-            if opcode == 15 {
-                f.instruction(&Op::F32Abs);
+    store_to(f, imports, dst, |f, imports| {
+        load(f, imports, lhs);
+        load(f, imports, rhs);
+        let operation = match opcode {
+            2 => Op::F32Add,
+            4 => Op::F32Sub,
+            6 => Op::F32Mul,
+            8 => Op::F32Div,
+            15..=19 => {
+                // Papyrus compares the signed difference with a tolerance.
+                f.instruction(&Op::F32Sub);
+                if opcode == 15 {
+                    f.instruction(&Op::F32Abs);
+                }
+
+                let threshold = if matches!(opcode, 16 | 19) {
+                    -FLOAT_MINIMUM
+                } else {
+                    FLOAT_MINIMUM
+                };
+                f.instruction(&Op::F32Const(threshold.into()));
+
+                match opcode {
+                    16 => Op::F32Lt,
+                    18 => Op::F32Gt,
+                    19 => Op::F32Ge,
+                    _ => Op::F32Le,
+                }
             }
+            _ => unreachable!("validated floating-point opcode"),
+        };
 
-            let threshold = if matches!(opcode, 16 | 19) {
-                -FLOAT_MINIMUM
-            } else {
-                FLOAT_MINIMUM
-            };
-            f.instruction(&Op::F32Const(threshold.into()));
-
-            match opcode {
-                16 => Op::F32Lt,
-                18 => Op::F32Gt,
-                19 => Op::F32Ge,
-                _ => Op::F32Le,
-            }
-        }
-        _ => unreachable!("validated floating-point opcode"),
-    };
-
-    f.instruction(&operation);
-    f.instruction(&Op::LocalSet(dst));
+        f.instruction(&operation);
+    });
     if opcode == 8 {
         f.instruction(&Op::End);
     }
@@ -103,24 +171,32 @@ fn cast(f: &mut Function, source: SlotType, destination: SlotType) {
     }
 }
 
-fn store_binary(f: &mut Function, opcode: u8, dst: u32, lhs: Operand, rhs: Operand) {
+fn store_binary(
+    f: &mut Function,
+    imports: &mut Imports,
+    opcode: u8,
+    dst: Operand,
+    lhs: Operand,
+    rhs: Operand,
+) {
     if matches!(opcode, 7 | 9) {
         // A zero divisor leaves the previous destination untouched. Widening
         // before division also avoids trapping on INT_MIN divided by -1.
-        load(f, rhs);
+        load(f, imports, rhs);
         f.instruction(&Op::If(BlockType::Empty));
-        load(f, lhs);
-        f.instruction(&Op::I64ExtendI32S);
-        load(f, rhs);
-        f.instruction(&Op::I64ExtendI32S);
-        let operation = if opcode == 7 {
-            Op::I64DivS
-        } else {
-            Op::I64RemS
-        };
-        f.instruction(&operation);
-        f.instruction(&Op::I32WrapI64);
-        f.instruction(&Op::LocalSet(dst));
+        store_to(f, imports, dst, |f, imports| {
+            load(f, imports, lhs);
+            f.instruction(&Op::I64ExtendI32S);
+            load(f, imports, rhs);
+            f.instruction(&Op::I64ExtendI32S);
+            let operation = if opcode == 7 {
+                Op::I64DivS
+            } else {
+                Op::I64RemS
+            };
+            f.instruction(&operation);
+            f.instruction(&Op::I32WrapI64);
+        });
         f.instruction(&Op::End);
         return;
     }
@@ -137,10 +213,11 @@ fn store_binary(f: &mut Function, opcode: u8, dst: u32, lhs: Operand, rhs: Opera
         _ => unreachable!("checked by Program::new"),
     };
 
-    load(f, lhs);
-    load(f, rhs);
-    f.instruction(&operation);
-    f.instruction(&Op::LocalSet(dst));
+    store_to(f, imports, dst, |f, imports| {
+        load(f, imports, lhs);
+        load(f, imports, rhs);
+        f.instruction(&operation);
+    });
 }
 
 fn host_tag(kind: SlotType) -> i32 {
@@ -154,24 +231,23 @@ fn host_tag(kind: SlotType) -> i32 {
     }
 }
 
-fn string_span(f: &mut Function, value: Operand) {
-    // Only locals and literals reach this path. Reloading has no side effects.
-    load(f, value);
+fn string_span(f: &mut Function, imports: &mut Imports, value: Operand) {
+    load(f, imports, value);
     f.instruction(&Op::I32Const(16));
     f.instruction(&Op::I32ShrU);
-    load(f, value);
+    load(f, imports, value);
     f.instruction(&Op::I32Const(0xffff));
     f.instruction(&Op::I32And);
 }
 
-fn array_value(f: &mut Function, value: Operand, kind: SlotType) {
+fn array_value(f: &mut Function, imports: &mut Imports, value: Operand, kind: SlotType) {
     if kind == SlotType::String {
-        string_span(f, value);
+        string_span(f, imports, value);
         return;
     }
 
     f.instruction(&Op::I32Const(host_tag(kind)));
-    load(f, value);
+    load(f, imports, value);
     if kind == SlotType::Float {
         f.instruction(&Op::I32ReinterpretF32);
     } else if kind == SlotType::Bool {
@@ -197,15 +273,15 @@ fn write_property(
             f.instruction(&Op::I32Const(index as i32));
             f.instruction(&Op::Call(imports.require(Host::MemberObject)));
         }
-        local => load(f, local),
+        local => load(f, imports, local),
     }
     f.instruction(&Op::I32Const((name >> 16) as i32));
     f.instruction(&Op::I32Const((name & 0xffff) as i32));
     f.instruction(&Op::I32Const(host_tag(kind)));
     if kind == SlotType::String {
-        string_span(f, value);
+        string_span(f, imports, value);
     } else {
-        load(f, value);
+        load(f, imports, value);
         if kind == SlotType::Float {
             f.instruction(&Op::I32ReinterpretF32);
         }
@@ -222,45 +298,48 @@ fn emit(
     pc: u32,
     kind: impl Fn(&Operand) -> SlotType,
 ) {
-    use Operand::{Int, Local};
+    use Operand::Int;
     match (step.opcode, step.args.as_slice()) {
         (0, []) => {}
         (23 | 28, [Operand::Text(_), ..]) | (24 | 25, _) => {
             calls::emit_call(f, imports, step, kind, None)
         }
-        (30, [dest @ Local(dst), length]) => {
+        (30, [dest, length]) => {
             let SlotType::Array(element) = kind(dest) else {
                 unreachable!("validated array destination");
             };
-            f.instruction(&Op::I32Const(element as i32));
-            load(f, *length);
-            f.instruction(&Op::Call(imports.require(Host::ArrayCreate)));
-            f.instruction(&Op::LocalSet(*dst));
+            store_to(f, imports, *dest, |f, imports| {
+                f.instruction(&Op::I32Const(element as i32));
+                load(f, imports, *length);
+                f.instruction(&Op::Call(imports.require(Host::ArrayCreate)));
+            });
         }
-        (31, [Local(dst), array]) => {
-            load(f, *array);
-            f.instruction(&Op::Call(imports.require(Host::ArrayLength)));
-            f.instruction(&Op::LocalSet(*dst));
+        (31, [dest, array]) => {
+            store_to(f, imports, *dest, |f, imports| {
+                load(f, imports, *array);
+                f.instruction(&Op::Call(imports.require(Host::ArrayLength)));
+            });
         }
-        (32, [dest @ Local(dst), array, index]) => {
-            load(f, *array);
-            load(f, *index);
+        (32, [dest, array, index]) => {
             let element = kind(dest);
-            if element == SlotType::String {
-                f.instruction(&Op::Call(imports.require(Host::ArrayGetString)));
-            } else {
-                f.instruction(&Op::I32Const(host_tag(element)));
-                f.instruction(&Op::Call(imports.require(Host::ArrayGet)));
-                if element == SlotType::Float {
-                    f.instruction(&Op::F32ReinterpretI32);
+            store_to(f, imports, *dest, |f, imports| {
+                load(f, imports, *array);
+                load(f, imports, *index);
+                if element == SlotType::String {
+                    f.instruction(&Op::Call(imports.require(Host::ArrayGetString)));
+                } else {
+                    f.instruction(&Op::I32Const(host_tag(element)));
+                    f.instruction(&Op::Call(imports.require(Host::ArrayGet)));
+                    if element == SlotType::Float {
+                        f.instruction(&Op::F32ReinterpretI32);
+                    }
                 }
-            }
-            f.instruction(&Op::LocalSet(*dst));
+            });
         }
         (33, [array, index, value]) => {
-            load(f, *array);
-            load(f, *index);
-            array_value(f, *value, kind(value));
+            load(f, imports, *array);
+            load(f, imports, *index);
+            array_value(f, imports, *value, kind(value));
             let host = if kind(value) == SlotType::String {
                 Host::ArraySetString
             } else {
@@ -269,29 +348,31 @@ fn emit(
             f.instruction(&Op::Call(imports.require(host)));
             f.instruction(&Op::Drop);
         }
-        (34 | 35, [array, Local(dst), value, start]) => {
-            load(f, *array);
-            array_value(f, *value, kind(value));
-            load(f, *start);
-            f.instruction(&Op::I32Const(i32::from(step.opcode == 35)));
+        (34 | 35, [array, dest, value, start]) => {
             let host = if kind(value) == SlotType::String {
                 Host::ArrayFindString
             } else {
                 Host::ArrayFind
             };
-            f.instruction(&Op::Call(imports.require(host)));
-            f.instruction(&Op::LocalSet(*dst));
+            store_to(f, imports, *dest, |f, imports| {
+                load(f, imports, *array);
+                array_value(f, imports, *value, kind(value));
+                load(f, imports, *start);
+                f.instruction(&Op::I32Const(i32::from(step.opcode == 35)));
+                f.instruction(&Op::Call(imports.require(host)));
+            });
         }
-        (23, [Operand::Method(method), Local(dst), args @ ..]) => {
-            f.instruction(&Op::Call(imports.require(Host::SelfForm)));
-            for arg in args {
-                load(f, *arg);
-            }
+        (23, [Operand::Method(method), dest, args @ ..]) => {
+            store_to(f, imports, *dest, |f, imports| {
+                f.instruction(&Op::Call(imports.require(Host::SelfForm)));
+                for arg in args {
+                    load(f, imports, *arg);
+                }
 
-            f.instruction(&Op::Call(imports.require(Host::Method(*method))));
-            f.instruction(&Op::LocalSet(*dst));
+                f.instruction(&Op::Call(imports.require(Host::Method(*method))));
+            });
         }
-        (28, [Operand::PropertyHash(hash), dest @ Local(dst)]) => {
+        (28, [Operand::PropertyHash(hash), dest]) => {
             let host = match kind(dest) {
                 SlotType::Array(_) => unreachable!("array properties are unsupported"),
                 SlotType::String => Host::PropertyString,
@@ -301,10 +382,11 @@ fn emit(
             };
 
             // The property ABI uses form ID zero to select the active instance.
-            f.instruction(&Op::I32Const(0));
-            f.instruction(&Op::I32Const(*hash as i32));
-            f.instruction(&Op::Call(imports.require(host)));
-            f.instruction(&Op::LocalSet(*dst));
+            store_to(f, imports, *dest, |f, imports| {
+                f.instruction(&Op::I32Const(0));
+                f.instruction(&Op::I32Const(*hash as i32));
+                f.instruction(&Op::Call(imports.require(host)));
+            });
         }
         (29, [Operand::Text(name), value]) => {
             write_property(f, imports, *name, Operand::Receiver(0), *value, kind(value));
@@ -312,53 +394,62 @@ fn emit(
         (29, [Operand::Text(name), receiver, value]) => {
             write_property(f, imports, *name, *receiver, *value, kind(value));
         }
-        (opcode, [Local(dst), lhs, rhs]) if kind(lhs) == SlotType::String => {
+        (opcode, [dest, lhs, rhs]) if kind(lhs) == SlotType::String => {
             let host = if opcode == 27 {
                 Host::Concat
             } else {
                 Host::StringEqual
             };
-            load(f, *lhs);
-            load(f, *rhs);
-            f.instruction(&Op::Call(imports.require(host)));
-            f.instruction(&Op::LocalSet(*dst));
+            store_to(f, imports, *dest, |f, imports| {
+                load(f, imports, *lhs);
+                load(f, imports, *rhs);
+                f.instruction(&Op::Call(imports.require(host)));
+            });
         }
-        (opcode, [Local(dst), lhs, rhs]) => {
+        (opcode, [dest, lhs, rhs]) => {
             if kind(lhs) == SlotType::Float {
-                store_float(f, opcode, *dst, *lhs, *rhs);
+                store_float(f, imports, opcode, *dest, *lhs, *rhs);
             } else {
-                store_binary(f, opcode, *dst, *lhs, *rhs);
+                store_binary(f, imports, opcode, *dest, *lhs, *rhs);
             }
         }
-        (10, [Local(dst), value]) => {
-            load(f, *value);
-            if kind(value) == SlotType::Float {
-                f.instruction(&Op::F32Const(0.0.into()));
-                f.instruction(&Op::F32Eq);
-            } else {
-                f.instruction(&Op::I32Eqz);
-            }
-            f.instruction(&Op::LocalSet(*dst));
+        (10, [dest, value]) => {
+            let source_kind = kind(value);
+            store_to(f, imports, *dest, |f, imports| {
+                load(f, imports, *value);
+                if source_kind == SlotType::Float {
+                    f.instruction(&Op::F32Const(0.0.into()));
+                    f.instruction(&Op::F32Eq);
+                } else {
+                    f.instruction(&Op::I32Eqz);
+                }
+            });
         }
-        (12, [Local(dst), value]) => {
-            load(f, *value);
-            f.instruction(&Op::F32Neg);
-            f.instruction(&Op::LocalSet(*dst));
+        (12, [dest, value]) => {
+            store_to(f, imports, *dest, |f, imports| {
+                load(f, imports, *value);
+                f.instruction(&Op::F32Neg);
+            });
         }
-        (14, [dest @ Local(dst), value]) => {
-            load(f, *value);
-            cast(f, kind(value), kind(dest));
-            f.instruction(&Op::LocalSet(*dst));
+        (14, [dest, value]) => {
+            let source_kind = kind(value);
+            let target_kind = kind(dest);
+            store_to(f, imports, *dest, |f, imports| {
+                load(f, imports, *value);
+                cast(f, source_kind, target_kind);
+            });
         }
-        (11, [Local(dst), value]) => {
-            f.instruction(&Op::I32Const(0));
-            load(f, *value);
-            f.instruction(&Op::I32Sub);
-            f.instruction(&Op::LocalSet(*dst));
+        (11, [dest, value]) => {
+            store_to(f, imports, *dest, |f, imports| {
+                f.instruction(&Op::I32Const(0));
+                load(f, imports, *value);
+                f.instruction(&Op::I32Sub);
+            });
         }
-        (13, [Local(dst), value]) => {
-            load(f, *value);
-            f.instruction(&Op::LocalSet(*dst));
+        (13, [dest, value]) => {
+            store_to(f, imports, *dest, |f, imports| {
+                load(f, imports, *value);
+            });
         }
         (20, [Int(target)]) => {
             f.instruction(&Op::I32Const(*target));
@@ -368,7 +459,7 @@ fn emit(
         (21 | 22, [condition, Int(target)]) => {
             f.instruction(&Op::I32Const(*target));
             f.instruction(&Op::LocalSet(pc));
-            load(f, *condition);
+            load(f, imports, *condition);
             cast(f, kind(condition), SlotType::Bool);
             if step.opcode == 22 {
                 f.instruction(&Op::I32Eqz);
@@ -377,7 +468,7 @@ fn emit(
             f.instruction(&Op::BrIf(depth));
         }
         (26, [value]) => {
-            load(f, *value);
+            load(f, imports, *value);
             f.instruction(&Op::Return);
         }
         _ => unreachable!("checked by Program::new"),

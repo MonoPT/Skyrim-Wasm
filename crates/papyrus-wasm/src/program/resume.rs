@@ -121,7 +121,7 @@ pub fn compile_resumable_with(
             }
             26 => {
                 f.instruction(&Op::LocalGet(0));
-                load(&mut f, step.args[0]);
+                load(&mut f, &mut imports, step.args[0]);
                 if program.result() == SlotType::Float {
                     f.instruction(&Op::F32Store(word(4)));
                 } else {

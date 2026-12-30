@@ -97,6 +97,17 @@ fn decode<const N: usize>(
                     };
                     Operand::MemberArray(u32::try_from(value).ok()?, element)
                 }
+                (kind @ 31..=35, value) if N == CALL_WIDTH => {
+                    let element = match kind - 30 {
+                        1 => Element::Object,
+                        2 => Element::String,
+                        3 => Element::Int,
+                        4 => Element::Float,
+                        5 => Element::Bool,
+                        _ => return None,
+                    };
+                    Operand::Member(u32::try_from(value).ok()?, element)
+                }
                 (0, 0) if N == CALL_WIDTH => Operand::Discard,
                 (2, offset) => {
                     let start = usize::try_from(offset).ok()?;

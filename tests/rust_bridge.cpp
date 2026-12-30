@@ -3,7 +3,9 @@
 #include "../src/runtime/pex_translator.h"
 
 #include <array>
+#include <cstring>
 #include <limits>
+#include <memory>
 
 static int CheckArithmetic(std::uint8_t opcode, int expected) {
     using namespace skyrim_wasm::runtime;
@@ -210,7 +212,115 @@ static bool CheckCallBounds() {
     return output.bytes[0] == 123 && mixed() > 0 && compile(0) > 0 && compile(1) > 0;
 }
 
+bool CheckScalarMembers() {
+    auto input = std::make_unique<RustProgramV6>();
+    auto output = std::make_unique<RustOutputV2>();
+    auto text = std::make_unique<RustTextV4>();
+
+    // Reject member indices < 2 and type mismatches.
+    input->slot_count = 1;
+    input->types[0] = 3;
+    input->step_count = 2;
+    input->steps[0] = {13, 2, {{33, 1}, {6, 0}}};
+    input->steps[1] = {26, 1, {{33, 1}}};
+    if (skyrim_compile_program_v6(6, input.get(), output.get(), 1, 3, text.get(), 0) != -1) {
+        return false;
+    }
+
+    input->steps[0] = {13, 2, {{33, -1}, {6, 0}}};
+    input->steps[1] = {26, 1, {{33, 2}}};
+    if (skyrim_compile_program_v6(6, input.get(), output.get(), 1, 3, text.get(), 0) != -1) {
+        return false;
+    }
+
+    // Int member write + read through PreparedGuest verifies guest_call.cpp arg order.
+    input->steps[0] = {13, 2, {{33, 2}, {6, 0}}};
+    input->steps[1] = {26, 1, {{33, 2}}};
+    const auto int_len =
+        skyrim_compile_program_v6(6, input.get(), output.get(), 1, 3, text.get(), 0);
+    if (int_len <= 0) {
+        return false;
+    }
+
+    struct MemberHost {
+        std::uint32_t last_index{0};
+        std::int32_t int_value{0};
+        float float_value{0.0f};
+    } host{};
+
+    skyrim_wasm::runtime::PreparedGuest::HostCallbacks callbacks{};
+    callbacks.user_data = &host;
+    callbacks.write_member_i32 = [](void *user_data, std::uint32_t index,
+                                    std::int32_t value) -> bool {
+        auto *state = static_cast<MemberHost *>(user_data);
+        state->last_index = index;
+        state->int_value = value;
+        return true;
+    };
+    callbacks.read_member_i32 = [](void *user_data, std::uint32_t index,
+                                   std::int32_t *out) -> bool {
+        const auto *state = static_cast<const MemberHost *>(user_data);
+        if (index != 2) {
+            return false;
+        }
+        *out = state->int_value;
+        return true;
+    };
+    callbacks.write_member_f32 = [](void *user_data, std::uint32_t index, float value) -> bool {
+        auto *state = static_cast<MemberHost *>(user_data);
+        state->last_index = index;
+        state->float_value = value;
+        return true;
+    };
+    callbacks.read_member_f32 = [](void *user_data, std::uint32_t index, float *out) -> bool {
+        const auto *state = static_cast<const MemberHost *>(user_data);
+        if (index != 3) {
+            return false;
+        }
+        *out = state->float_value;
+        return true;
+    };
+
+    const skyrim_wasm::runtime::PreparedGuest int_guest(
+        std::span<const std::uint8_t>(output->bytes, static_cast<std::size_t>(int_len)));
+    const skyrim_wasm::runtime::PreparedGuest::ScalarValue int_arg{
+        skyrim_wasm::runtime::PreparedGuest::ScalarKind::Int, 42};
+    const auto int_result = int_guest.invokeScalarTimed(
+        std::span(&int_arg, 1), skyrim_wasm::runtime::PreparedGuest::ScalarKind::Int, &callbacks);
+    if (host.last_index != 2 || host.int_value != 42 || int_result.value.raw_bits != 42) {
+        return false;
+    }
+
+    // Float member write + read verifies (f32, i32) Wasm import signature.
+    input->types[0] = 4;
+    input->steps[0] = {13, 2, {{34, 3}, {6, 0}}};
+    input->steps[1] = {26, 1, {{34, 3}}};
+    const auto float_len =
+        skyrim_compile_program_v6(6, input.get(), output.get(), 1, 4, text.get(), 0);
+    if (float_len <= 0) {
+        return false;
+    }
+
+    const skyrim_wasm::runtime::PreparedGuest float_guest(
+        std::span<const std::uint8_t>(output->bytes, static_cast<std::size_t>(float_len)));
+    const float expected_float = 3.5f;
+    std::uint32_t expected_bits = 0;
+    std::memcpy(&expected_bits, &expected_float, sizeof(expected_bits));
+    const skyrim_wasm::runtime::PreparedGuest::ScalarValue float_arg{
+        skyrim_wasm::runtime::PreparedGuest::ScalarKind::Float, expected_bits};
+    const auto float_result = float_guest.invokeScalarTimed(
+        std::span(&float_arg, 1), skyrim_wasm::runtime::PreparedGuest::ScalarKind::Float,
+        &callbacks);
+
+    return host.last_index == 3 && host.float_value == expected_float &&
+           float_result.value.raw_bits == expected_bits;
+}
+
 int main() {
+    if (!CheckScalarMembers()) {
+        return 8;
+    }
+
     if (!CheckCallBounds()) {
         return 7;
     }

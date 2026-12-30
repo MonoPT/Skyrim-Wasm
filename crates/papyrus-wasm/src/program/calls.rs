@@ -19,14 +19,14 @@ fn span(f: &mut Function, name: Operand) {
 
 // The host decodes 16-byte records at guest address zero. Strings use
 // separate offset and length words. All other values use raw bits.
-fn argument(f: &mut Function, index: u32, value: Operand, kind: SlotType) {
+fn argument(f: &mut Function, imports: &mut Imports, index: u32, value: Operand, kind: SlotType) {
     let slot = index * 16;
     f.instruction(&Op::I32Const(0));
     f.instruction(&Op::I32Const(host_tag(kind)));
     f.instruction(&Op::I32Store(word(slot)));
 
     f.instruction(&Op::I32Const(0));
-    load(f, value);
+    load(f, imports, value);
     if kind == SlotType::Float {
         f.instruction(&Op::I32ReinterpretF32);
     } else if kind == SlotType::String {
@@ -37,7 +37,7 @@ fn argument(f: &mut Function, index: u32, value: Operand, kind: SlotType) {
 
     f.instruction(&Op::I32Const(0));
     if kind == SlotType::String {
-        load(f, value);
+        load(f, imports, value);
         f.instruction(&Op::I32Const(0xffff));
         f.instruction(&Op::I32And);
     } else {
@@ -60,7 +60,7 @@ pub(super) fn emit_call(
         _ => unreachable!("validated call"),
     };
     for (index, arg) in args.iter().enumerate() {
-        argument(f, index as u32, *arg, kind(arg));
+        argument(f, imports, index as u32, *arg, kind(arg));
     }
 
     let result = if *dst == Operand::Discard {
@@ -83,7 +83,7 @@ pub(super) fn emit_call(
             Some(local) => (if property { 6 } else { 3 }, local),
         };
         f.instruction(&Op::I32Const(tag));
-        load(f, handle);
+        load(f, imports, handle);
     }
     if let Some(class) = class {
         span(f, *class);

@@ -3468,6 +3468,11 @@ std::optional<RustOperandV2> RustValue(const PackedFunctionView &fn, const Opera
             return RustOperandV2{static_cast<std::uint32_t>(type) + 10U,
                                  static_cast<std::int32_t>(value.local_index)};
         }
+
+        if (type >= kRawTypeObject && type <= kRawTypeBool) {
+            return RustOperandV2{static_cast<std::uint32_t>(type) + 30U,
+                                 static_cast<std::int32_t>(value.local_index)};
+        }
     }
     return RustScalarOperand(value, static_cast<std::uint32_t>(fn.var_raw_types.size()), text);
 }
