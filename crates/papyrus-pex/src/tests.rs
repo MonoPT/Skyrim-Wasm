@@ -58,3 +58,33 @@ fn distinguishes_integer_arithmetic_from_float_opcodes() {
     assert_eq!(parse_scalar(&fixture(5)), Ok(IntBody::MultiplyConstant(-7)));
     assert_eq!(parse_scalar(&fixture(2)), Err(Error::Unsupported));
 }
+
+// Same branch shape as Mudcrab's builds_branching_cfg, encoded as PEX.
+fn with_body(count: u16, body: &[u8]) -> Vec<u8> {
+    let mut bytes = fixture(1);
+    bytes.truncate(bytes.len() - 18);
+    bytes.extend(count.to_be_bytes());
+    bytes.extend(body);
+    bytes
+}
+
+#[test]
+fn checks_relative_targets_before_lowering() {
+    let bytes = with_body(3, &[22, 5, 0, 3, 0, 0, 0, 2, 26, 0, 26, 0]);
+    let function = mudcrab::read_function(&bytes).unwrap();
+    let cfg = mudcrab::build_cfg(&function).unwrap();
+    assert_eq!(cfg.blocks[0].successors, [1, 2]);
+
+    for offset in [-1_i32, 2, i32::MAX] {
+        let mut jump = vec![20, 3];
+        jump.extend(offset.to_be_bytes());
+        assert_eq!(parse_scalar(&with_body(1, &jump)), Err(Error::Invalid));
+    }
+
+    assert_eq!(
+        parse_scalar(&with_body(1, &[20, 5, 0])),
+        Err(Error::Invalid)
+    );
+    let exit = with_body(1, &[20, 3, 0, 0, 0, 1]);
+    assert!(mudcrab::read_function(&exit).is_ok());
+}

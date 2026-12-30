@@ -158,3 +158,5 @@ The Rust compiler receives the decoded opcode and constant by value. Its V1 C re
 The independent PEX reader follows the big-endian layout in [Mudcrab's parser](https://github.com/Mudcrab-Team/mudcrab/blob/f3811df10becf379a9f02a86bf6b30227cc00d7d/crates/converter/src/script.rs). It accepts a narrow Skyrim 3.2 fixture with one object, one unnamed state, one Int function, one Int parameter and one Int temporary. It rejects debug sections, fields, properties, additional functions and unsupported instructions. The tests use self-authored data.
 
 For a supported file, run `cargo run --locked -p papyrus-pex --example compile_scalar -- input.pex > output.wasm` in Bash. The binary module goes to stdout.
+
+The [adapted Mudcrab code](../../crates/papyrus-pex/src/mudcrab.rs) uses the opcode arity table, typed names, instruction decoding, relative jump checks and basic block construction from revision `f3811df10becf379a9f02a86bf6b30227cc00d7d` under GPL-3.0-or-later. It borrows string data and uses local errors. No Luau emitter or engine dependency is required. When syncing upstream, compare the function decoder, opcode table and CFG tests together.
