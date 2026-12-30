@@ -4534,7 +4534,7 @@ void OnSkseMessage(SKSEMessagingInterface::Message *message) {
 
     std::string sha256;
     if (!ComputeFileSha256Hex(module_path, sha256) ||
-        sha256 != skyrim_wasm::kOpenPapyrusAe110Sha256) {
+        sha256 != skyrim_wasm::kOpenPapyrusAe114Sha256) {
         WriteLog("Skyrim-Wasm: OpenPapyrus.dll SHA-256 mismatch; hook not installed.\n");
         return;
     }
@@ -4614,7 +4614,7 @@ void OnSkseMessage(SKSEMessagingInterface::Message *message) {
         }
     }
 
-    WriteLog("Skyrim-Wasm: D11/D12/G04/G05 hooks installed for OpenPapyrus AE 1.1.0.\n");
+    WriteLog("Skyrim-Wasm: D11/D12/G04/G05 hooks installed for OpenPapyrus AE 1.1.4.\n");
 }
 
 } // namespace

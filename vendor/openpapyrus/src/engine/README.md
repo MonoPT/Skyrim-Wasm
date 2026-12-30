@@ -47,9 +47,10 @@ jobs.
 **Engine:** `VirtualMachine::PushTask` hands the tasklet to `TaskletManager` instead of the `vmTasks` array. The manager
 is a pool of worker threads that run slices as soon as they are queued, independent of frames:
 
-- **Workers:** half the machine's hardware threads, between 1 and 6, at `THREAD_PRIORITY_LOWEST`, so other game work
-  always takes precedence. The pool is created with the VM and joined when it is destroyed, before the rest of the VM's
-  members.
+- **Workers:** half the machine's hardware threads, between 1 and 6, at `THREAD_PRIORITY_BELOW_NORMAL`, so other game work
+  takes precedence. The pool is created with the VM. The VM's destructor first runs `DropAllRunningData` (barrier, queue
+  emptied), and the workers are joined when `taskletManager` is destroyed: after `compatibilityHelper`, `updateRequests` and
+  `suspendedStackManager` (members go in reverse order), before the vanilla members.
 - **Fairness:** a slice that uses its whole instruction budget re-queues itself at the back of the queue.
 - **Execution barrier:** `TaskletManager::StopExecution` (usually through `TaskletExecutionGuard`) stops workers from
   picking up new tasklets and blocks until the running slices finish. Holds nest, and tasklets pushed while halted stay
@@ -66,10 +67,11 @@ is a pool of worker threads that run slices as soon as they are queued, independ
   completed and freed by another thread before the slice unwinds, and a final queued return can free the tasklet itself.
 - **Final returns on the worker:** vanilla queues the return of a stack's last frame as a message that `Update` pops, so the stack's object lock is only
   released on a later frame and stacks waiting on that object are woken one frame at a time. The final return of a `kNormal` stack with no callback now runs
-  on the worker itself (`VirtualMachine::FinishStackOnWorker`, a trimmed copy of `AttemptFunctionReturn` for this one case), because the lock exchange of a final return only releases the object lock and cannot fail. Waiters are woken
+  on the worker itself: `CodeTasklet::ReturnValueAndResumeCaller` calls `AttemptFunctionReturn` directly instead of `QueueReturn`. With no caller frame the lock
+  exchange only releases the object lock and cannot fail, so the return always completes the stack (`CleanupStack` takes `runningStacksLock`). Waiters are woken
   at once, which lifts the roughly one-event-per-frame limit on a single object. Left on the queue: initialize/property-initialize stacks (they update the
   `initialized`/`remainingPropsToInit` bitfield, which must stay serialized), stacks with a callback (game code that may expect the update thread), and
-  stacks that are freezing or frozen. `kFinishStacksOnWorker` in `CodeTasklet.cpp` switches it off.
+  stacks that are freezing or frozen. There is no switch to turn it off.
 - **Freezing** is unchanged: a stack freezes itself the next time it runs, and workers keep running during a freeze, so it
   still converges.
 
@@ -220,7 +222,9 @@ therefore resolve about one per frame, and the polling itself costs CPU.
   could nest as deep as it is long. Wakes nest at most 50 deep per thread; waiters past that stay parked and the `Update` sweep resumes them (one per free
   object per frame, the same pace as before the events existed). That is up to 50 stacks resumed from one event in the extreme case, against one per frame in vanilla.
 - **Waiters hold no locks.** A stack that cannot lock the next object has already given back the one it held, so waking in any
-  order cannot deadlock.
+  order cannot deadlock. Before waiting for initialization, release the caller so the initializer can return to it.
+  Reacquire the caller before decoding a retry. A deferred native call drops any separate receiver lock because
+  the retried instruction can select a different receiver.
 
 **Saves:** the original `SaveGame` and `LoadGame` are still used, so saves stay compatible with and without the mod, and they read
 suspended stacks from the VM's original suspend queues. So `SaveGame` first moves every parked stack back into those queues
@@ -277,6 +281,13 @@ The update thread never hands over to itself. `a_callingFromTasklets` is not eno
 thread and returns its clone in tasklet mode, which can wake a waiter in the same mode. The hand-over therefore also requires
 `TaskletManager::IsWorkerThread`, and a tasklet-mode call from any other thread is queued as in vanilla.
 
+- **Re-entrancy.** A native run during `Update` can run `Update` again ([#26](https://github.com/Nightfallstorm/OpenPapyrus/issues/26)). Verified path (AE 1.6.1170):
+  `Game.ServeTime` calls `PlayerCharacter::ServePrisonTime`, which on its second call autosaves when `bSaveOnWait` is on (the default), and the autosave
+  (`Save_Impl`) freezes the VM through `SkyrimVM::Freeze`, which calls `ProcessRegisteredUpdates` and so `Update`. Vanilla does the same from its message loop. Opening an
+  open window keeps its pending requests, closing a closed one does nothing, and the outer `ProcessUpdateWindow` stops when it finds the window closed underneath it.
+  The save itself does not wait for tasklets here: the calling stack is counted as running but in none of the totals `AllStacksFrozen` adds up, so the VM does
+  not reach `kFrozen` and the game's save wrapper marks the save invalid instead of calling `SaveGame` (whose barrier would wait on that worker and time out).
+
 **Limits:** calls handed over before the serving phase wait for it, and messages workers queue during the window (returns)
 wait for the next `Update`. Latent natives are handed over like any other: after `kInProgress` the worker backs out without
 touching the stack or tasklet, which is what makes a completion that arrives while the worker unwinds (a plugin callback returning its
@@ -288,8 +299,8 @@ worker waiting on a handed-over call counts as running, so the wait would hit th
 ### Compatibility helper
 
 Code: `Engine::CompatibilityHelper` in [`Compatibility/CompatibilityHelper.cpp`](Compatibility/CompatibilityHelper.cpp) (see its [README](Compatibility/README.md)). The
-decision is made in `ServeUpdateRequests`, calls run directly on the update thread are noted in `AttemptFunctionCall`, and `Update` resets the per-`Update` state
-(`MarkUpdateStart` / `MarkUpdateEnd`), all in [`VirtualMachine.cpp`](BSScript/Internal/VirtualMachine.cpp).
+decision is made in `ServeUpdateRequests`, calls run directly on the update thread are noted in `AttemptFunctionCall`, and `Update` clears the per-`Update` state
+at its start (`MarkUpdateStart`), all in [`VirtualMachine.cpp`](BSScript/Internal/VirtualMachine.cpp).
 
 **Vanilla:** a stack's non-tasklet natives run in the message loop, one per `Update`, and a member native holds its object's lock while it waits in the queue, so two
 natives on one object never run in the same `Update` either. Scripts depend on the spacing without knowing: they start something the game finishes later and then poll
@@ -297,30 +308,48 @@ for it, they respond to an event one call later than the game processed it, or t
 state.
 
 **Engine:** the [update window](#update-window) serves many natives inside one `Update`, microseconds apart, so the second call can land before the game has finished the first.
-Three families of scripts were found that break. The helper keeps exactly those a frame apart and leaves everything else at full speed. Reference mode is unaffected.
+Three families of scripts were found that break. The helper puts a frame between a native that defers its work and whatever follows it on the same stack or object,
+and leaves everything else at full speed. Reference mode is unaffected.
 
-**Rule:** the update thread asks `IsBlockedForUpdateWindow` before it runs a handed-over native. A blocked call is not run: the request completes with `kFailedRetry`, the worker
+**Rule:** `GetDeferredFunctions` lists the natives that defer their work, by declaring class and function name (`BSFixedString` equality, the string pool ignores case).
+Each entry is marked SKSE (read in the SKSE source), Verified (broke a script, below) or Inferred (found by a scan, not confirmed).
+- When a listed function runs on the update thread (served in `ServeUpdateRequests`, or inline in `AttemptFunctionCall`), `NoteFunctionCall` records its stack and the
+  handle of the object it was called on.
+- The update thread asks `IsBlockedForUpdateWindow` before it runs a handed-over native. The call is blocked when its stack is recorded or the object it is called on is
+  recorded, whatever the native. Script functions and natives flagged tasklet-callable are never blocked.
+- `MarkUpdateStart` clears both records at the start of every `Update`.
+
+A blocked call is not run: the request completes with `kFailedRetry`, the worker
 pops the frame, releases the lock it took and parks the stack (`kRetryCall`, `SuspendReason::kOther`). The synchronous sweep (`SuspendedStackManager::Update(false)`, the end
-of `ProcessResumeQueue`) retries it on the update thread with `a_callingFromTasklets` false, so it runs inline in the next `Update`. That path does not ask again, so a call is
-delayed at most once. With the window closed the call takes the queue path, which also lands in a later `Update`. Matching is by declaring class and function name
-(`BSFixedString` equality, the string pool ignores case), natives only.
+of `ProcessResumeQueue`) retries it on the update thread with `a_callingFromTasklets` false, so it runs inline in the next `Update`. That path asks again
+(next paragraph). With the window closed the call takes the queue path, which also lands in a later `Update`.
 
-| Family | Natives | Why |
+**Calls the update thread runs itself.** A stack that waited for an object lock can be woken on the update thread in the same `Update` its last deferred native ran in, and its next
+native then runs inline in `AttemptFunctionCall`. That path asks `IsBlockedForUpdateWindow` as well, otherwise `UnequipItem` then `EquipItem` can still land in one `Update`, or a second
+stack can act on an object whose deferred call has not been applied yet. A blocked call goes to the end of the retry list. The records are cleared every `Update` and the list is
+served in order, up to 25 stacks per `Update` (`MAX_MISCELLANEOUS_STACKS_TO_TRY`), so every waiting call gets its turn. Many stacks that make
+deferred calls on one object at once therefore run one per `Update`, about like vanilla.
+
+| Family | Verified entries | Why |
 |---|---|---|
-| Polling readers | `UI.IsMenuOpen`, `Utility.IsInMenuMode`, `ObjectReference.IsInDialogueWithPlayer`, `GetAnimationVariableBool`, `GetAnimationVariableInt`, `GetAnimationVariableFloat`, `ObjectReference.GetOpenState`, `Scene.IsPlaying` | Polled after `UI.OpenCustomMenu`, `Actor.OpenInventory`, `ShowBarterMenu`, `Activate`, `DrawWeapon`, `SheatheWeapon`, `Debug.SendAnimationEvent` or `Scene.Start`. The loop must not see the state before the game starts it. Broke The Book of Origins (`UI.OpenCustomMenu` then `While UI.IsMenuOpen`) |
+| Started, then polled | `UI.OpenCustomMenu`, `Actor.OpenInventory`, `ShowBarterMenu`, `ObjectReference.Activate`, `PlaceAtMe`, `Game.FastTravel`, `DrawWeapon`, `SheatheWeapon`, `Debug.SendAnimationEvent`, `Scene.Start` | Polled with `UI.IsMenuOpen`, `Utility.IsInMenuMode`, `ObjectReference.IsInDialogueWithPlayer`, `GetAnimationVariable*`, `ObjectReference.GetOpenState`, `Is3DLoaded` or `Scene.IsPlaying`. The readers are not listed: the poll is delayed because its stack (or object) is recorded, so it cannot see the state before the game starts it. Nothing polls `Game.FastTravel`: it only stores the destination, and `RPDefault_CarriageSystem` compares the player's `GetCurrentLocation` with it once, right after the call. Broke The Book of Origins (`UI.OpenCustomMenu` then `While UI.IsMenuOpen`) |
 | Animation event responses | `Debug.SendAnimationEvent` | `SendEvent` queues an `OnAnimationEvent` handler, so it starts in the `Update` after the game fired the event. In vanilla each of its natives then runs a frame apart. In the engine a handler that sends an input event straight away does it in the handler's first `Update`. The attack buffer closes at `AttackWinEnd`, and an `attackStart` sent that early is dropped (second swing 0/4, vanilla 4/4) |
-| Pairs on one object | `Actor.RemoveSpell`, `AddSpell`, `RemovePerk`, `AddPerk`, `EquipItem`, `UnequipItem`, `UnequipItemSlot`, `UnequipAll` | Per object and `Update`, only the first of these runs; the others wait for the next `Update` (below) |
+| Pairs on one object | `Actor.StopCombat`, `Kill`, `KillSilent`, `EndDeferredKill`, `RemoveSpell`, `AddSpell`, `RemovePerk`, `AddPerk`, `EquipItem`, `UnequipItem`, `UnequipItemSlot`, `UnequipAll`, SKSE's `EquipItemEx`, `UnequipItemEx`, `EquipItemById`, `EffectShader.Play`, `VisualEffect.Play` | After one of these runs on an object, later handed-over natives on that object or from that stack wait for the next `Update` (below). `StopCombat` only sets a flag that the combat update reads later in the frame, so a `StartCombat` right after it is ended with the old fight (`DGIntimidateAliasScript`). A kill is queued, so whatever is done to the body right after it would still see a living actor |
 
-**Pairs on one object.** `CompatibilityHelper` keeps the handles of the objects a listed native already ran on during this `Update` (`NoteFunctionCall`, update thread only, cleared by
-`MarkUpdateStart` and `MarkUpdateEnd`). Any other listed native on the same handle is delayed to the next `Update`. The key is the form handle, not the `Object`, since a form can have
-several (the native type and each attached script). It is deliberately wider than the failing pairs: any listed native blocks any other, including itself, which is also what vanilla's
-object lock did, and it avoids having to name pairs. The cost is that a loop of `AddSpell` or `EquipItem` calls on one actor runs at one per `Update`, as in vanilla, while other actors
-and all other natives are unaffected.
+**Pairs on one object.** The object record is the form handle, not the `Object`, since a form can have several (the native type and each attached script). It is deliberately wider
+than the failing pairs: once a listed native ran on an object, any handed-over native on that object waits, listed or not, from any stack, which is close to what vanilla's object lock
+did, and it avoids having to name pairs. The cost is that a loop of `AddSpell` or `EquipItem` calls on one actor runs at one per `Update`, as in vanilla, and other natives on that actor
+or from that stack wait too. Other actors and stacks are unaffected.
 
 The reason `RemoveSpell` then `AddSpell` breaks (found in the original code): `Actor.RemoveSpell` only queues the removal (`BSTaskPool::QueueRemoveSpell`) and returns true whatever
 the outcome, while `Actor.AddSpell` applies the effects and updates the spell list at once. In one `Update` the add finds the spell still in the list, does not add it again, and the queued
 removal then removes it, so the ability is gone. With a frame between them the removal lands first. Seen in Automatic Attribute Advancement (`ApplyStat`: `SetNthEffectMagnitude`,
 `RemoveSpell`, `AddSpell`): the attribute abilities never applied and the character stats stayed at base.
+
+`EffectShader.Play` and `VisualEffect.Play` then `Stop` break for the same reason (found in the original code): `Play` creates the effect and hands it to the task queue
+(`TaskQueueInterface`, SE 38079, AE 39033), while `Stop` goes through the effects that are already playing (`ProcessLists::magicEffects`) at once and marks the matching ones as
+finished. In one `Update` the stop finds nothing, and the effect then starts with nobody left to stop it. `MQKillDragonScript` does this with `DragonHolesMagicFXS`, which has no
+time limit there, when a dragon's soul is absorbed.
 
 Measured with a custom unit test script (one run each, 3 samples per cell; "back to back" means both natives in one `Update`):
 
@@ -336,11 +365,14 @@ Measured with a custom unit test script (one run each, 3 samples per cell; "back
 
 **Limits:**
 - A delayed call runs at least one `Update` later. It can run later: the sweep takes at most 25 stacks per `Update` and shares its list with other `kOther` parks. Later is acceptable for all three families.
-- Rare exception: a starter executed by the vanilla resume loop (a stack restored from a save) runs before the sweep, so its reader can run in the same `Update`.
+- Most entries are Inferred, not confirmed. The list is cautious on purpose, so some of them slow scripts that would run fine.
+- A re-entrant `Update` (one reached from inside a native, see [Update window](#update-window)) runs `MarkUpdateStart` again and clears the records of the outer `Update`.
+  That matches vanilla, whose nested `Update` is also a full message loop pass. No crash: the sets are never iterated and are only touched outside the native's `Call`.
+- Stacks are recorded by raw pointer. A stack that finishes and is replaced by a new one at the same address in the same `Update` delays the new stack's first handed-over native once.
 - The sweep has to stay synchronous. A retry from another thread passes `a_callingFromTasklets` true, sees the open window, parks again and starves the call.
-- The check runs only for natives handed to the update window. Natives run on the update thread (a retry, a message-queue call, a stack woken by an object lock release) are noted but never delayed. Two stacks
-  that act on the same object in the same `Update` through those paths are not separated. The failing pairs act on the same spell or item, which two stacks rarely do at once.
-- Not measured, so not listed: `EquipItemEx`, `EquipItemById`, `UnequipItemEx` and the other ways to equip, and `PlayIdle`, `SetAnimationVariable*`, `DrawWeapon` and `SheatheWeapon` as the response to an animation event.
+- `UnequipItemEx` then `EquipItemEx` was measured (vanilla 60/60, without the entry 0/60). `EquipItemById` has the same check for a worn item and is listed with them, not measured.
+- Not measured, so not listed: the other ways to equip, and `PlayIdle` and `SetAnimationVariable*`. `DrawWeapon` and
+  `SheatheWeapon` are listed as starters, but not measured as the response to an animation event.
 - This is a workaround for scripts, not a fix of the natives. The long-term fix is to patch the natives (`RemoveSpell` and the others) so a pair behaves in one frame, then remove them from the lists.
 
 ### Natives never run on tasklet workers
@@ -361,7 +393,14 @@ tasklets (`CanBeCalledFromTasklets() && !GetIsNative()`), and `AttemptFunctionCa
 - Called from a worker while it is closed: queued as a function message and run during the next `Update`.
 - Called from the update thread: unchanged, it runs inline.
 
-Script functions are not natives and keep running on workers. A native now only ever runs in a context vanilla already
+Script functions are not natives and keep running on workers. Auto-property accessors (`AutoPropGetFunction` /
+`AutoPropSetFunction`, picked when `PropertyTypeInfo::autoVarIndex != -1`) also stay on workers. Their `GetIsNative` and
+`CanBeCalledFromTasklets` both return true (`MOV AL,1; RET` in the game, AE IDs 105241/105252 and 105261/105272), but `Call`
+only copies one variable of the object the stack has already locked. Without this exception, every auto-property read or
+write from a worker was handed to the update thread, or queued for the next `Update` with the object lock held.
+Besides those, the only exceptions are the natives listed in [`Tasklet/WorkerNatives.cpp`](Tasklet/WorkerNatives.cpp) ([below](#natives-on-workers)).
+
+Any other native now only ever runs in a context vanilla already
 used for natives that are not tasklet-callable (the update thread, in update mode), so a plugin native that is safe in
 vanilla is not exposed to anything new. The tasklet-callable flag is no longer used for natives.
 
@@ -378,7 +417,7 @@ way, and a list only covers what has already been seen crashing, so the rule was
 | Native calls per frame | Vanilla (measured) | Engine, all natives non-tasklet | Engine vs vanilla |
 |---|---|---|---|
 | Natives vanilla ran on tasklets (`Math.*`, `Game.GetForm`, `GetFormFromFile`, 4 calls/iter transcendental) | 30 (64 for the 4 calls/iter loop) | 392-812 | 13-25x |
-| Natives vanilla ran as non-tasklet (`GetPlayer`, `GetItemCount`, `FindClosestActor`, ...) | 1.0 | 375-750 (`PlaceAtMe` 74) | 73-720x (about 360x for the typical light native) |
+| Natives vanilla ran as non-tasklet (`GetPlayer`, `GetItemCount`, `FindClosestActor`, ...) | 1.0 | 375-750 (`PlaceAtMe` 74, measured before it was added to the [compatibility helper](#compatibility-helper), now about 1 like vanilla) | 73-720x (about 360x for the typical light native) |
 
 Vanilla gets one non-tasklet native call per script per frame, and its tasklet natives are limited by the script slice
 (about 30 loop iterations of 7 instructions per frame, so two slices of about 100 instructions per frame). The engine's
@@ -396,8 +435,30 @@ work does not depend on this change.
 
 **Limits:**
 - A trusted allowlist of natives that stay on tasklets (`Math.*`, `Game.GetForm*`, `Utility.Random*`) would restore their speed.
-  None exists yet.
+  `WorkerNatives` only lists what a bug needed so far.
 - Cheap natives now cost an update thread hop and a share of the frame's update budget, even when they would be safe on a worker.
+
+#### Natives on workers
+
+Code: [`Tasklet/WorkerNatives.cpp`](Tasklet/WorkerNatives.cpp), `AttemptFunctionCall`, `CompatibilityHelper::NoteWorkerCall`.
+
+This list is a band-aid, like the [compatibility helper](#compatibility-helper). It should go away once these natives have a proper fix, or can opt in to tasklets
+themselves.
+
+A listed native has to be registered as callable from tasklets, and has to be safe in the engine's tasklets too. The worker then calls it inline. Two rules:
+- It can run at any time, next to the game logic, and on several threads at once.
+- It does not defer logic that a game reader could see too early, unless vanilla allows the same.
+
+| Natives | Why they are listed | Why they are safe |
+|---|---|---|
+| `ModEvent.*` (SKSE) | A script creates an event, pushes its arguments and sends it in one go. With every call handed to the update thread, the stack waits several times while SKSE stores the unsent event under its stack ID. On a save SKSE looks that stack up and follows a pointer that is not one, and the game crashes ([#29](https://github.com/Nightfallstorm/OpenPapyrus/issues/29), the bug itself is in SKSE) | They work on SKSE's object storage, which has its own lock. `Send` walks SKSE's registrations under their lock and queues an event on the VM, which takes no lock that `Update` holds while it runs natives |
+| `UICallback.*` (SKSE) | Same pattern, same storage and same crash on a save as `ModEvent` (read in the SKSE source, not reproduced) | `Create`, `Push*` and `Release` only touch the stored command. `Send` moves it to SKSE's UI queue, which has its own lock |
+| `SpawnerTask.Create`, `AddSpawn`, `Cancel` (SKSE) | Same storage and same crash on a save (read in the SKSE source, not reproduced). `Run` is latent and not callable from tasklets, so a stack still holds the task while it waits for `Run`, as in vanilla | They only fill the stored task. `AddSpawn` also asks the game for the target's reference handle (AE 16212, SE 15967), which creates a missing one under the handle manager's lock |
+
+`ModEvent.Send` and `UICallback.Send` are also on the [compatibility helper](#compatibility-helper)'s list. `NoteWorkerCall` records them from the worker, so the stack's next game native still waits for the
+next `Update`.
+
+A stack can still hold an event during a save when the script itself waits in between (an argument that comes from a game native, a `Utility.Wait`), as in vanilla.
 
 ### Array comparison lock order
 
@@ -521,7 +582,7 @@ which subtly breaks them.
   the script type in its call query. Everything else gets `state = kRetryCall` and is parked with `SuspendReason::kWaitingPlayroomVR`
   (`FunctionCallStatus::kStalled`).
 - **Parking:** the parked stacks sit in their own queue in `SuspendedStackManager` (counted in the suspended stack total).
-- **Unparking:** once the playroom is no longer active, each `SuspendedStackManager::Update` resumes up to 100 of them
+- **Unparking:** once the playroom is no longer active, each `SuspendedStackManager::Update` resumes up to 25 of them
   (`AttemptStackResume` retries the call, which now passes the gate). If the playroom becomes active again, they park again.
 - **Counts and saves:** while the playroom is active, `ProcessResumeQueue` reports 0 suspended stacks, so the large-suspended-stacks
   warning and its stack dump are not triggered by the intentional parking. `ExtractAllSuspendedStacks` includes the playroom queue,
@@ -536,7 +597,7 @@ which subtly breaks them.
   while any are parked, calls and returns take the slower `OnObjectFree` path because the suspended count is not 0.
 - If `bLoadVRPlayroom` is on but the playroom is never entered, non-playroom scripts stay parked until it is.
 - Stacks that resume after the playroom ends are expected to be dropped by the reload of the real world, which has not been
-  verified yet. The unpark rate is 100 stacks per `Update`.
+  verified yet. The unpark rate is 25 stacks per `Update` (`MAX_MISCELLANEOUS_STACKS_TO_TRY`, counted apart from the misc queue's 25).
 - `hasEnteredPlayroom` is a plain `bool` shared between threads, and the two game addresses (`isInPlayroom`, `bLoadVRPlayroom`)
   and the hook target are fixed VR offsets.
 - Not exercised in a run yet.
@@ -554,11 +615,11 @@ stops after that single erase and the rest of the budget goes unused. A long lis
 entries keep piling up behind the cursor. This is the same bug the GC Bug Fix mod patches.
 
 **Engine:** the sweep counts the entries still to examine instead of comparing against the saved cursor. It starts with the list's
-size, and every step examines the entry at the cursor exactly once: an erased entry shifts the next one into the cursor (examined next,
-nothing skipped), a kept entry advances the cursor, and the cursor wraps at the end. The sweep stops when every entry that was present
-at the start has been examined, when the list becomes empty, or when the time budget runs out (unchanged; a budget of 0 or less is
-unlimited). The cursor is saved for the next call as before.
+size, and every step examines the entry at the cursor: the last entry takes the place of an erased one like in vanilla (examined next),
+a kept entry advances the cursor, and the cursor wraps at the end. The sweep stops after as many steps as there were entries at the
+start (an entry before the saved cursor can be left for the next sweep that way), when the list becomes empty, or when the time
+budget runs out (unchanged; a budget of 0 or less is unlimited). The cursor is saved for the next call as before.
 
 **Why:** a sweep that stops after one erase can not keep up when more than one entry per frame becomes garbage (the engine's own
-per-frame cleanup had re-created the vanilla bug). Because the saved cursor is no longer compared, an erase before it (which shifts it)
-or at the end of the list (which clamps it) cannot end the sweep early either.
+per-frame cleanup had re-created the vanilla bug). Because the saved cursor is no longer compared, an erase cannot
+end the sweep early either.

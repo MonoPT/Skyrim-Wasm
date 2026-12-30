@@ -8,17 +8,17 @@
 
 namespace skyrim_wasm {
 
-// Monorepo fork of OpenPapyrus 1.1.2 (vendor/openpapyrus, static fmt/spdlog, latent-wait C ABI).
-inline constexpr std::string_view kOpenPapyrusAe110Sha256 =
-    "1b95a13f6dc350a4de1be8ab6a05e33743a218e55b6b72fbb456151a8feaf792";
-inline constexpr std::uintptr_t kScriptFunctionCallRva = 0x2f300;
-inline constexpr std::uintptr_t kScriptFunctionVtableCallSlotRva = 0x1029b0;
-inline constexpr std::uintptr_t kAttemptFunctionReturnRva = 0x45280;
-inline constexpr std::uintptr_t kObjectUnlockFromStackRva = 0x9de40;
-inline constexpr std::uintptr_t kLoadGameRva = 0x49c30;
-inline constexpr std::uintptr_t kDropAllRunningDataRva = 0x49fd0;
-inline constexpr std::uintptr_t kVmVtableLoadGameSlotRva = 0x102cb8;
-inline constexpr std::uintptr_t kVmVtableDropAllRunningDataSlotRva = 0x102ce0;
+// OpenPapyrus 1.1.4 fork with the latent-wait exports. Verify all RVAs on every relink.
+inline constexpr std::string_view kOpenPapyrusAe114Sha256 =
+    "5a3e87b819a90a8c75c8a7222384904e63e5b0f5d4b655573d6d037b4451eebf";
+inline constexpr std::uintptr_t kScriptFunctionCallRva = 0x2f200;
+inline constexpr std::uintptr_t kScriptFunctionVtableCallSlotRva = 0x1049b0;
+inline constexpr std::uintptr_t kAttemptFunctionReturnRva = 0x45ac0;
+inline constexpr std::uintptr_t kObjectUnlockFromStackRva = 0xa0740;
+inline constexpr std::uintptr_t kLoadGameRva = 0x4a470;
+inline constexpr std::uintptr_t kDropAllRunningDataRva = 0x4a810;
+inline constexpr std::uintptr_t kVmVtableLoadGameSlotRva = 0x104cb8;
+inline constexpr std::uintptr_t kVmVtableDropAllRunningDataSlotRva = 0x104ce0;
 inline constexpr std::size_t kVmRunningStacksLockOffset = 0x9318;
 
 inline constexpr std::uint64_t kRawTypeInt = 3;

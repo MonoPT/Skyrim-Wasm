@@ -4,7 +4,7 @@
 
 ## Prepare locally on Windows
 
-Use the [development setup](setup.md), MSVC x64 Rust, Caprica and the recorded Steam Skyrim 1.6.1170, SKSE 2.2.6, OpenPapyrus AE 1.1.0 combination. Set `CAPRICA` to the executable's absolute path. Start with a clean Xmake configuration using the default probe option.
+Use the [development setup](setup.md#experimental-skse-loader), MSVC x64 Rust, Caprica, Steam Skyrim 1.6.1170, SKSE 2.2.6 and the pinned OpenPapyrus 1.1.4 fork. Set `CAPRICA` to the executable's absolute path. Start with a clean Xmake configuration using the default probe option.
 
 Run `just prepare-rust-probe`. The dedicated target builds in `build/probe-bin`. Each kit gets a fresh directory under `build/rust-probe` with a SHA-256 manifest. The recipe never installs to a game or mod manager, changes the ordinary plugin's compiler selection or launches a process in Skyrim.
 

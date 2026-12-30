@@ -128,7 +128,11 @@ Set `SKYRIM_WASM_MO2_MOD` to the destination mod folder before running `just dep
 
 On Windows, run `just build` to configure MSVC x64, then `xmake build skyrim-wasm-plugin` to produce `build/bin/Skyrim-Wasm.dll`. Use `just dist` for a staged package.
 
-The [recorded configuration](../research/phase-e/README.md) uses Steam Skyrim 1.6.1170, SKSE 2.2.6 and OpenPapyrus AE 1.1.0. At PostLoad the plugin checks the loaded OpenPapyrus binary before installing hooks. Eligible scalar functions can run through Wasmtime. Unsupported translations fall back to OpenPapyrus. A trap during translated execution aborts the selected call.
+Use Steam Skyrim 1.6.1170 and SKSE 2.2.6 with the [vendored OpenPapyrus fork](../../vendor/openpapyrus/) based on [1.1.4](https://github.com/Nightfallstorm/OpenPapyrus/tree/e191d51e2ed6d2160a7fa8cb6ce4c4cc09e1e953). The [earlier game results](../research/phase-e/README.md) do not validate this build. The fork supplies two latent wait exports. Install the matching DLL separately. Older DLLs and stock upstream builds fail the exact SHA-256 check before hook installation.
+
+The [binary pin and addresses](../../src/plugin/openpapyrus_abi.h) belong to one linked DLL. A rebuild requires verifying the matching PDB, virtual table slots and hash together. Never update the digest alone. Eligible scalar functions can run through Wasmtime. Unsupported translations fall back to OpenPapyrus. A trap during translated execution aborts the selected call.
+
+For the fork's separate CMake build, set `CLIB_PATH` in its local environment to [Nightfallstorm/CommonLibSSE at 42b03c38](https://github.com/Nightfallstorm/CommonLibSSE/tree/42b03c38a139de71b7a38f562cc416422e62ebe7) with submodules initialized. This revision provides `ObjectTypeInfo::LookupMemberVariableName` and 32-bit line numbers. Use the Windows clang-cl RelWithDebInfo flatrim preset with static-md fmt and spdlog. The Skyrim-Wasm Xmake target continues to use its own CommonLibSSE-NG package.
 
 ### Selection and known limitations
 

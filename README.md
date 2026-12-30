@@ -1,6 +1,6 @@
 # Skyrim-Wasm
 
-Build and test standalone Papyrus-to-WebAssembly experiments on x64 Linux or Windows. The experimental Windows SKSE plugin uses the original OpenPapyrus AE 1.1.0 mod to translate all 36 Skyrim Papyrus opcodes (sync and resumable) through Wasmtime. The [heavy-modlist test](docs/compatibility/heavy-modlist-2026-12-18.md) verified 454 translated functions with 0 skips on Steam Skyrim 1.6.1170 with SKSE 2.2.6 (1,512 plugins).
+Build and test standalone Papyrus-to-WebAssembly experiments on x64 Linux or Windows. The experimental Windows SKSE plugin uses the [pinned OpenPapyrus 1.1.4 fork](docs/development/setup.md#experimental-skse-loader) and Wasmtime. In-game verification of this combination is pending. The [heavy-modlist test](docs/compatibility/heavy-modlist-2026-12-18.md) covers an earlier build.
 
 Read the [alignment audit](docs/development/alignment-audit.md) before testing in-game. Integer comparisons can disagree at signed boundaries, and a guest initialization failure can leave selection rules unapplied.
 
