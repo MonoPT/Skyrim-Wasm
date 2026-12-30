@@ -28,6 +28,28 @@ pub enum SlotType {
     Float,
     Bool,
     String,
+    Array(Element),
+}
+
+/// Primitive element IDs passed to the Skyrim array allocator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Element {
+    String = 2,
+    Int = 3,
+    Float = 4,
+    Bool = 5,
+}
+
+impl Element {
+    pub fn scalar(self) -> SlotType {
+        match self {
+            Self::String => SlotType::String,
+            Self::Int => SlotType::Int,
+            Self::Float => SlotType::Float,
+            Self::Bool => SlotType::Bool,
+        }
+    }
 }
 
 /// Read-only calls on the active object. A form ID is obtained at execution.
@@ -203,7 +225,10 @@ impl Program {
         let integer = |v| self.kind(v) == Some(SlotType::Int);
         let float = |v| self.kind(v) == Some(SlotType::Float);
         let string = |v| self.kind(v) == Some(SlotType::String);
-        let numeric = |v| self.kind(v).is_some() && !string(v);
+        let numeric = |v| integer(v) || float(v) || self.kind(v) == Some(SlotType::Bool);
+        let scalar = |v| numeric(v) || string(v);
+        let array_of = |array, value| matches!(self.kind(array), Some(SlotType::Array(element)) if self.kind(value) == Some(element.scalar()));
+        let array = |v| matches!(self.kind(v), Some(SlotType::Array(_)));
         let target = |index: i32| (index as usize) < self.steps.len();
 
         match (step.opcode, step.args.as_slice()) {
@@ -221,7 +246,7 @@ impl Program {
             (14, [dest @ Local(_), a]) => numeric(dest) && numeric(a),
             (15..=19, [dest @ Local(_), a, b]) => {
                 self.kind(dest) == Some(SlotType::Bool)
-                    && self.kind(a).is_some()
+                    && scalar(a)
                     && self.kind(a) == self.kind(b)
                     && (step.opcode == 15 || integer(a) || float(a))
             }
@@ -236,9 +261,16 @@ impl Program {
             }
             (27, [dest @ Local(_), a, b]) => string(dest) && string(a) && string(b),
             (29, [name @ Operand::Text(handle), value]) => {
-                string(name) && handle & 0xffff != 0 && self.kind(value).is_some()
+                string(name) && handle & 0xffff != 0 && scalar(value)
             }
-            (28, [Operand::PropertyHash(_), dest @ Local(_)]) => self.kind(dest).is_some(),
+            (28, [Operand::PropertyHash(_), dest @ Local(_)]) => scalar(dest),
+            (30, [dest @ Local(_), length]) => array(dest) && integer(length),
+            (31, [dest @ Local(_), source]) => integer(dest) && array(source),
+            (32, [dest @ Local(_), source, index]) => array_of(source, dest) && integer(index),
+            (33, [target, index, value]) => array_of(target, value) && integer(index),
+            (34 | 35, [source, dest @ Local(_), value, start]) => {
+                array_of(source, value) && integer(dest) && integer(start)
+            }
             (26, [value]) => self.kind(value) == Some(self.result),
             _ => false,
         }

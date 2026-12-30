@@ -22,7 +22,7 @@ const FLOAT_MINIMUM: f32 = 0.0001;
 fn wasm_type(kind: SlotType) -> ValType {
     match kind {
         SlotType::Float => ValType::F32,
-        SlotType::Int | SlotType::Bool | SlotType::String => ValType::I32,
+        SlotType::Int | SlotType::Bool | SlotType::String | SlotType::Array(_) => ValType::I32,
     }
 }
 
@@ -135,6 +135,42 @@ fn store_binary(f: &mut Function, opcode: u8, dst: u32, lhs: Operand, rhs: Opera
     f.instruction(&Op::LocalSet(dst));
 }
 
+fn scalar_tag(kind: SlotType) -> i32 {
+    match kind {
+        SlotType::Int => 0,
+        SlotType::Float => 1,
+        SlotType::Bool => 2,
+        SlotType::String => 4,
+        SlotType::Array(_) => unreachable!("expected a scalar"),
+    }
+}
+
+fn string_span(f: &mut Function, value: Operand) {
+    // Only locals and literals reach this path. Reloading has no side effects.
+    load(f, value);
+    f.instruction(&Op::I32Const(16));
+    f.instruction(&Op::I32ShrU);
+    load(f, value);
+    f.instruction(&Op::I32Const(0xffff));
+    f.instruction(&Op::I32And);
+}
+
+fn array_value(f: &mut Function, value: Operand, kind: SlotType) {
+    if kind == SlotType::String {
+        string_span(f, value);
+        return;
+    }
+
+    f.instruction(&Op::I32Const(scalar_tag(kind)));
+    load(f, value);
+    if kind == SlotType::Float {
+        f.instruction(&Op::I32ReinterpretF32);
+    } else if kind == SlotType::Bool {
+        f.instruction(&Op::I32Const(0));
+        f.instruction(&Op::I32Ne);
+    }
+}
+
 fn write_property(
     f: &mut Function,
     imports: &mut Imports,
@@ -142,26 +178,15 @@ fn write_property(
     value: Operand,
     kind: SlotType,
 ) {
-    let tag = match kind {
-        SlotType::Int => 0,
-        SlotType::Float => 1,
-        SlotType::Bool => 2,
-        SlotType::String => 4,
-    };
     // Writes use -1 for self and the original property name, unlike reads.
     f.instruction(&Op::I32Const(-1));
     f.instruction(&Op::I32Const((name >> 16) as i32));
     f.instruction(&Op::I32Const((name & 0xffff) as i32));
-    f.instruction(&Op::I32Const(tag));
-    load(f, value);
+    f.instruction(&Op::I32Const(scalar_tag(kind)));
     if kind == SlotType::String {
-        // Only locals and literals reach this path. Reloading has no side effects.
-        f.instruction(&Op::I32Const(16));
-        f.instruction(&Op::I32ShrU);
-        load(f, value);
-        f.instruction(&Op::I32Const(0xffff));
-        f.instruction(&Op::I32And);
+        string_span(f, value);
     } else {
+        load(f, value);
         if kind == SlotType::Float {
             f.instruction(&Op::I32ReinterpretF32);
         }
@@ -176,6 +201,60 @@ fn emit(f: &mut Function, imports: &mut Imports, program: &Program, step: &Step,
     use Operand::{Int, Local};
     match (step.opcode, step.args.as_slice()) {
         (0, []) => {}
+        (30, [dest @ Local(dst), length]) => {
+            let SlotType::Array(element) = kind(dest) else {
+                unreachable!("validated array destination");
+            };
+            f.instruction(&Op::I32Const(element as i32));
+            load(f, *length);
+            f.instruction(&Op::Call(imports.require(Host::ArrayCreate)));
+            f.instruction(&Op::LocalSet(*dst));
+        }
+        (31, [Local(dst), array]) => {
+            load(f, *array);
+            f.instruction(&Op::Call(imports.require(Host::ArrayLength)));
+            f.instruction(&Op::LocalSet(*dst));
+        }
+        (32, [dest @ Local(dst), array, index]) => {
+            load(f, *array);
+            load(f, *index);
+            let element = kind(dest);
+            if element == SlotType::String {
+                f.instruction(&Op::Call(imports.require(Host::ArrayGetString)));
+            } else {
+                f.instruction(&Op::I32Const(scalar_tag(element)));
+                f.instruction(&Op::Call(imports.require(Host::ArrayGet)));
+                if element == SlotType::Float {
+                    f.instruction(&Op::F32ReinterpretI32);
+                }
+            }
+            f.instruction(&Op::LocalSet(*dst));
+        }
+        (33, [array, index, value]) => {
+            load(f, *array);
+            load(f, *index);
+            array_value(f, *value, kind(value));
+            let host = if kind(value) == SlotType::String {
+                Host::ArraySetString
+            } else {
+                Host::ArraySet
+            };
+            f.instruction(&Op::Call(imports.require(host)));
+            f.instruction(&Op::Drop);
+        }
+        (34 | 35, [array, Local(dst), value, start]) => {
+            load(f, *array);
+            array_value(f, *value, kind(value));
+            load(f, *start);
+            f.instruction(&Op::I32Const(i32::from(step.opcode == 35)));
+            let host = if kind(value) == SlotType::String {
+                Host::ArrayFindString
+            } else {
+                Host::ArrayFind
+            };
+            f.instruction(&Op::Call(imports.require(host)));
+            f.instruction(&Op::LocalSet(*dst));
+        }
         (23, [Operand::Method(method), Local(dst), args @ ..]) => {
             f.instruction(&Op::Call(imports.require(Host::SelfForm)));
             for arg in args {
@@ -187,6 +266,7 @@ fn emit(f: &mut Function, imports: &mut Imports, program: &Program, step: &Step,
         }
         (28, [Operand::PropertyHash(hash), dest @ Local(dst)]) => {
             let host = match kind(dest) {
+                SlotType::Array(_) => unreachable!("array properties are unsupported"),
                 SlotType::String => Host::PropertyString,
                 SlotType::Float => Host::PropertyFloat,
                 SlotType::Int | SlotType::Bool => Host::PropertyInt,

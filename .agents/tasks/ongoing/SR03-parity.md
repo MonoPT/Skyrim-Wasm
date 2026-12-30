@@ -46,3 +46,7 @@ Continuing SR03 from c416158. Add bounded guest strings and self property writes
 Disk adapter and emitter now handle String slots, literals, equality, STRCAT and self PROPSET. All 8 Rust and 18 focused Python tests passed, including setter payloads for all four types and trap propagation. Next connect the packed adapter and check native guest execution.
 
 V4 borrows a separate 16 KiB literal buffer. Native comparison confirmed identical concatenation, return string and exactly one self property write. Invalid offsets, missing terminators, lengths and version mismatches were rejected. Reviewed the diff and updated the proposal and compatibility notes. Linux just check passed (9 Rust, 5 Xmake and 38 Python tests). Synthetic coverage reaches 28 of 36 opcode shapes within the documented subset. Windows, Skyrim and interpreter traces remain deferred. Next add array operations, then address remaining calls and suspension.
+
+Continuing from cf9e9ab. Implement array instructions 30–35 for typed primitive arrays in the shared compiler and packed caller. Test offline against host callbacks. Live validation stays deferred.
+
+Disk PEX path now lowers all six primitive array instructions. Nine Rust tests and 22 focused Python tests passed, including type rejection, search direction, Float bits and unsigned String offsets. Next wire four-operand instructions to the C++ caller.

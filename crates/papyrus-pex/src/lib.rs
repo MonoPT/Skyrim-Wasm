@@ -65,8 +65,12 @@ pub fn parse_scalar(bytes: &[u8]) -> Result<IntBody> {
 }
 
 fn slot_type(name: &[u8]) -> Result<papyrus_ir::SlotType> {
-    use papyrus_ir::SlotType;
+    use papyrus_ir::{Element, SlotType};
     match name.to_ascii_lowercase().as_slice() {
+        b"int[]" => Ok(SlotType::Array(Element::Int)),
+        b"float[]" => Ok(SlotType::Array(Element::Float)),
+        b"bool[]" => Ok(SlotType::Array(Element::Bool)),
+        b"string[]" => Ok(SlotType::Array(Element::String)),
         b"string" => Ok(SlotType::String),
         b"int" => Ok(SlotType::Int),
         b"float" => Ok(SlotType::Float),

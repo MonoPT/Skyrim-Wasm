@@ -10,6 +10,14 @@ pub(crate) enum Host {
     PropertyString,
     PropertySet,
     Concat,
+    ArrayCreate,
+    ArrayLength,
+    ArrayGet,
+    ArrayGetString,
+    ArraySet,
+    ArraySetString,
+    ArrayFind,
+    ArrayFindString,
     StringEqual,
 }
 
@@ -19,6 +27,14 @@ impl Host {
         use ValType::{F32, I32};
 
         match self {
+            Self::ArrayCreate => ("host_array_create", 2, Some(I32)),
+            Self::ArrayLength => ("host_array_length", 1, Some(I32)),
+            Self::ArrayGet => ("host_array_get_i32", 3, Some(I32)),
+            Self::ArrayGetString => ("host_array_get_str", 2, Some(I32)),
+            Self::ArraySet => ("host_array_set_i32", 4, Some(I32)),
+            Self::ArraySetString => ("host_array_set_str", 4, Some(I32)),
+            Self::ArrayFind => ("host_array_find", 5, Some(I32)),
+            Self::ArrayFindString => ("host_array_find_str", 5, Some(I32)),
             Self::PropertyString => ("host_prop_get_str", 2, Some(I32)),
             Self::PropertySet => ("host_prop_set", 6, None),
             Self::Concat => ("host_strcat", 2, Some(I32)),

@@ -54,6 +54,10 @@ def script(
         b"self",
         b"String",
         b"hi:",
+        b"Int[]",
+        b"Float[]",
+        b"Bool[]",
+        b"String[]",
     ]
     header = bytes.fromhex("fa57c0de03020001") + bytes(14) + words(len(names))
     strings = b"".join(words(len(name)) + name for name in names)
@@ -474,5 +478,127 @@ class GuestStrings(unittest.TestCase):
                 compile_pex(
                     script(
                         instruction, bytes([26]) + local(4), parent=parent, member=name
+                    )
+                )
+
+
+class PrimitiveArrays(unittest.TestCase):
+    def test_numeric_callbacks(self):
+        for array_type, scalar, raw_type, tag, value, bits, result in [
+            (17, 3, 3, 0, integer(-3), -3, -3),
+            (18, 9, 4, 1, floating(1.5), 0x3FC00000, 1.5),
+            (19, 8, 5, 2, bytes([5, 1]), 1, 1),
+        ]:
+            with self.subTest(array_type=array_type):
+                data = script(
+                    bytes([30]) + local(4) + integer(3),
+                    bytes([31]) + local(6) + local(4),
+                    bytes([33]) + local(4) + integer(2) + value,
+                    bytes([32]) + local(5) + local(4) + integer(2),
+                    bytes([34]) + local(4) + local(6) + local(5) + integer(0),
+                    bytes([35]) + local(4) + local(6) + value + integer(-1),
+                    bytes([26]) + local(5),
+                    parameter=array_type,
+                    accumulator=scalar,
+                    result=scalar,
+                )
+                store, module = host_module(data)
+                events = []
+
+                def record(name, returned):
+                    def callback(*args):
+                        events.append((name, args))
+                        return returned
+
+                    return callback
+
+                run = bind(
+                    store,
+                    module,
+                    {
+                        "host_array_create": record("create", 41),
+                        "host_array_length": record("length", 3),
+                        "host_array_set_i32": record("set", 1),
+                        "host_array_get_i32": record("get", bits),
+                        "host_array_find": record("find", 2),
+                    },
+                )
+                self.assertEqual(run(store, 0), result)
+                self.assertEqual(
+                    events,
+                    [
+                        ("create", (raw_type, 3)),
+                        ("length", (41,)),
+                        ("set", (41, 2, tag, bits)),
+                        ("get", (41, 2, tag)),
+                        ("find", (41, tag, bits, 0, 0)),
+                        ("find", (41, tag, bits, -1, 1)),
+                    ],
+                )
+
+    def test_string_search_spans(self):
+        data = script(
+            bytes([33]) + local(4) + integer(1) + literal(16),
+            bytes([32]) + local(5) + local(4) + integer(1),
+            bytes([35]) + local(4) + local(6) + local(5) + integer(-1),
+            bytes([26]) + local(6),
+            parameter=20,
+            accumulator=15,
+        )
+        store, module = host_module(data)
+        events = []
+
+        def write(handle, index, offset, length):
+            events.append((handle, index, offset, length))
+            return 1
+
+        def find(handle, offset, length, start, reverse):
+            events.append((handle, offset, length, start, reverse))
+            return -1
+
+        run = bind(
+            store,
+            module,
+            {
+                "host_array_set_str": write,
+                "host_array_get_str": lambda handle, index: -2147483645,
+                "host_array_find_str": find,
+            },
+        )
+        self.assertEqual(run(store, 42), -1)
+        self.assertEqual(events, [(42, 1, 1028, 3), (42, 32768, 3, -1, 1)])
+
+    def test_array_handle_return(self):
+        data = script(
+            bytes([30]) + local(5) + local(4),
+            bytes([26]) + local(5),
+            accumulator=17,
+            result=17,
+        )
+        store, module = host_module(data)
+        run = bind(store, module, {"host_array_create": lambda kind, length: 77})
+        self.assertEqual(run(store, 2), 77)
+
+    def test_rejects_mismatched_array_operations(self):
+        for instruction in [
+            bytes([30]) + local(5) + integer(1),
+            bytes([31]) + local(6) + local(5),
+            bytes([32]) + local(7) + local(4) + integer(0),
+            bytes([33]) + local(4) + floating(1) + integer(0),
+            bytes([34]) + local(4) + local(6) + literal(16) + integer(0),
+            bytes([35]) + local(4) + local(7) + integer(1) + integer(0),
+            bytes([14]) + local(5) + local(4),
+            bytes([29]) + local(13) + local(14) + local(4),
+        ]:
+            with (
+                self.subTest(opcode=instruction[0]),
+                self.assertRaises(subprocess.CalledProcessError),
+            ):
+                compile_pex(
+                    script(
+                        instruction,
+                        bytes([26]) + integer(0),
+                        parameter=17,
+                        parent=b"Quest",
                     )
                 )
