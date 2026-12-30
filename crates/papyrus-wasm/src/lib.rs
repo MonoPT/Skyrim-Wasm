@@ -16,12 +16,12 @@ pub fn compile(body: IntBody) -> Vec<u8> {
     function.instruction(&Instruction::LocalGet(0));
     function.instruction(&Instruction::I32Const(constant));
     function.instruction(&operation);
-    finish(function)
+    finish(function, &[ValType::I32], ValType::I32)
 }
 
-fn finish(mut function: Function) -> Vec<u8> {
+fn finish(mut function: Function, params: &[ValType], result: ValType) -> Vec<u8> {
     let mut types = TypeSection::new();
-    types.ty().function([ValType::I32], [ValType::I32]);
+    types.ty().function(params.iter().copied(), [result]);
 
     let mut functions = FunctionSection::new();
     functions.function(0);

@@ -30,3 +30,5 @@ Shared Program validation and Wasm emission now cover typed slots, integer arith
 2026-12-30. User requests integrating borrowed code directly into papyrus-pex, retaining attribution, and continuing to floating-point support. Baseline 9cebc61.
 
 Integrated the decoder and control-flow checks in lib.rs. All five PEX tests passed. No source-specific module references remain.
+
+Typed PEX and Wasm signatures now support multiple parameters and scalar results. All seven Rust tests and eight disk PEX tests passed. Checked float threshold comparisons, skipped division writes, NaN, signed zero, saturating casts and early branches. Next connect typed packed calls.

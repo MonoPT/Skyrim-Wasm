@@ -64,16 +64,26 @@ pub fn parse_scalar(bytes: &[u8]) -> Result<IntBody> {
     IntBody::from_opcode(operation.opcode, *rhs).ok_or(Error::Unsupported)
 }
 
-/// Read a single Int -> Int function and resolve local names before emission.
+fn slot_type(name: &[u8]) -> Result<papyrus_ir::SlotType> {
+    use papyrus_ir::SlotType;
+    match name.to_ascii_lowercase().as_slice() {
+        b"int" => Ok(SlotType::Int),
+        b"float" => Ok(SlotType::Float),
+        b"bool" => Ok(SlotType::Bool),
+        _ => Err(Error::Unsupported),
+    }
+}
+
+/// Read one scalar function and resolve local names before emission.
 pub fn parse_program(bytes: &[u8]) -> Result<papyrus_ir::Program> {
-    use papyrus_ir::{MAX_INSTRUCTIONS, MAX_SLOTS, Operand, Program, SlotType, Step};
+    use papyrus_ir::{MAX_INSTRUCTIONS, MAX_SLOTS, Operand, Program, Step};
     use std::collections::HashMap;
 
     let function = read_function(bytes)?;
+    let result = slot_type(function.return_type)?;
+    let parameter_count = function.params.len();
     if function.flags & !1 != 0
-        || !function.return_type.eq_ignore_ascii_case(b"int")
-        || function.params.len() != 1
-        || function.locals.len() >= MAX_SLOTS
+        || parameter_count + function.locals.len() > MAX_SLOTS
         || function.instructions.len() > MAX_INSTRUCTIONS
     {
         return Err(Error::Unsupported);
@@ -82,12 +92,7 @@ pub fn parse_program(bytes: &[u8]) -> Result<papyrus_ir::Program> {
     let mut names = HashMap::new();
     let mut slots = Vec::new();
     for variable in function.params.iter().chain(&function.locals) {
-        let kind = match variable.type_name.to_ascii_lowercase().as_slice() {
-            b"int" => SlotType::Int,
-            b"bool" => SlotType::Bool,
-            _ => return Err(Error::Unsupported),
-        };
-
+        let kind = slot_type(variable.type_name)?;
         let key = variable.name.to_ascii_lowercase();
         if key.is_empty() || names.insert(key, slots.len() as u32).is_some() {
             return Err(Error::Invalid);
@@ -114,6 +119,7 @@ pub fn parse_program(bytes: &[u8]) -> Result<papyrus_ir::Program> {
                         .ok_or(Error::Invalid)?;
                     Operand::Local(*slot)
                 }
+                Value::Float(value) => Operand::FloatBits(value.to_bits()),
                 Value::Integer(value) => Operand::Int(*value),
                 Value::Bool(value) => Operand::Bool(*value),
                 _ => return Err(Error::Unsupported),
@@ -123,7 +129,7 @@ pub fn parse_program(bytes: &[u8]) -> Result<papyrus_ir::Program> {
         steps.push(Step { opcode, args });
     }
 
-    Program::new(slots, steps).ok_or(Error::Unsupported)
+    Program::typed(slots, parameter_count, result, steps).ok_or(Error::Unsupported)
 }
 
 const OPCODE_ARGS: [usize; 36] = [

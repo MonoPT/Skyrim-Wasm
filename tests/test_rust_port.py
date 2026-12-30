@@ -17,17 +17,32 @@ def integer(value):
     return struct.pack(">Bi", 3, value)
 
 
+def floating(value):
+    return struct.pack(">Bf", 4, value)
+
+
 def local(index):
     return bytes([1]) + words(index)
 
 
-def script(*instructions):
-    names = [b"Probe", b"", b"Run", b"Int", b"input", b"acc", b"i", b"cond", b"Bool"]
+def script(*instructions, parameter=3, result=3, accumulator=3):
+    names = [
+        b"Probe",
+        b"",
+        b"Run",
+        b"Int",
+        b"input",
+        b"acc",
+        b"i",
+        b"cond",
+        b"Bool",
+        b"Float",
+    ]
     header = bytes.fromhex("fa57c0de03020001") + bytes(14) + words(len(names))
     strings = b"".join(words(len(name)) + name for name in names)
     # One object, unnamed state, one global function.
-    obj = words(1, 1, 0, 0, 1, 0, 0, 1, 1, 1, 2, 3, 1, 0, 0) + bytes([1])
-    obj += words(1, 4, 3, 3, 5, 3, 6, 3, 7, 8, len(instructions))
+    obj = words(1, 1, 0, 0, 1, 0, 0, 1, 1, 1, 2, result, 1, 0, 0) + bytes([1])
+    obj += words(1, 4, parameter, 3, 5, accumulator, 6, 3, 7, 8, len(instructions))
     obj += b"".join(instructions)
     return (
         header
@@ -137,3 +152,60 @@ class RustPortTests(unittest.TestCase):
                     bytes([26]) + acc,
                 )
                 self.assertEqual(execute(data, [2**31 - 1]), [expected])
+
+    def test_float_arithmetic_and_division_guard(self):
+        n, acc = local(4), local(5)
+        data = script(
+            bytes([13]) + acc + floating(99.0),
+            bytes([8]) + acc + floating(1.0) + n,
+            bytes([2]) + acc + acc + floating(3.0),
+            bytes([4]) + acc + acc + floating(1.0),
+            bytes([6]) + acc + acc + floating(2.0),
+            bytes([12]) + acc + acc,
+            bytes([26]) + acc,
+            parameter=9,
+            result=9,
+            accumulator=9,
+        )
+        inputs = [2.0, -0.0, 0.00001, float("nan"), 0.0001, -0.0001]
+        self.assertEqual(execute(data, inputs), [-5, -202, -202, -202, -20004, 19996])
+
+    def test_float_tolerance(self):
+        n, cond = local(4), local(7)
+        for opcode, expected in [
+            (15, [0, 1, 1, 1, 0, 0]),
+            (16, [1, 0, 0, 0, 0, 0]),
+            (17, [1, 1, 1, 1, 0, 0]),
+            (18, [0, 0, 0, 0, 1, 0]),
+            (19, [0, 1, 1, 1, 1, 0]),
+        ]:
+            with self.subTest(opcode=opcode):
+                data = script(
+                    bytes([opcode]) + cond + n + floating(0),
+                    bytes([26]) + cond,
+                    parameter=9,
+                    result=8,
+                )
+                inputs = [-0.001, -0.0001, 0.0, 0.0001, 0.001, float("nan")]
+                self.assertEqual(execute(data, inputs), expected)
+
+    def test_float_cast_and_truthiness(self):
+        n, acc, cond = local(4), local(5), local(7)
+        trunc = script(bytes([14]) + acc + n, bytes([26]) + acc, parameter=9)
+        self.assertEqual(
+            execute(trunc, [3.9, -3.9, float("nan"), float("inf"), -float("inf")]),
+            [3, -3, 0, 2**31 - 1, -(2**31)],
+        )
+        negated = script(
+            bytes([10]) + cond + n, bytes([26]) + cond, parameter=9, result=8
+        )
+        self.assertEqual(execute(negated, [-0.0, 0.1, float("nan")]), [1, 0, 0])
+
+        branch = script(
+            bytes([22]) + n + integer(2),
+            bytes([26]) + floating(1),
+            bytes([26]) + floating(0),
+            parameter=9,
+            result=9,
+        )
+        self.assertEqual(execute(branch, [-0.0, 0.1, float("nan")]), [0, 1, 1])

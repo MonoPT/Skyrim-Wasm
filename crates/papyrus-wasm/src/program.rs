@@ -1,14 +1,93 @@
-use papyrus_ir::{Operand, Program, Step};
+use papyrus_ir::{Operand, Program, SlotType, Step};
 use wasm_encoder::{BlockType, Function, Instruction as Op, ValType};
 
 fn load(f: &mut Function, value: Operand) {
     let op = match value {
         Operand::Local(index) => Op::LocalGet(index),
+        Operand::FloatBits(bits) => Op::F32Const(f32::from_bits(bits).into()),
         Operand::Int(value) => Op::I32Const(value),
         Operand::Bool(value) => Op::I32Const(i32::from(value)),
     };
 
     f.instruction(&op);
+}
+
+const FLOAT_MINIMUM: f32 = 0.0001;
+
+fn wasm_type(kind: SlotType) -> ValType {
+    match kind {
+        SlotType::Float => ValType::F32,
+        SlotType::Int | SlotType::Bool => ValType::I32,
+    }
+}
+
+fn store_float(f: &mut Function, opcode: u8, dst: u32, lhs: Operand, rhs: Operand) {
+    if opcode == 8 {
+        // Skip the store for tiny divisors and NaN, as the C++ translator does.
+        load(f, rhs);
+        f.instruction(&Op::F32Abs);
+        f.instruction(&Op::F32Const(FLOAT_MINIMUM.into()));
+        f.instruction(&Op::F32Ge);
+        f.instruction(&Op::If(BlockType::Empty));
+    }
+
+    load(f, lhs);
+    load(f, rhs);
+    let operation = match opcode {
+        2 => Op::F32Add,
+        4 => Op::F32Sub,
+        6 => Op::F32Mul,
+        8 => Op::F32Div,
+        15..=19 => {
+            // Papyrus compares the signed difference with a tolerance.
+            f.instruction(&Op::F32Sub);
+            if opcode == 15 {
+                f.instruction(&Op::F32Abs);
+            }
+
+            let threshold = if matches!(opcode, 16 | 19) {
+                -FLOAT_MINIMUM
+            } else {
+                FLOAT_MINIMUM
+            };
+            f.instruction(&Op::F32Const(threshold.into()));
+
+            match opcode {
+                16 => Op::F32Lt,
+                18 => Op::F32Gt,
+                19 => Op::F32Ge,
+                _ => Op::F32Le,
+            }
+        }
+        _ => unreachable!("validated floating-point opcode"),
+    };
+
+    f.instruction(&operation);
+    f.instruction(&Op::LocalSet(dst));
+    if opcode == 8 {
+        f.instruction(&Op::End);
+    }
+}
+
+fn cast(f: &mut Function, source: SlotType, destination: SlotType) {
+    use SlotType::{Bool, Float, Int};
+    match (source, destination) {
+        (Int | Bool, Float) => {
+            f.instruction(&Op::F32ConvertI32S);
+        }
+        (Float, Int) => {
+            f.instruction(&Op::I32TruncSatF32S);
+        }
+        (Float, Bool) => {
+            f.instruction(&Op::F32Const(0.0.into()));
+            f.instruction(&Op::F32Ne);
+        }
+        (Int, Bool) => {
+            f.instruction(&Op::I32Const(0));
+            f.instruction(&Op::I32Ne);
+        }
+        _ => {} // Same type or a canonical Bool promoted to Int.
+    }
 }
 
 fn store_binary(f: &mut Function, opcode: u8, dst: u32, lhs: Operand, rhs: Operand) {
@@ -51,11 +130,39 @@ fn store_binary(f: &mut Function, opcode: u8, dst: u32, lhs: Operand, rhs: Opera
     f.instruction(&Op::LocalSet(dst));
 }
 
-fn emit(f: &mut Function, step: &Step, pc: u32, depth: u32) {
+fn emit(f: &mut Function, program: &Program, step: &Step, depth: u32) {
+    let pc = program.slot_count();
+    let kind = |value| program.kind(value).expect("validated slot");
     use Operand::{Int, Local};
     match (step.opcode, step.args.as_slice()) {
         (0, []) => {}
-        (opcode, [Local(dst), lhs, rhs]) => store_binary(f, opcode, *dst, *lhs, *rhs),
+        (opcode, [Local(dst), lhs, rhs]) => {
+            if kind(lhs) == SlotType::Float {
+                store_float(f, opcode, *dst, *lhs, *rhs);
+            } else {
+                store_binary(f, opcode, *dst, *lhs, *rhs);
+            }
+        }
+        (10, [Local(dst), value]) => {
+            load(f, *value);
+            if kind(value) == SlotType::Float {
+                f.instruction(&Op::F32Const(0.0.into()));
+                f.instruction(&Op::F32Eq);
+            } else {
+                f.instruction(&Op::I32Eqz);
+            }
+            f.instruction(&Op::LocalSet(*dst));
+        }
+        (12, [Local(dst), value]) => {
+            load(f, *value);
+            f.instruction(&Op::F32Neg);
+            f.instruction(&Op::LocalSet(*dst));
+        }
+        (14, [dest @ Local(dst), value]) => {
+            load(f, *value);
+            cast(f, kind(value), kind(dest));
+            f.instruction(&Op::LocalSet(*dst));
+        }
         (11, [Local(dst), value]) => {
             f.instruction(&Op::I32Const(0));
             load(f, *value);
@@ -75,6 +182,7 @@ fn emit(f: &mut Function, step: &Step, pc: u32, depth: u32) {
             f.instruction(&Op::I32Const(*target));
             f.instruction(&Op::LocalSet(pc));
             load(f, *condition);
+            cast(f, kind(condition), SlotType::Bool);
             if step.opcode == 22 {
                 f.instruction(&Op::I32Eqz);
             }
@@ -95,8 +203,19 @@ pub fn compile_program(program: &Program) -> Vec<u8> {
     let steps = program.steps();
     let dispatch = steps.iter().any(|s| matches!(s.opcode, 20..=22));
     let pc = program.slot_count();
-    let locals = pc - 1 + u32::from(dispatch);
-    let mut f = Function::new([(locals, ValType::I32)]);
+    let params: Vec<_> = program
+        .parameters()
+        .iter()
+        .copied()
+        .map(wasm_type)
+        .collect();
+    let locals = program
+        .locals()
+        .iter()
+        .copied()
+        .map(wasm_type)
+        .chain(dispatch.then_some(ValType::I32));
+    let mut f = Function::new_with_locals_types(locals);
     let count = steps.len() as u32;
 
     if dispatch {
@@ -115,7 +234,7 @@ pub fn compile_program(program: &Program) -> Vec<u8> {
             f.instruction(&Op::End);
         }
 
-        emit(&mut f, step, pc, count - ip as u32 - 1);
+        emit(&mut f, program, step, count - ip as u32 - 1);
     }
 
     if dispatch {
@@ -123,5 +242,5 @@ pub fn compile_program(program: &Program) -> Vec<u8> {
         f.instruction(&Op::Unreachable);
     }
 
-    super::finish(f)
+    super::finish(f, &params, wasm_type(program.result()))
 }

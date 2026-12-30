@@ -1,4 +1,4 @@
-//! One Int parameter, one operation with a literal RHS, then RETURN.
+//! Validated scalar functions shared by the disk and packed adapters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IntBody {
     AddConstant(i32),
@@ -25,6 +25,7 @@ pub const MAX_SLOTS: usize = 256;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlotType {
     Int,
+    Float,
     Bool,
 }
 
@@ -32,6 +33,7 @@ pub enum SlotType {
 pub enum Operand {
     Local(u32),
     Int(i32),
+    FloatBits(u32),
     Bool(bool),
 }
 
@@ -44,6 +46,8 @@ pub struct Step {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Program {
+    parameter_count: usize,
+    result: SlotType,
     slots: Vec<SlotType>,
     steps: Vec<Step>,
 }
@@ -51,7 +55,21 @@ pub struct Program {
 impl Program {
     /// Slot zero is the Int parameter. All remaining slots start at zero.
     pub fn new(slots: Vec<SlotType>, steps: Vec<Step>) -> Option<Self> {
-        if slots.first() != Some(&SlotType::Int)
+        if slots.first() != Some(&SlotType::Int) {
+            return None;
+        }
+
+        Self::typed(slots, 1, SlotType::Int, steps)
+    }
+
+    /// Parameters precede zero-initialized locals in the same slot index space.
+    pub fn typed(
+        slots: Vec<SlotType>,
+        parameter_count: usize,
+        result: SlotType,
+        steps: Vec<Step>,
+    ) -> Option<Self> {
+        if parameter_count > slots.len()
             || slots.len() > MAX_SLOTS
             || steps.len() > MAX_INSTRUCTIONS
             || steps.last()?.opcode != 26
@@ -59,7 +77,12 @@ impl Program {
             return None;
         }
 
-        let program = Self { slots, steps };
+        let program = Self {
+            slots,
+            steps,
+            parameter_count,
+            result,
+        };
         if !program.steps.iter().all(|step| program.valid(step)) {
             return None;
         }
@@ -75,9 +98,22 @@ impl Program {
         self.slots.len() as u32
     }
 
-    fn kind(&self, value: &Operand) -> Option<SlotType> {
+    pub fn parameters(&self) -> &[SlotType] {
+        &self.slots[..self.parameter_count]
+    }
+
+    pub fn locals(&self) -> &[SlotType] {
+        &self.slots[self.parameter_count..]
+    }
+
+    pub fn result(&self) -> SlotType {
+        self.result
+    }
+
+    pub fn kind(&self, value: &Operand) -> Option<SlotType> {
         match value {
             Operand::Local(index) => self.slots.get(*index as usize).copied(),
+            Operand::FloatBits(_) => Some(SlotType::Float),
             Operand::Int(_) => Some(SlotType::Int),
             Operand::Bool(_) => Some(SlotType::Bool),
         }
@@ -86,6 +122,7 @@ impl Program {
     fn valid(&self, step: &Step) -> bool {
         use Operand::{Int, Local};
         let integer = |v| self.kind(v) == Some(SlotType::Int);
+        let float = |v| self.kind(v) == Some(SlotType::Float);
         let target = |index: i32| (index as usize) < self.steps.len();
 
         match (step.opcode, step.args.as_slice()) {
@@ -93,16 +130,25 @@ impl Program {
             (1 | 3 | 5 | 7 | 9, [dest @ Local(_), a, b]) => {
                 integer(dest) && integer(a) && integer(b)
             }
+            (2 | 4 | 6 | 8, [dest @ Local(_), a, b]) => float(dest) && float(a) && float(b),
+            (10, [dest @ Local(_), a]) => {
+                self.kind(dest) == Some(SlotType::Bool) && self.kind(a).is_some()
+            }
+            (12, [dest @ Local(_), a]) => float(dest) && float(a),
+            (14, [dest @ Local(_), a]) => self.kind(dest).is_some() && self.kind(a).is_some(),
             (11, [dest @ Local(_), a]) => integer(dest) && integer(a),
             (13, [dest @ Local(_), a]) => {
                 self.kind(dest).is_some() && self.kind(dest) == self.kind(a)
             }
             (15..=19, [dest @ Local(_), a, b]) => {
-                self.kind(dest) == Some(SlotType::Bool) && integer(a) && integer(b)
+                self.kind(dest) == Some(SlotType::Bool)
+                    && self.kind(a).is_some()
+                    && self.kind(a) == self.kind(b)
+                    && (step.opcode == 15 || self.kind(a) != Some(SlotType::Bool))
             }
             (20, [Int(index)]) => target(*index),
             (21 | 22, [condition, Int(index)]) => self.kind(condition).is_some() && target(*index),
-            (26, [value]) => integer(value),
+            (26, [value]) => self.kind(value) == Some(self.result),
             _ => false,
         }
     }
