@@ -3390,8 +3390,8 @@ std::optional<std::vector<std::uint8_t>> TranslateRustScalar(const PackedFunctio
     }
 
     std::vector<Instruction> body;
-    if (!DecodeInstructions(fn, body, nullptr) || body.size() != 2 ||
-        body[0].opcode != Opcode::kIadd || body[1].opcode != Opcode::kReturn) {
+    if (!DecodeInstructions(fn, body, nullptr) || body.size() != 2 || body[0].operand_count != 3 ||
+        body[1].opcode != Opcode::kReturn) {
         return std::nullopt;
     }
 
@@ -3404,7 +3404,12 @@ std::optional<std::vector<std::uint8_t>> TranslateRustScalar(const PackedFunctio
         return std::nullopt;
     }
 
-    const auto module = skyrim_compile_add_v1(1, args[2].int_value);
+    const auto module =
+        skyrim_compile_int_v1(1, static_cast<std::uint8_t>(body[0].opcode), args[2].int_value);
+    if (module.status == 3) {
+        return std::nullopt;
+    }
+
     if (module.status != 0 || module.length == 0 || module.length > sizeof(module.bytes)) {
         throw std::runtime_error("Rust scalar module generation failed");
     }

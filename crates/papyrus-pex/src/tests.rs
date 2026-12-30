@@ -1,6 +1,6 @@
 use super::*;
 
-fn fixture() -> Vec<u8> {
+fn fixture(opcode: u8) -> Vec<u8> {
     let mut bytes = vec![0xfa, 0x57, 0xc0, 0xde, 3, 2, 0, 1];
     bytes.extend([0; 14]); // timestamp and three empty strings
     bytes.extend([0, 6]);
@@ -17,7 +17,7 @@ fn fixture() -> Vec<u8> {
     bytes.extend([0, 2, 0, 3, 0, 1, 0, 0, 0, 0, 0]);
     bytes.extend([0, 1, 0, 4, 0, 3, 0, 1, 0, 5, 0, 3]);
 
-    bytes.extend([0, 2, 1, 1, 0, 5, 1, 0, 4, 3]);
+    bytes.extend([0, 2, opcode, 1, 0, 5, 1, 0, 4, 3]);
     bytes.extend((-7_i32).to_be_bytes());
     bytes.extend([26, 1, 0, 5]);
 
@@ -26,7 +26,7 @@ fn fixture() -> Vec<u8> {
 
 #[test]
 fn emits_the_same_module_as_the_bridge_input() {
-    let body = parse_scalar(&fixture()).unwrap();
+    let body = parse_scalar(&fixture(1)).unwrap();
     assert_eq!(body, IntBody::AddConstant(-7));
     assert_eq!(
         papyrus_wasm::compile(body),
@@ -36,7 +36,7 @@ fn emits_the_same_module_as_the_bridge_input() {
 
 #[test]
 fn rejects_partial_or_ambiguous_scripts() {
-    let mut bytes = fixture();
+    let mut bytes = fixture(1);
     for end in 0..bytes.len() {
         assert_eq!(parse_scalar(&bytes[..end]), Err(Error::Truncated));
     }
@@ -50,4 +50,11 @@ fn rejects_partial_or_ambiguous_scripts() {
 
     *bytes.last_mut().unwrap() = 99;
     assert_eq!(parse_scalar(&bytes), Err(Error::Invalid));
+}
+
+#[test]
+fn distinguishes_integer_arithmetic_from_float_opcodes() {
+    assert_eq!(parse_scalar(&fixture(3)), Ok(IntBody::SubtractConstant(-7)));
+    assert_eq!(parse_scalar(&fixture(5)), Ok(IntBody::MultiplyConstant(-7)));
+    assert_eq!(parse_scalar(&fixture(2)), Err(Error::Unsupported));
 }

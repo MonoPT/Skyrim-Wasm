@@ -13,4 +13,6 @@ Queued 2026-12-30. See the [shared Rust proposal](../../../docs/proposals/shared
 
 ## Decisions and handoff
 
-Pending. Start by confirming the dependency and capturing the current fixture behavior.
+Started 2026-12-30. Batch 2 begins with ISUB and IMUL alongside IADD. Baseline e92f7f5 passes scalar addition through both inputs.
+
+Completed the first arithmetic slice on Linux. The Xmake bridge comparison passed IADD, ISUB and IMUL against C++ with negative, zero and wrapping inputs. A separate disk experiment ran 60 Wasmtime cases (three opcodes, four signed constants and five arguments) against wrapping i32 arithmetic. Float opcode rejection is covered. These are synthetic inputs. Next extend the IR beyond one temporary before division guards and control flow. SR04 runtime migration remains pending.

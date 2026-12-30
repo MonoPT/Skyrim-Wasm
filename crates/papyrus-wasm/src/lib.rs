@@ -16,14 +16,15 @@ pub fn compile(body: IntBody) -> Vec<u8> {
     exports.export("run", ExportKind::Func, 0);
 
     let mut function = Function::new([]);
-    match body {
-        IntBody::AddConstant(value) => {
-            function.instruction(&Instruction::LocalGet(0));
-            function.instruction(&Instruction::I32Const(value));
-            function.instruction(&Instruction::I32Add);
-        }
-    }
+    let (constant, operation) = match body {
+        IntBody::AddConstant(value) => (value, Instruction::I32Add),
+        IntBody::SubtractConstant(value) => (value, Instruction::I32Sub),
+        IntBody::MultiplyConstant(value) => (value, Instruction::I32Mul),
+    };
 
+    function.instruction(&Instruction::LocalGet(0));
+    function.instruction(&Instruction::I32Const(constant));
+    function.instruction(&operation);
     function.instruction(&Instruction::End);
     let mut code = CodeSection::new();
     code.function(&function);
@@ -40,7 +41,13 @@ pub fn compile(body: IntBody) -> Vec<u8> {
 #[test]
 fn signed_constants_validate() {
     for value in [i32::MIN, -7, 0, i32::MAX] {
-        let bytes = compile(IntBody::AddConstant(value));
-        wasmparser::validate(&bytes).unwrap();
+        for body in [
+            IntBody::AddConstant(value),
+            IntBody::SubtractConstant(value),
+            IntBody::MultiplyConstant(value),
+        ] {
+            let bytes = compile(body);
+            wasmparser::validate(&bytes).unwrap();
+        }
     }
 }

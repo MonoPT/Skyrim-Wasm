@@ -4,6 +4,8 @@
 
 The inspector recognizes all 36 Skyrim opcode layouts. The C++ translator (`src/runtime/pex_translator.cpp`) accepts all 36 opcodes (`Int`, `Float`, `Bool`, `String`, `Object`, and `Array` parameters/locals/members/returns, plus `None`), with a general `br_table` CFG relooper and a resumable state-machine mode (`TranslateResumableFunction`) for latent and Papyrus-to-Papyrus calls. Each row gives the number of fixed operands. Calls also have a tagged argument count and argument values. Reading an instruction does not prove execution matches Skyrim.
 
+The experimental [Rust compiler](../../crates/papyrus-wasm/src/lib.rs) supports a narrower shape. Both PEX and packed inputs accept IADD, ISUB or IMUL with one Int parameter on the left, an Int literal on the right, and RETURN of the resulting temporary. The [bridge test](../../tests/rust_bridge.cpp) compares synthetic packed inputs with the C++ translator under Wasmtime. Other shapes and resumable functions remain outside Rust coverage.
+
 | ID | Opcode | Fixed | Translation boundary |
 | ---: | --- | ---: | --- |
 | 0 | NOP | 0 | No-op |

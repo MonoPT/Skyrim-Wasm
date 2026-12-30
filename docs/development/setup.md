@@ -153,7 +153,7 @@ Use Rust 2024 (Cargo and rustfmt, Rust 1.85 or newer). Run `cargo test --workspa
 
 On Windows x64, configure `xmake f -m release --rust_probe=y` and build `xmake build skyrim-wasm-plugin` with the MSVC Rust toolchain. This opt-in build tries Rust only for an already eligible `RustPortProbe.Run`. Compile [the probe](../../tests/RustPortProbe.psc) for a disposable test profile and call Run(35). Check for both the Rust selection log and 42. A correct value alone could come from C++. Disable with `--rust_probe=n`. Windows and in-game behavior await verification.
 
-The Rust compiler receives the decoded constant by value. Its V1 C result is a 32-bit status, a 32-bit length and 64 inline bytes owned by the caller. No VM pointers, Rust heap allocations or exceptions cross the interface. Unsupported bodies stay on the original path.
+The Rust compiler receives the decoded opcode and constant by value. Its V1 C result is a 32-bit status, a 32-bit length and 64 inline bytes owned by the caller. No VM pointers, Rust heap allocations or exceptions cross the interface. Unsupported bodies stay on the original path.
 
 The independent PEX reader follows the big-endian layout in [Mudcrab's parser](https://github.com/Mudcrab-Team/mudcrab/blob/f3811df10becf379a9f02a86bf6b30227cc00d7d/crates/converter/src/script.rs). It accepts a narrow Skyrim 3.2 fixture with one object, one unnamed state, one Int function, one Int parameter and one Int temporary. It rejects debug sections, fields, properties, additional functions and unsupported instructions. The tests use self-authored data.
 

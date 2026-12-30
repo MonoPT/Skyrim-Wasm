@@ -1,7 +1,8 @@
 use papyrus_ir::IntBody;
 
 /// V1 returns a small module by value. No borrowed pointers or release calls.
-/// A zero length means failure. Status 1 means ABI mismatch, 2 internal failure.
+/// A zero length means failure. Status 1 means ABI mismatch, 2 internal failure,
+/// and 3 an unsupported opcode.
 #[repr(C)]
 pub struct ModuleV1 {
     status: u32,
@@ -13,6 +14,11 @@ const _: () = assert!(size_of::<ModuleV1>() == 72);
 
 #[unsafe(no_mangle)]
 pub extern "C" fn skyrim_compile_add_v1(version: u32, constant: i32) -> ModuleV1 {
+    skyrim_compile_int_v1(version, 1, constant)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn skyrim_compile_int_v1(version: u32, opcode: u8, constant: i32) -> ModuleV1 {
     let mut result = ModuleV1 {
         status: 1,
         length: 0,
@@ -23,10 +29,13 @@ pub extern "C" fn skyrim_compile_add_v1(version: u32, constant: i32) -> ModuleV1
         return result;
     }
 
+    let Some(body) = IntBody::from_opcode(opcode, constant) else {
+        result.status = 3;
+        return result;
+    };
+
     result.status = 2;
-    let Ok(module) =
-        std::panic::catch_unwind(|| papyrus_wasm::compile(IntBody::AddConstant(constant)))
-    else {
+    let Ok(module) = std::panic::catch_unwind(|| papyrus_wasm::compile(body)) else {
         return result;
     };
 

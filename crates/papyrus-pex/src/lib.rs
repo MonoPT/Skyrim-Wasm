@@ -141,7 +141,8 @@ pub fn parse_scalar(bytes: &[u8]) -> Result<IntBody> {
         return Err(Error::Invalid);
     }
 
-    reader.expect(&[0, 2, 1])?;
+    reader.expect(&[0, 2])?;
+    let opcode = reader.take(1)?[0];
     reader.identifier(temporary)?;
     reader.identifier(parameter)?;
     reader.expect(&[3])?;
@@ -153,7 +154,7 @@ pub fn parse_scalar(bytes: &[u8]) -> Result<IntBody> {
         return Err(Error::Invalid);
     }
 
-    Ok(IntBody::AddConstant(constant))
+    IntBody::from_opcode(opcode, constant).ok_or(Error::Unsupported)
 }
 
 #[cfg(test)]

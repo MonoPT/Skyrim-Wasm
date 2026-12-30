@@ -132,7 +132,7 @@ function Test-Formatting {
     Invoke-ProjectTool "$bin/ruff" @('check', 'tools', 'tests')
     Invoke-ProjectTool "$bin/clang-format" (@('--dry-run', '--Werror') + $nativeSources + $nativeHeaders)
     Invoke-ProjectTool "$bin/clang-tidy" ($portableNativeSources + @(
-        '--header-filter=(guest_call|pex_translator|selection)\.h$', '--', '-std=c++20', '-Isrc/runtime',
+        '--header-filter=(guest_call|pex_translator|rust_bridge|selection)\.h$', '--', '-std=c++20', '-DSKYRIM_RUST_COMPILER', '-Isrc/runtime',
         '-isystem', ".tools/wasmtime-$platform/include"
     ))
 }
