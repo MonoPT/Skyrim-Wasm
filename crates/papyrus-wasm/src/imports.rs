@@ -8,6 +8,8 @@ pub(crate) enum Host {
     Suspend,
     SelfForm,
     Method(SelfMethod),
+    PropertyObject,
+    MemberObject,
     PropertyInt,
     PropertyFloat,
     PropertyString,
@@ -51,6 +53,8 @@ impl Host {
             Self::Method(QuestCompleted) => ("host_is_quest_completed", 1, Some(I32)),
             Self::Method(GlobalValue) => ("host_read_global_f32", 1, Some(F32)),
             Self::Method(PositionZ) => ("host_get_ref_pos_z", 1, Some(F32)),
+            Self::PropertyObject => ("host_prop_get_obj", 2, Some(I32)),
+            Self::MemberObject => ("host_read_member_obj", 1, Some(I32)),
             Self::PropertyInt => ("host_prop_get_i32", 2, Some(I32)),
             Self::PropertyFloat => ("host_prop_get_f32", 2, Some(F32)),
         }

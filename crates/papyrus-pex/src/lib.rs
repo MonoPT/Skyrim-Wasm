@@ -67,6 +67,11 @@ pub fn parse_scalar(bytes: &[u8]) -> Result<IntBody> {
 fn slot_type(name: &[u8]) -> Result<papyrus_ir::SlotType> {
     use papyrus_ir::{Element, SlotType};
     match name.to_ascii_lowercase().as_slice() {
+        b"object" | b"form" | b"actor" | b"objectreference" | b"quest" | b"globalvariable" => {
+            Ok(SlotType::Object)
+        }
+        b"object[]" | b"form[]" | b"actor[]" | b"objectreference[]" | b"quest[]"
+        | b"globalvariable[]" => Ok(SlotType::Array(Element::Object)),
         b"int[]" => Ok(SlotType::Array(Element::Int)),
         b"float[]" => Ok(SlotType::Array(Element::Float)),
         b"bool[]" => Ok(SlotType::Array(Element::Bool)),
@@ -122,6 +127,15 @@ fn scalar(
 
 /// Read one scalar function and resolve local names before emission.
 pub fn parse_program(bytes: &[u8]) -> Result<papyrus_ir::Program> {
+    parse(bytes, false)
+}
+
+/// Resolve additional method and property requests for a host that can suspend.
+pub fn parse_resumable(bytes: &[u8]) -> Result<papyrus_ir::Program> {
+    parse(bytes, true)
+}
+
+fn parse(bytes: &[u8], resumable: bool) -> Result<papyrus_ir::Program> {
     use papyrus_ir::{MAX_INSTRUCTIONS, MAX_SLOTS, Operand, Program, Step};
     use std::collections::HashMap;
 
@@ -179,25 +193,38 @@ pub fn parse_program(bytes: &[u8]) -> Result<papyrus_ir::Program> {
                 return Err(Error::Unsupported);
             };
 
-            // Global functions have no active receiver.
-            if function.flags & 1 != 0
-                || !receiver.eq_ignore_ascii_case(b"self")
-                || name.is_empty()
-                || name.contains(&0)
-                || instruction.varargs.len() > 1
-            {
+            let is_self = receiver.eq_ignore_ascii_case(b"self");
+            if (is_self && function.flags & 1 != 0) || name.is_empty() || name.contains(&0) {
                 return Err(Error::Unsupported);
             }
-
-            let operation = if opcode == 23 {
-                Operand::Method(self_method(function.parent, name)?)
-            } else if opcode == 29 {
-                literals.append(name).ok_or(Error::Unsupported)?
-            } else {
-                Operand::PropertyHash(property_hash(name))
+            let value = match destination {
+                Value::None if opcode == 23 => Operand::Discard,
+                _ => scalar(&mut literals, destination, &names)?,
             };
-            args.push(operation);
-            args.push(scalar(&mut literals, destination, &names)?);
+            let value_type = match value {
+                Operand::Local(index) => Some(slots[index as usize]),
+                _ => None,
+            };
+            let array = matches!(value_type, Some(papyrus_ir::SlotType::Array(_)));
+            let fast_method = self_method(function.parent, name).ok().filter(|_| is_self);
+            if resumable && (!is_self || array || (opcode == 23 && fast_method.is_none())) {
+                args.push(literals.append(name).ok_or(Error::Unsupported)?);
+                args.push(if is_self {
+                    Operand::Receiver(0)
+                } else {
+                    scalar(&mut literals, &instruction.args[1], &names)?
+                });
+            } else {
+                if !is_self || array {
+                    return Err(Error::Unsupported);
+                }
+                args.push(match opcode {
+                    23 => Operand::Method(fast_method.ok_or(Error::Unsupported)?),
+                    29 => literals.append(name).ok_or(Error::Unsupported)?,
+                    _ => Operand::PropertyHash(property_hash(name)),
+                });
+            }
+            args.push(value);
             &instruction.varargs
         } else {
             &instruction.args

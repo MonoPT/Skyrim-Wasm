@@ -7,7 +7,8 @@ use wasm_encoder::{BlockType, Function, Instruction as Op, ValType};
 
 fn load(f: &mut Function, value: Operand) {
     let op = match value {
-        Operand::Discard | Operand::Method(_) | Operand::PropertyHash(_) => {
+        Operand::MemberArray(index, _) => Op::I32Const(-(index as i32)),
+        Operand::Receiver(_) | Operand::Discard | Operand::Method(_) | Operand::PropertyHash(_) => {
             unreachable!("host metadata is not a scalar")
         }
         Operand::Local(index) => Op::LocalGet(index),
@@ -25,7 +26,11 @@ const FLOAT_MINIMUM: f32 = 0.0001;
 fn wasm_type(kind: SlotType) -> ValType {
     match kind {
         SlotType::Float => ValType::F32,
-        SlotType::Int | SlotType::Bool | SlotType::String | SlotType::Array(_) => ValType::I32,
+        SlotType::Object
+        | SlotType::Int
+        | SlotType::Bool
+        | SlotType::String
+        | SlotType::Array(_) => ValType::I32,
     }
 }
 
@@ -144,6 +149,7 @@ fn host_tag(kind: SlotType) -> i32 {
         SlotType::Float => 1,
         SlotType::Bool => 2,
         SlotType::String => 4,
+        SlotType::Object => 5,
         SlotType::Array(_) => 6,
     }
 }
@@ -178,11 +184,21 @@ fn write_property(
     f: &mut Function,
     imports: &mut Imports,
     name: u32,
+    receiver: Operand,
     value: Operand,
     kind: SlotType,
 ) {
     // Writes use -1 for self and the original property name, unlike reads.
-    f.instruction(&Op::I32Const(-1));
+    match receiver {
+        Operand::Receiver(0) => {
+            f.instruction(&Op::I32Const(-1));
+        }
+        Operand::Receiver(index) => {
+            f.instruction(&Op::I32Const(index as i32));
+            f.instruction(&Op::Call(imports.require(Host::MemberObject)));
+        }
+        local => load(f, local),
+    }
     f.instruction(&Op::I32Const((name >> 16) as i32));
     f.instruction(&Op::I32Const((name & 0xffff) as i32));
     f.instruction(&Op::I32Const(host_tag(kind)));
@@ -209,7 +225,9 @@ fn emit(
     use Operand::{Int, Local};
     match (step.opcode, step.args.as_slice()) {
         (0, []) => {}
-        (24 | 25, _) => calls::emit_call(f, imports, step, kind, None),
+        (23 | 28, [Operand::Text(_), ..]) | (24 | 25, _) => {
+            calls::emit_call(f, imports, step, kind, None)
+        }
         (30, [dest @ Local(dst), length]) => {
             let SlotType::Array(element) = kind(dest) else {
                 unreachable!("validated array destination");
@@ -277,6 +295,7 @@ fn emit(
             let host = match kind(dest) {
                 SlotType::Array(_) => unreachable!("array properties are unsupported"),
                 SlotType::String => Host::PropertyString,
+                SlotType::Object => Host::PropertyObject,
                 SlotType::Float => Host::PropertyFloat,
                 SlotType::Int | SlotType::Bool => Host::PropertyInt,
             };
@@ -288,7 +307,10 @@ fn emit(
             f.instruction(&Op::LocalSet(*dst));
         }
         (29, [Operand::Text(name), value]) => {
-            write_property(f, imports, *name, *value, kind(value));
+            write_property(f, imports, *name, Operand::Receiver(0), *value, kind(value));
+        }
+        (29, [Operand::Text(name), receiver, value]) => {
+            write_property(f, imports, *name, *receiver, *value, kind(value));
         }
         (opcode, [Local(dst), lhs, rhs]) if kind(lhs) == SlotType::String => {
             let host = if opcode == 27 {

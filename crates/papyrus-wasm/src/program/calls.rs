@@ -53,9 +53,10 @@ pub(super) fn emit_call(
     kind: impl Fn(&Operand) -> SlotType,
     resume_at: Option<u32>,
 ) {
-    let (class, name, dst, args) = match (step.opcode, step.args.as_slice()) {
-        (24, [name, dst, args @ ..]) => (None, name, dst, args),
-        (25, [class, name, dst, args @ ..]) => (Some(class), name, dst, args),
+    let (class, receiver, name, dst, args) = match (step.opcode, step.args.as_slice()) {
+        (23 | 28, [name, receiver, dst, args @ ..]) => (None, Some(*receiver), name, dst, args),
+        (24, [name, dst, args @ ..]) => (None, None, name, dst, args),
+        (25, [class, name, dst, args @ ..]) => (Some(class), None, name, dst, args),
         _ => unreachable!("validated call"),
     };
     for (index, arg) in args.iter().enumerate() {
@@ -67,24 +68,34 @@ pub(super) fn emit_call(
     } else {
         Some(kind(dst))
     };
-    let host = if resume_at.is_some() {
+    if resume_at.is_some() {
         f.instruction(&Op::I32Const(i32::from(class.is_some())));
-        f.instruction(&Op::I32Const(if class.is_some() { 1 } else { 2 }));
-        f.instruction(&Op::I32Const(0));
-        if let Some(class) = class {
-            span(f, *class);
-        } else {
-            f.instruction(&Op::I32Const(0));
-            f.instruction(&Op::I32Const(0));
-        }
-        Host::Suspend
-    } else if let Some(class) = class {
+    }
+    if class.is_none() || resume_at.is_some() {
+        let property = step.opcode == 28;
+        let (tag, handle) = match receiver {
+            None if class.is_some() => (1, Operand::Int(0)),
+            None => (2, Operand::Int(0)),
+            Some(Operand::Receiver(0)) => (if property { 4 } else { 0 }, Operand::Int(0)),
+            Some(Operand::Receiver(index)) => {
+                (if property { 5 } else { 1 }, Operand::Int(index as i32))
+            }
+            Some(local) => (if property { 6 } else { 3 }, local),
+        };
+        f.instruction(&Op::I32Const(tag));
+        load(f, handle);
+    }
+    if let Some(class) = class {
         span(f, *class);
+    } else if resume_at.is_some() {
+        f.instruction(&Op::I32Const(0));
+        f.instruction(&Op::I32Const(0));
+    }
+    let host = if resume_at.is_some() {
+        Host::Suspend
+    } else if class.is_some() {
         Host::NativeStatic
     } else {
-        // Receiver kind 2 selects the active instance's parent.
-        f.instruction(&Op::I32Const(2));
-        f.instruction(&Op::I32Const(0));
         Host::NativeMethod
     };
     span(f, *name);

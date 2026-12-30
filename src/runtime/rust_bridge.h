@@ -131,7 +131,9 @@ extern "C" std::int32_t skyrim_compile_program_v6(std::uint32_t version, const R
                                                   std::uint8_t mode);
 
 // V7 borrows one flag per instruction for resumable compilation. Only
-// CALLPARENT and CALLSTATIC may set 1. Zero preserves V6 suspension.
+// generic method, parent and static calls may set 1. Zero requests suspension.
+// Tag 18 carries a receiver (0 self, >=2 member). Tags 21..25 carry member
+// array indices by element type. Object slots use 1 and object arrays use 11.
 struct RustCallPolicyV7 {
     std::uint8_t synchronous[256];
 };

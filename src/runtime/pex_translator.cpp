@@ -3444,9 +3444,91 @@ std::optional<RustSelfMethod> ResolveRustMethod(std::string_view type, std::stri
     return std::nullopt;
 }
 
-bool IsRustSlotType(std::uint64_t type) {
-    return IsSupportedScalarType(type) || type == kRawTypeString ||
-           (type >= kRawTypeStringArray && type <= kRawTypeBoolArray);
+std::uint8_t RustSlotType(std::uint64_t type) {
+    // Type-info pointer values stay in the VM. Only their handle category crosses.
+    if (IsObjectRawType(type)) {
+        return kRawTypeObject;
+    }
+    if (IsArrayRawType(type) && ArrayElementRawType(type) == kRawTypeObject) {
+        return kRawTypeObjectArray;
+    }
+    if (IsSupportedScalarType(type) || type == kRawTypeString ||
+        (type >= kRawTypeStringArray && type <= kRawTypeBoolArray)) {
+        return static_cast<std::uint8_t>(type);
+    }
+    return 0;
+}
+
+std::optional<RustOperandV2> RustValue(const PackedFunctionView &fn, const Operand &value,
+                                       RustTextV4 &text) {
+    if (value.kind == ArgKind::kMember && value.local_index >= 2 &&
+        value.local_index <= INT32_MAX) {
+        const auto type = RustSlotType(GetMemberRawType(fn, value.local_index).value_or(0));
+        if (type >= kRawTypeObjectArray && type <= kRawTypeBoolArray) {
+            return RustOperandV2{static_cast<std::uint32_t>(type) + 10U,
+                                 static_cast<std::int32_t>(value.local_index)};
+        }
+    }
+    return RustScalarOperand(value, static_cast<std::uint32_t>(fn.var_raw_types.size()), text);
+}
+
+bool EncodeRustDispatch(const PackedFunctionView &fn, const Instruction &ins, RustStepV6 &step,
+                        RustTextV4 &text, NativeCallFilter filter, void *filter_data,
+                        std::uint8_t &synchronous) {
+    const auto &name = ins.operands[0];
+    const auto &receiver = ins.operands[1];
+    const auto &dst = ins.operands[2];
+    if (name.kind != ArgKind::kString || !name.string_value || !*name.string_value ||
+        ins.call_args.size() > 32) {
+        return false;
+    }
+    const auto method = RustValue(fn, name, text);
+    if (!method) {
+        return false;
+    }
+    step.args[step.count++] = *method;
+    NativeCallQuery query{};
+    query.fn_name = name.string_value;
+    if ((receiver.kind == ArgKind::kMember && receiver.local_index == 0) ||
+        (receiver.kind == ArgKind::kString && receiver.string_value &&
+         EqualsIgnoreCase(receiver.string_value, "self"))) {
+        query.receiver_is_self = true;
+        query.class_name = fn.object_name;
+        step.args[step.count++] = {18, 0};
+    } else if (receiver.kind == ArgKind::kMember && receiver.local_index >= 2 &&
+               receiver.local_index <= INT32_MAX) {
+        query.member_index = receiver.local_index;
+        step.args[step.count++] = {18, static_cast<std::int32_t>(receiver.local_index)};
+    } else if (receiver.kind == ArgKind::kLocal && receiver.local_index < fn.var_raw_types.size() &&
+               IsObjectRawType(fn.var_raw_types[receiver.local_index])) {
+        query.member_index = receiver.local_index;
+        if (receiver.local_index < fn.var_type_names.size()) {
+            query.class_name = fn.var_type_names[receiver.local_index];
+        }
+        step.args[step.count++] = {6, static_cast<std::int32_t>(receiver.local_index)};
+    } else {
+        return false;
+    }
+    if (dst.kind == ArgKind::kNone && ins.opcode == Opcode::kCallMethod) {
+        step.args[step.count++] = {0, 0};
+    } else {
+        const auto value = RustValue(fn, dst, text);
+        if (!value) {
+            return false;
+        }
+        step.args[step.count++] = *value;
+    }
+    for (const auto &arg : ins.call_args) {
+        const auto value = RustValue(fn, arg, text);
+        if (!value) {
+            return false;
+        }
+        step.args[step.count++] = *value;
+    }
+    if (ins.opcode == Opcode::kCallMethod && filter) {
+        synchronous = filter(filter_data, query) ? 1 : 0;
+    }
+    return true;
 }
 
 bool EncodeRustHost(const PackedFunctionView &fn, const Instruction &ins, RustStepV6 &step,
@@ -3510,7 +3592,7 @@ std::optional<std::vector<std::uint8_t>> CompileRustProgram(const PackedFunction
                                                             bool resumable, NativeCallFilter filter,
                                                             void *filter_data) {
     if (fn.param_count > fn.var_raw_types.size() || fn.var_raw_types.size() > 256 ||
-        !IsRustSlotType(fn.return_raw_type)) {
+        !RustSlotType(fn.return_raw_type)) {
         return std::nullopt;
     }
 
@@ -3521,11 +3603,11 @@ std::optional<std::vector<std::uint8_t>> CompileRustProgram(const PackedFunction
     input.slot_count = static_cast<std::uint32_t>(fn.var_raw_types.size());
     for (std::size_t i = 0; i < fn.var_raw_types.size(); ++i) {
         const auto type = fn.var_raw_types[i];
-        if (!IsRustSlotType(type)) {
+        if (!RustSlotType(type)) {
             return std::nullopt;
         }
 
-        input.types[i] = static_cast<std::uint8_t>(type);
+        input.types[i] = RustSlotType(type);
     }
 
     std::vector<Instruction> body;
@@ -3544,7 +3626,19 @@ std::optional<std::vector<std::uint8_t>> CompileRustProgram(const PackedFunction
 
         if (ins.opcode == Opcode::kCallMethod || ins.opcode == Opcode::kPropGet ||
             ins.opcode == Opcode::kPropSet) {
-            if (!EncodeRustHost(fn, ins, step, *text)) {
+            const auto &dst = ins.operands[2];
+            const bool array_get = ins.opcode == Opcode::kPropGet && dst.kind == ArgKind::kLocal &&
+                                   dst.local_index < fn.var_raw_types.size() &&
+                                   IsArrayRawType(fn.var_raw_types[dst.local_index]);
+            if (!array_get && EncodeRustHost(fn, ins, step, *text)) {
+                continue;
+            }
+            if (!resumable) {
+                return std::nullopt;
+            }
+            step.count = 0;
+            if (!EncodeRustDispatch(fn, ins, step, *text, filter, filter_data,
+                                    policy.synchronous[i])) {
                 return std::nullopt;
             }
             continue;
@@ -3559,7 +3653,7 @@ std::optional<std::vector<std::uint8_t>> CompileRustProgram(const PackedFunction
                 step.args[step.count++] = {0, 0};
                 continue;
             }
-            const auto arg = RustScalarOperand(ins.operands[j], input.slot_count, *text);
+            const auto arg = RustValue(fn, ins.operands[j], *text);
             if (!arg) {
                 return std::nullopt;
             }
@@ -3575,7 +3669,7 @@ std::optional<std::vector<std::uint8_t>> CompileRustProgram(const PackedFunction
                 return std::nullopt;
             }
             for (const auto &value : ins.call_args) {
-                const auto arg = RustScalarOperand(value, input.slot_count, *text);
+                const auto arg = RustValue(fn, value, *text);
                 if (!arg) {
                     return std::nullopt;
                 }
@@ -3602,7 +3696,7 @@ std::optional<std::vector<std::uint8_t>> CompileRustProgram(const PackedFunction
     }
 
     auto output = std::make_unique<RustOutputV2>();
-    const auto result_type = static_cast<std::uint8_t>(fn.return_raw_type);
+    const auto result_type = RustSlotType(fn.return_raw_type);
     const auto length = resumable
                             ? skyrim_compile_resumable_v7(7, &input, output.get(), fn.param_count,
                                                           result_type, text.get(), &policy)

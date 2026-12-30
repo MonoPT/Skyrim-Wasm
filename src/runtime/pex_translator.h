@@ -79,7 +79,7 @@ struct ResumablePlan {
 };
 
 #ifdef SKYRIM_RUST_COMPILER
-// Parent and static calls suspend unless the host selects synchronous execution.
+// Generic method, parent and static calls suspend unless the host selects synchronous execution.
 std::optional<ResumablePlan> TranslateRustResumable(const PackedFunctionView &fn,
                                                     NativeCallFilter native_filter = nullptr,
                                                     void *native_filter_user_data = nullptr);

@@ -45,8 +45,10 @@ pub struct RawText {
 }
 const _: () = assert!(size_of::<RawText>() == 16388);
 
-fn slot_type(kind: u8, strings: bool, arrays: bool) -> Option<SlotType> {
+fn slot_type(kind: u8, strings: bool, arrays: bool, objects: bool) -> Option<SlotType> {
     match kind {
+        1 if objects => Some(SlotType::Object),
+        11 if objects => Some(SlotType::Array(Element::Object)),
         2 if strings => Some(SlotType::String),
         3 => Some(SlotType::Int),
         4 => Some(SlotType::Float),
@@ -75,7 +77,7 @@ fn decode<const N: usize>(
             return None;
         }
 
-        slots.push(slot_type(kind, text.is_some(), N >= 4)?);
+        slots.push(slot_type(kind, text.is_some(), N >= 4, N == CALL_WIDTH)?);
     }
 
     let mut steps = Vec::new();
@@ -87,6 +89,14 @@ fn decode<const N: usize>(
         let mut args = Vec::new();
         for arg in raw.args.get(..raw.count as usize)? {
             args.push(match (arg.kind, arg.value) {
+                (18, value) if N == CALL_WIDTH => Operand::Receiver(u32::try_from(value).ok()?),
+                (kind @ 21..=25, value) if N == CALL_WIDTH => {
+                    let SlotType::Array(element) = slot_type(kind as u8 - 10, true, true, true)?
+                    else {
+                        return None;
+                    };
+                    Operand::MemberArray(u32::try_from(value).ok()?, element)
+                }
                 (0, 0) if N == CALL_WIDTH => Operand::Discard,
                 (2, offset) => {
                     let start = usize::try_from(offset).ok()?;
@@ -122,7 +132,7 @@ fn decode<const N: usize>(
         Some((count, result)) => Program::with_literals(
             slots,
             count as usize,
-            slot_type(result, text.is_some(), N >= 4)?,
+            slot_type(result, text.is_some(), N >= 4, N == CALL_WIDTH)?,
             steps,
             literals,
         ),
@@ -316,7 +326,11 @@ unsafe fn compile_into<const N: usize>(
             if flag == 0 {
                 continue;
             }
-            if flag != 1 || !matches!(program.steps().get(ip)?.opcode, 24 | 25) {
+            let step = program.steps().get(ip)?;
+            if flag != 1
+                || !matches!(step.opcode, 23..=25)
+                || !matches!(step.args.first(), Some(Operand::Text(_)))
+            {
                 return None;
             }
         }

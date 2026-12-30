@@ -693,6 +693,19 @@ bool TestRejections() {
         return false;
     }
 
+#ifdef SKYRIM_RUST_COMPILER
+    for (const auto &invalid :
+         {PackedFunctionView{bw.position(), 8, 1, 0, bw.data(), 1, types},
+          PackedFunctionView{valid_ret.position(), 8, 1, 0, valid_ret.data(), 2, bad_types},
+          PackedFunctionView{member_read.position(), 8, 1, 3, member_read.data(), 1, types}}) {
+        if (!Check(!skyrim_wasm::runtime::TranslateRustScalar(invalid) &&
+                       !skyrim_wasm::runtime::TranslateRustResumable(invalid),
+                   "Rust must reject an invalid cast, raw type or reserved member")) {
+            return false;
+        }
+    }
+#endif
+
     alignas(8) static constexpr char kPropName[] = "MyProp";
     alignas(8) static constexpr char kMethodName[] = "GetValue";
     BitWriter call_prop;
@@ -2427,6 +2440,79 @@ bool TestUnstructuredCfgRelooper() {
 }
 
 #ifdef SKYRIM_RUST_COMPILER
+bool TestStateAndMemberDispatch() {
+    BitWriter bw;
+    bw.write_opcode(23);
+    bw.write_bits(9, 1);
+    bw.write_string("GoToState");
+    bw.write_member(2, 0);
+    bw.write_none();
+    bw.write_string("Running");
+    bw.write_opcode(23);
+    bw.write_bits(9, 1);
+    bw.write_string("CountActors");
+    bw.write_local(1, 0);
+    bw.write_local(1, 1);
+    bw.write_member(2, 2);
+    bw.write_opcode(26);
+    bw.write_local(1, 1);
+    const std::array<std::uint64_t, 2> slots{1, kTypeInt};
+    const std::array<std::uint64_t, 1> members{11};
+    const PackedFunctionView view{bw.position(), 8,        1,       2,      bw.data(), 1,
+                                  slots,         kTypeInt, "Probe", members};
+    const auto suspend = [](void *, const skyrim_wasm::runtime::NativeCallQuery &) {
+        return false;
+    };
+    const auto rust = skyrim_wasm::runtime::TranslateRustResumable(view, suspend);
+    const auto reference = skyrim_wasm::runtime::TranslateResumableFunction(view, nullptr, suspend);
+    if (!Check(rust && reference, "State and member dispatch should translate")) {
+        return false;
+    }
+    PreparedGuest::HostCallbacks callbacks{};
+    callbacks.suspend_call = [](void *user, bool is_static, std::int32_t rk, std::uint32_t handle,
+                                const char *, std::size_t, const char *name, std::size_t length,
+                                std::span<const PreparedGuest::NativeArg> args,
+                                PreparedGuest::ScalarKind kind, std::int32_t dst) {
+        auto &state = *static_cast<std::string *>(user);
+        if (is_static || args.size() != 1) {
+            return false;
+        }
+        if (std::string_view(name, length) == "GoToState" && state.empty() && rk == 0 &&
+            dst == -1 && kind == PreparedGuest::ScalarKind::None &&
+            args[0].kind == PreparedGuest::NativeArg::Kind::String) {
+            state.assign(args[0].str_ptr, args[0].str_len);
+            return true;
+        }
+        return state == "Running" && rk == 3 && handle == 17 && dst == 1 &&
+               std::string_view(name, length) == "CountActors" &&
+               kind == PreparedGuest::ScalarKind::Int &&
+               args[0].kind == PreparedGuest::NativeArg::Kind::Array &&
+               static_cast<std::int32_t>(args[0].raw_bits) == -2;
+    };
+    for (const auto *plan : {&*rust, &*reference}) {
+        std::string state;
+        callbacks.user_data = &state;
+        const PreparedGuest guest(plan->wasm);
+        std::vector<std::uint8_t> snapshot;
+        const PreparedGuest::ScalarValue actor{PreparedGuest::ScalarKind::Object, 17};
+        const PreparedGuest::ScalarValue count{PreparedGuest::ScalarKind::Int, 3};
+        PreparedGuest::ScalarValue out{};
+        const auto result = PreparedGuest::ScalarKind::Int;
+        if (!Check(guest.invokeResumableStep(snapshot, plan->state_ptr, {&actor, 1}, -1, nullptr,
+                                             result, out, &callbacks) == 1 &&
+                       state == "Running" &&
+                       guest.invokeResumableStep(snapshot, plan->state_ptr, {}, -1, nullptr, result,
+                                                 out, &callbacks) == 1 &&
+                       guest.invokeResumableStep(snapshot, plan->state_ptr, {}, 1, &count, result,
+                                                 out, &callbacks) == 0 &&
+                       out.raw_bits == 3,
+                   "State transition or object dispatch mismatch")) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool TestMixedCallEligibility() {
     // Helper.Read() + Parent.Read() across a single Utility.Wait.
     BitWriter bw;
@@ -2668,7 +2754,7 @@ bool TestResumableSuspendAndResume() {
 int main() {
     try {
 #ifdef SKYRIM_RUST_COMPILER
-        if (!TestMixedCallEligibility()) {
+        if (!TestStateAndMemberDispatch() || !TestMixedCallEligibility()) {
             return 1;
         }
 #endif

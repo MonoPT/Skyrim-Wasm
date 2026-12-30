@@ -6,11 +6,17 @@ fn main() -> io::Result<()> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "expected a Skyrim PEX path"))?;
 
     let bytes = std::fs::read(path)?;
-    let body = papyrus_pex::parse_program(&bytes).map_err(|error| {
+    let mode = std::env::args_os().nth(2);
+    let parsed = if mode.is_some() {
+        papyrus_pex::parse_resumable(&bytes)
+    } else {
+        papyrus_pex::parse_program(&bytes)
+    };
+    let body = parsed.map_err(|error| {
         io::Error::new(io::ErrorKind::InvalidData, format!("scalar PEX: {error:?}"))
     })?;
 
-    let module = match std::env::args_os().nth(2) {
+    let module = match mode {
         None => papyrus_wasm::compile_program(&body),
         Some(mode) if mode == "--resumable" => papyrus_wasm::compile_resumable(&body),
         _ => {

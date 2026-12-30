@@ -7,9 +7,9 @@ Queued 2026-12-30. See the [shared Rust proposal](../../../docs/proposals/shared
 
 ## Work
 
-- [ ] Extend lowering by opcode family using the existing opcode matrix. Include properties, state changes, parent calls and a wait with retained locals.
-- [ ] Account for all 36 opcodes. Compare returns, side effects, suspension order and rejection reasons with C++ and interpreter traces. Mark unverified cases explicitly.
-- [ ] Review the diff and record evidence and limitations.
+- [x] Extend lowering by opcode family using the existing opcode matrix. Include properties, state changes, parent calls and a wait with retained locals.
+- [x] Account for all 36 opcodes. Compare returns, side effects, suspension order and rejection reasons with C++ and interpreter traces. Mark unverified cases explicitly.
+- [x] Review the diff and record evidence and limitations.
 
 ## Decisions and handoff
 
@@ -66,3 +66,7 @@ V6 packed comparison passed synchronous Debug.Trace plus ParentPing, a wait reta
 Portable selector receives the original instruction index and borrowed class and method bytes. All 10 Rust tests passed, including validation of a mixed module. Next pass eligibility decisions from the C++ native filter.
 
 V7 passes a bounded per-instruction table to Rust and keeps the native filter in C++. The native mixed fixture produced static/wait/parent exactly once and returned 42 with both translators. Invalid flags, non-call indices, missing buffers, out-of-range entries and ABI mismatch were rejected. Reviewed changes, updated docs and listed next steps for every batch. Linux just check passed (10 Rust, 5 native targets and 48 Python). Next extend script state transitions and receiver support. Windows and live interpreter checks remain deferred.
+
+2026-12-30. Goal is to finish Batch 2 offline. Extend state and receiver calls, object and member arrays and property handling. Retain the existing plugin path and defer retail traces. Prepare the SR04 toolchain while completing SR03.
+
+Completed the offline SR03 subset 2026-12-30. Both native targets, 10 compiler workspace tests and 30 focused Python tests passed. Compared GoToState followed by an object call using a member array, plus invalid cast, raw type and reserved member rejections. Disk tests cover self state requests and an object array property. The Phase B reference interpreter matched four sum-loop results. Reviewed changes and documented the limits. Generic dispatch delegates state events to the host. Multi-state disk scripts, exact rejection diagnostic parity and retail traces are unverified. Keep live testing deferred with SR01. Proceed to isolated SR04.

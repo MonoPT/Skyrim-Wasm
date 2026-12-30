@@ -1,7 +1,9 @@
 """Run synthetic Skyrim PEX through the Rust converter and Wasmtime."""
 
 from pathlib import Path
+import runpy
 import struct
+from types import SimpleNamespace
 import subprocess
 import tempfile
 import unittest
@@ -58,6 +60,9 @@ def script(
         b"Float[]",
         b"Bool[]",
         b"String[]",
+        b"Actor",
+        b"Actor[]",
+        b"GetState",
     ]
     header = bytes.fromhex("fa57c0de03020001") + bytes(14) + words(len(names))
     strings = b"".join(words(len(name)) + name for name in names)
@@ -139,7 +144,25 @@ class RustPortTests(unittest.TestCase):
             bytes([20]) + integer(-4),
             bytes([26]) + acc,
         )
-        self.assertEqual(execute(data, [-1, 0, 10, 100]), [0, 0, 45, 4950])
+        inputs = [-1, 0, 10, 100]
+        outputs = execute(data, inputs)
+        self.assertEqual(outputs, [0, 0, 45, 4950])
+        # Feed the same instructions to the repository's Phase B interpreter.
+        interpret = runpy.run_path("docs/research/phase-b/reference.py")["interpret"]
+        function = SimpleNamespace(
+            parameters=[("n", "Int")],
+            code=[
+                ("assign", "acc", 0),
+                ("assign", "i", 0),
+                ("lt", "cond", "i", "n"),
+                ("unless", "cond", 4),
+                ("add", "acc", "acc", "i"),
+                ("add", "i", "i", 1),
+                ("jump", -4),
+                ("return", "acc"),
+            ],
+        )
+        self.assertEqual(outputs, [interpret(function, value) for value in inputs])
 
     def test_division_guards(self):
         divisor, acc = local(4), local(5)
@@ -824,3 +847,80 @@ class ResumableCalls(unittest.TestCase):
         self.assertEqual(run(store, 1028), 0)
         self.assertEqual(strings, [(4, b"hi:")])
         self.assertEqual(struct.unpack("<f", memory.read(store, 1032, 1036)), (-2.5,))
+
+    def test_state_requests_run_on_self_in_order(self):
+        data = script(
+            bytes([23]) + local(13) + local(14) + bytes([0]) + integer(1) + literal(16),
+            bytes([23]) + local(23) + local(14) + local(5) + integer(0),
+            bytes([26]) + local(5),
+            parent=b"Quest",
+            member=b"GoToState",
+            accumulator=15,
+            result=15,
+        )
+        events = []
+
+        def suspend(
+            caller,
+            static,
+            receiver,
+            obj,
+            cls,
+            size,
+            name,
+            length,
+            base,
+            count,
+            tag,
+            dst,
+        ):
+            memory = caller.get("memory")
+            method = bytes(memory.read(caller, name, name + length))
+            events.append((static, receiver, obj, method, count, tag, dst))
+            if count:
+                kind, ptr, length = struct.unpack(
+                    "<iii", memory.read(caller, base, base + 12)
+                )
+                self.assertEqual(
+                    (kind, memory.read(caller, ptr, ptr + length)), (4, b"hi:")
+                )
+
+        store, run, memory = self.instantiate(data, suspend)
+        self.assertEqual(run(store, 1028), 1)
+        self.assertEqual(run(store, 1028), 1)
+        memory.write(store, b"hi:", 32768)
+        memory.write(store, struct.pack("<I", 0x80000003), 1044)
+        self.assertEqual(run(store, 1028), 0)
+        self.assertEqual(memory.read(store, 1032, 1036), struct.pack("<I", 0x80000003))
+        self.assertEqual(
+            events, [(0, 0, 0, b"GoToState", 1, 3, -1), (0, 0, 0, b"GetState", 0, 4, 1)]
+        )
+
+    def test_object_receiver_array_property_and_method(self):
+        data = script(
+            bytes([28]) + local(13) + local(4) + local(5),
+            bytes([23]) + local(2) + local(4) + local(6) + integer(1) + local(5),
+            bytes([26]) + local(6),
+            parameter=21,
+            accumulator=22,
+            member=b"Actors",
+        )
+        events = []
+
+        def suspend(caller, *args):
+            events.append((args[1], args[2], args[9], args[10]))
+            if args[8]:
+                memory = caller.get("memory")
+                self.assertEqual(
+                    struct.unpack("<iii", memory.read(caller, 0, 12)), (6, 23, 0)
+                )
+
+        store, run, memory = self.instantiate(data, suspend)
+        memory.write(store, struct.pack("<i", 17), 1040)
+        self.assertEqual(run(store, 1028), 1)
+        memory.write(store, struct.pack("<i", 23), 1044)
+        self.assertEqual(run(store, 1028), 1)
+        memory.write(store, struct.pack("<i", 42), 1048)
+        self.assertEqual(run(store, 1028), 0)
+        self.assertEqual(events, [(6, 17, 6, 1), (3, 17, 0, 2)])
+        self.assertEqual(struct.unpack("<i", memory.read(store, 1032, 1036)), (42,))

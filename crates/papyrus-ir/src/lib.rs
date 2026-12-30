@@ -24,6 +24,7 @@ pub const MAX_SLOTS: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlotType {
+    Object,
     Int,
     Float,
     Bool,
@@ -35,6 +36,7 @@ pub enum SlotType {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Element {
+    Object = 1,
     String = 2,
     Int = 3,
     Float = 4,
@@ -44,6 +46,7 @@ pub enum Element {
 impl Element {
     pub fn scalar(self) -> SlotType {
         match self {
+            Self::Object => SlotType::Object,
             Self::String => SlotType::String,
             Self::Int => SlotType::Int,
             Self::Float => SlotType::Float,
@@ -75,6 +78,9 @@ impl SelfMethod {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operand {
     Discard,
+    /// Zero selects self, indices from two select object members.
+    Receiver(u32),
+    MemberArray(u32, Element),
     Method(SelfMethod),
     PropertyHash(u32),
     Local(u32),
@@ -207,6 +213,9 @@ impl Program {
 
     pub fn kind(&self, value: &Operand) -> Option<SlotType> {
         match value {
+            Operand::Receiver(_) => None,
+            Operand::MemberArray(2..=2147483647, element) => Some(SlotType::Array(*element)),
+            Operand::MemberArray(..) => None,
             Operand::Discard | Operand::Method(_) | Operand::PropertyHash(_) => None,
             Operand::Local(index) => self.slots.get(*index as usize).copied(),
             Operand::FloatBits(_) => Some(SlotType::Float),
@@ -225,11 +234,17 @@ impl Program {
         use Operand::{Int, Local};
         let integer = |v| self.kind(v) == Some(SlotType::Int);
         let float = |v| self.kind(v) == Some(SlotType::Float);
-        let string = |v| self.kind(v) == Some(SlotType::String);
+        let string = |v: &Operand| self.kind(v) == Some(SlotType::String);
         let numeric = |v| integer(v) || float(v) || self.kind(v) == Some(SlotType::Bool);
         let scalar = |v| numeric(v) || string(v);
         let array_of = |array, value| matches!(self.kind(array), Some(SlotType::Array(element)) if self.kind(value) == Some(element.scalar()));
         let array = |v| matches!(self.kind(v), Some(SlotType::Array(_)));
+        let receiver = |v: &Operand| {
+            matches!(v, Operand::Receiver(0 | 2..=2147483647))
+                || self.kind(v) == Some(SlotType::Object)
+        };
+        let name =
+            |v: &Operand| matches!(v, Operand::Text(handle) if handle & 0xffff != 0 && string(v));
         let target = |index: i32| (index as usize) < self.steps.len();
 
         match (step.opcode, step.args.as_slice()) {
@@ -247,7 +262,7 @@ impl Program {
             (14, [dest @ Local(_), a]) => numeric(dest) && numeric(a),
             (15..=19, [dest @ Local(_), a, b]) => {
                 self.kind(dest) == Some(SlotType::Bool)
-                    && scalar(a)
+                    && (scalar(a) || self.kind(a) == Some(SlotType::Object))
                     && self.kind(a) == self.kind(b)
                     && (step.opcode == 15 || integer(a) || float(a))
             }
@@ -259,6 +274,17 @@ impl Program {
                         SelfMethod::StageDone => matches!(args, [stage] if integer(stage)),
                         _ => args.is_empty(),
                     }
+            }
+            (23, [method, object, dst, args @ ..]) => {
+                name(method)
+                    && receiver(object)
+                    && (*dst == Operand::Discard
+                        || matches!(dst, Local(_)) && self.kind(dst).is_some())
+                    && args.len() <= 32
+                    && args.iter().all(|arg| self.kind(arg).is_some())
+            }
+            (28, [property, object, dst @ Local(_)]) => {
+                name(property) && receiver(object) && self.kind(dst).is_some()
             }
             (24 | 25, operands) => {
                 let name_count = if step.opcode == 25 { 2 } else { 1 };
@@ -273,10 +299,13 @@ impl Program {
                     && args.iter().all(|arg| self.kind(arg).is_some())
             }
             (27, [dest @ Local(_), a, b]) => string(dest) && string(a) && string(b),
-            (29, [name @ Operand::Text(handle), value]) => {
-                string(name) && handle & 0xffff != 0 && scalar(value)
+            (29, [property, value]) => name(property) && self.kind(value).is_some(),
+            (29, [property, object, value]) => {
+                name(property) && receiver(object) && self.kind(value).is_some()
             }
-            (28, [Operand::PropertyHash(_), dest @ Local(_)]) => scalar(dest),
+            (28, [Operand::PropertyHash(_), dest @ Local(_)]) => {
+                scalar(dest) || self.kind(dest) == Some(SlotType::Object)
+            }
             (30, [dest @ Local(_), length]) => array(dest) && integer(length),
             (31, [dest @ Local(_), source]) => integer(dest) && array(source),
             (32, [dest @ Local(_), source, index]) => array_of(source, dest) && integer(index),

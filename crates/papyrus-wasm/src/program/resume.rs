@@ -23,6 +23,7 @@ fn slots(program: &Program) -> impl Iterator<Item = SlotType> + '_ {
 /// Names borrow the original program and preserve the PEX byte encoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallTarget<'a> {
+    Method { method: &'a [u8], receiver: Operand },
     Parent { method: &'a [u8] },
     Static { class: &'a [u8], method: &'a [u8] },
 }
@@ -34,6 +35,10 @@ fn target<'a>(program: &'a Program, step: &Step) -> CallTarget<'a> {
         &bytes[start..start + (handle & 0xffff) as usize]
     };
     match (step.opcode, step.args.as_slice()) {
+        (23, [Operand::Text(method), receiver, ..]) => CallTarget::Method {
+            method: name(*method),
+            receiver: *receiver,
+        },
         (24, [Operand::Text(method), ..]) => CallTarget::Parent {
             method: name(*method),
         },
@@ -107,7 +112,10 @@ pub fn compile_resumable_with(
         let next = ip as u32 + 1;
         let depth = count - next;
         match step.opcode {
-            24 | 25 if !can_run_now(ip, target(program, original)) => {
+            23 | 24 | 25 | 28
+                if matches!(step.args.first(), Some(Operand::Text(_)))
+                    && (step.opcode == 28 || !can_run_now(ip, target(program, original))) =>
+            {
                 emit_call(&mut f, &mut imports, &step, kind, Some(next));
                 f.instruction(&Op::Br(depth + 1));
             }
@@ -182,6 +190,7 @@ fn selects_each_call_before_relocating_names() {
                 );
                 true
             }
+            CallTarget::Method { .. } => unreachable!(),
             CallTarget::Parent { method } => {
                 assert_eq!(method, b"Compute");
                 false
