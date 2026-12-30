@@ -67,6 +67,7 @@ pub fn parse_scalar(bytes: &[u8]) -> Result<IntBody> {
 fn slot_type(name: &[u8]) -> Result<papyrus_ir::SlotType> {
     use papyrus_ir::{Element, SlotType};
     match name.to_ascii_lowercase().as_slice() {
+        b"none" => Ok(SlotType::None),
         b"object" | b"form" | b"actor" | b"objectreference" | b"quest" | b"globalvariable" => {
             Ok(SlotType::Object)
         }
@@ -234,6 +235,8 @@ fn parse(bytes: &[u8], resumable: bool) -> Result<papyrus_ir::Program> {
             if matches!(opcode, 20..=22) && index + 1 == operands.len() {
                 let target = jump_target(ip, value)?;
                 args.push(Operand::Int(target as i32));
+            } else if opcode == 26 && matches!(value, Value::None) {
+                args.push(Operand::Discard);
             } else {
                 args.push(scalar(&mut literals, value, &names)?);
             }

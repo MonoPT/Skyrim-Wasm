@@ -120,12 +120,14 @@ pub fn compile_resumable_with(
                 f.instruction(&Op::Br(depth + 1));
             }
             26 => {
-                f.instruction(&Op::LocalGet(0));
-                load(&mut f, &mut imports, step.args[0]);
-                if program.result() == SlotType::Float {
-                    f.instruction(&Op::F32Store(word(4)));
-                } else {
-                    f.instruction(&Op::I32Store(word(4)));
+                if program.result() != SlotType::None {
+                    f.instruction(&Op::LocalGet(0));
+                    load(&mut f, &mut imports, step.args[0]);
+                    if program.result() == SlotType::Float {
+                        f.instruction(&Op::F32Store(word(4)));
+                    } else {
+                        f.instruction(&Op::I32Store(word(4)));
+                    }
                 }
                 f.instruction(&Op::I32Const(0));
                 f.instruction(&Op::Return);
@@ -151,7 +153,7 @@ pub fn compile_resumable_with(
     crate::finish(
         f,
         &[ValType::I32],
-        ValType::I32,
+        Some(ValType::I32),
         imports,
         Some((DATA_BASE, program.guest_data().unwrap_or_default())),
     )

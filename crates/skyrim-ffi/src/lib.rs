@@ -69,4 +69,6 @@ fn bridge_matches_direct_compilation() {
 mod program;
 
 #[cfg(feature = "runtime")]
+mod host_runtime;
+#[cfg(feature = "runtime")]
 mod runtime;

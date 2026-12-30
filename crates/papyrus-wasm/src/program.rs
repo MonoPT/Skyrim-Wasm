@@ -86,7 +86,8 @@ const FLOAT_MINIMUM: f32 = 0.0001;
 fn wasm_type(kind: SlotType) -> ValType {
     match kind {
         SlotType::Float => ValType::F32,
-        SlotType::Object
+        SlotType::None
+        | SlotType::Object
         | SlotType::Int
         | SlotType::Bool
         | SlotType::String
@@ -201,15 +202,30 @@ fn store_binary(
         return;
     }
 
+    if matches!(opcode, 16..=19) {
+        // Papyrus and OpenPapyrus compare signed 32-bit integers via wrapping difference vs 0.
+        let operation = match opcode {
+            16 => Op::I32LtS,
+            17 => Op::I32LeS,
+            18 => Op::I32GtS,
+            19 => Op::I32GeS,
+            _ => unreachable!("checked by Program::new"),
+        };
+        store_to(f, imports, dst, |f, imports| {
+            load(f, imports, lhs);
+            load(f, imports, rhs);
+            f.instruction(&Op::I32Sub);
+            f.instruction(&Op::I32Const(0));
+            f.instruction(&operation);
+        });
+        return;
+    }
+
     let operation = match opcode {
         1 => Op::I32Add,
         3 => Op::I32Sub,
         5 => Op::I32Mul,
         15 => Op::I32Eq,
-        16 => Op::I32LtS,
-        17 => Op::I32LeS,
-        18 => Op::I32GtS,
-        19 => Op::I32GeS,
         _ => unreachable!("checked by Program::new"),
     };
 
@@ -225,6 +241,7 @@ fn host_tag(kind: SlotType) -> i32 {
         SlotType::Int => 0,
         SlotType::Float => 1,
         SlotType::Bool => 2,
+        SlotType::None => 3,
         SlotType::String => 4,
         SlotType::Object => 5,
         SlotType::Array(_) => 6,
@@ -374,7 +391,9 @@ fn emit(
         }
         (28, [Operand::PropertyHash(hash), dest]) => {
             let host = match kind(dest) {
-                SlotType::Array(_) => unreachable!("array properties are unsupported"),
+                SlotType::None | SlotType::Array(_) => {
+                    unreachable!("validated property destination")
+                }
                 SlotType::String => Host::PropertyString,
                 SlotType::Object => Host::PropertyObject,
                 SlotType::Float => Host::PropertyFloat,
@@ -468,7 +487,9 @@ fn emit(
             f.instruction(&Op::BrIf(depth));
         }
         (26, [value]) => {
-            load(f, imports, *value);
+            if !matches!(value, Operand::Discard) && kind(value) != SlotType::None {
+                load(f, imports, *value);
+            }
             f.instruction(&Op::Return);
         }
         _ => unreachable!("checked by Program::new"),
@@ -528,10 +549,11 @@ pub fn compile_program(program: &Program) -> Vec<u8> {
         f.instruction(&Op::Unreachable);
     }
 
+    let result_type = (program.result() != SlotType::None).then(|| wasm_type(program.result()));
     super::finish(
         f,
         &params,
-        wasm_type(program.result()),
+        result_type,
         imports,
         program
             .guest_data()

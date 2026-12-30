@@ -24,6 +24,7 @@ pub const MAX_SLOTS: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlotType {
+    None,
     Object,
     Int,
     Float,
@@ -178,6 +179,7 @@ impl Program {
         literals: Literals,
     ) -> Option<Self> {
         if parameter_count > slots.len()
+            || slots[..parameter_count].contains(&SlotType::None)
             || slots.len() > MAX_SLOTS
             || steps.len() > MAX_INSTRUCTIONS
             || steps.last()?.opcode != 26
@@ -255,6 +257,7 @@ impl Program {
         };
         let name =
             |v: &Operand| matches!(v, Operand::Text(handle) if handle & 0xffff != 0 && string(v));
+        let typed_value = |v: &Operand| matches!(self.kind(v), Some(k) if k != SlotType::None);
         let assignable = |v: &Operand| matches!(v, Local(_) | Operand::Member(..));
         let target = |index: i32| (index as usize) < self.steps.len();
 
@@ -275,7 +278,7 @@ impl Program {
                 matches!(
                     dest,
                     Local(_) | Operand::Member(..) | Operand::MemberArray(..)
-                ) && self.kind(dest).is_some()
+                ) && typed_value(dest)
                     && self.kind(dest) == self.kind(a)
             }
             (14, [dest, a]) => assignable(dest) && numeric(dest) && numeric(a),
@@ -302,10 +305,10 @@ impl Program {
                     && (*dst == Operand::Discard
                         || matches!(dst, Local(_)) && self.kind(dst).is_some())
                     && args.len() <= 32
-                    && args.iter().all(|arg| self.kind(arg).is_some())
+                    && args.iter().all(typed_value)
             }
             (28, [property, object, dst @ Local(_)]) => {
-                name(property) && receiver(object) && self.kind(dst).is_some()
+                name(property) && receiver(object) && typed_value(dst)
             }
             (24 | 25, operands) => {
                 let name_count = if step.opcode == 25 { 2 } else { 1 };
@@ -317,12 +320,12 @@ impl Program {
                 ) && (*dest == Operand::Discard
                     || matches!(dest, Local(_)) && self.kind(dest).is_some())
                     && args.len() <= 32
-                    && args.iter().all(|arg| self.kind(arg).is_some())
+                    && args.iter().all(typed_value)
             }
             (27, [dest, a, b]) => assignable(dest) && string(dest) && string(a) && string(b),
-            (29, [property, value]) => name(property) && self.kind(value).is_some(),
+            (29, [property, value]) => name(property) && typed_value(value),
             (29, [property, object, value]) => {
-                name(property) && receiver(object) && self.kind(value).is_some()
+                name(property) && receiver(object) && typed_value(value)
             }
             (28, [Operand::PropertyHash(_), dest]) => {
                 assignable(dest) && (scalar(dest) || self.kind(dest) == Some(SlotType::Object))
@@ -340,6 +343,7 @@ impl Program {
             (34 | 35, [source, dest, value, start]) => {
                 assignable(dest) && array_of(source, value) && integer(dest) && integer(start)
             }
+            (26, [Operand::Discard]) => self.result == SlotType::None,
             (26, [value]) => self.kind(value) == Some(self.result),
             _ => false,
         }

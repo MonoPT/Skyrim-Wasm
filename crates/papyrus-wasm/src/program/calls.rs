@@ -63,7 +63,7 @@ pub(super) fn emit_call(
         argument(f, imports, index as u32, *arg, kind(arg));
     }
 
-    let result = if *dst == Operand::Discard {
+    let result = if *dst == Operand::Discard || kind(dst) == SlotType::None {
         None
     } else {
         Some(kind(dst))
@@ -104,8 +104,8 @@ pub(super) fn emit_call(
     f.instruction(&Op::I32Const(result.map_or(3, host_tag)));
     if let Some(next) = resume_at {
         // Wasm local zero is the frame pointer. The host sees Papyrus indices.
-        let destination = match dst {
-            Operand::Local(index) => *index as i32 - 1,
+        let destination = match (dst, result) {
+            (Operand::Local(index), Some(_)) => *index as i32 - 1,
             _ => -1,
         };
         f.instruction(&Op::I32Const(destination));
@@ -119,8 +119,8 @@ pub(super) fn emit_call(
         return;
     }
     f.instruction(&Op::Call(imports.require(host)));
-    if let Operand::Local(index) = dst {
-        if result == Some(SlotType::Float) {
+    if let (Operand::Local(index), Some(ret_kind)) = (dst, result) {
+        if ret_kind == SlotType::Float {
             f.instruction(&Op::F32ReinterpretI32);
         }
         f.instruction(&Op::LocalSet(*index));

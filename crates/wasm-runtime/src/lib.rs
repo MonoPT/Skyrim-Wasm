@@ -1,6 +1,8 @@
-//! Single-owner execution of one-Int resumable Papyrus guests.
+//! Single-owner execution of one-Int resumable Papyrus guests and host-callback
+//! Wasmtime instances for the Skyrim SKSE plugin.
 //! Hosts schedule waits. This crate never holds a VM pointer or starts a timer.
 mod guest;
+pub mod host;
 
 use guest::Guest;
 use sha2::{Digest, Sha256};

@@ -47,6 +47,7 @@ const _: () = assert!(size_of::<RawText>() == 16388);
 
 fn slot_type(kind: u8, strings: bool, arrays: bool, objects: bool) -> Option<SlotType> {
     match kind {
+        0 if objects => Some(SlotType::None),
         1 if objects => Some(SlotType::Object),
         11 if objects => Some(SlotType::Array(Element::Object)),
         2 if strings => Some(SlotType::String),

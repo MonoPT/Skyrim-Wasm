@@ -21,7 +21,7 @@ pub fn compile(body: IntBody) -> Vec<u8> {
     finish(
         function,
         &[ValType::I32],
-        ValType::I32,
+        Some(ValType::I32),
         Imports::default(),
         None,
     )
@@ -30,12 +30,14 @@ pub fn compile(body: IntBody) -> Vec<u8> {
 fn finish(
     mut function: Function,
     params: &[ValType],
-    result: ValType,
+    result: Option<ValType>,
     imports: Imports,
     guest_data: Option<(u32, &[u8])>,
 ) -> Vec<u8> {
     let mut types = TypeSection::new();
-    types.ty().function(params.iter().copied(), [result]);
+    types
+        .ty()
+        .function(params.iter().copied(), result.into_iter());
 
     let imports = imports.encode(&mut types);
     let mut functions = FunctionSection::new();
