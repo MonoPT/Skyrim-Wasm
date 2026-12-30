@@ -193,3 +193,24 @@ target("rust-bridge-tests")
         add_links("wasmtime")
         add_rpathdirs(path.absolute(".tools/wasmtime-linux/lib"))
     end
+
+-- Keep the Rust-owned Wasmtime test isolated from the C API and plugin builds.
+target("rust-runtime")
+    set_kind("phony")
+    on_build(function ()
+        os.vrunv("cargo", {"build", "--locked", "-p", "skyrim-ffi", "--features", "runtime"})
+    end)
+
+target("rust-runtime-tests")
+    set_kind("binary")
+    set_targetdir("build/bin")
+    add_deps("rust-runtime")
+    add_files("tests/rust_runtime.cpp")
+    add_linkdirs("target/debug")
+    add_links("skyrim_ffi")
+    add_tests("rust-runtime")
+    if is_plat("windows") then
+        add_syslinks("ws2_32", "userenv", "bcrypt", "ntdll", "advapi32", "dbghelp", "synchronization")
+    else
+        add_syslinks("dl", "pthread", "m")
+    end

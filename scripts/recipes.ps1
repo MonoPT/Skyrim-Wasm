@@ -22,6 +22,7 @@ $nativeSources = @(
     'tests/g10_consumer_plugin.cpp'
     'tests/translator.cpp'
     'tests/rust_bridge.cpp'
+    'tests/rust_runtime.cpp'
 )
 $portableNativeSources = $nativeSources | Where-Object {
     $_ -notin @('src/plugin/skse_entry.cpp', 'tests/skse_loader.cpp', 'tests/g10_consumer_plugin.cpp')
@@ -30,6 +31,7 @@ $nativeHeaders = @(
     'src/runtime/guest_call.h'
     'src/runtime/pex_translator.h'
     'src/runtime/rust_bridge.h'
+    'src/runtime/rust_runtime.h'
     'src/plugin/openpapyrus_abi.h'
     'src/plugin/selection.h'
     'src/plugin/skse_abi.h'
@@ -132,7 +134,7 @@ function Test-Formatting {
     Invoke-ProjectTool "$bin/ruff" @('check', 'tools', 'tests')
     Invoke-ProjectTool "$bin/clang-format" (@('--dry-run', '--Werror') + $nativeSources + $nativeHeaders)
     Invoke-ProjectTool "$bin/clang-tidy" ($portableNativeSources + @(
-        '--header-filter=(guest_call|pex_translator|rust_bridge|selection)\.h$', '--', '-std=c++20', '-DSKYRIM_RUST_COMPILER', '-Isrc/runtime',
+        '--header-filter=(guest_call|pex_translator|rust_bridge|rust_runtime|selection)\.h$', '--', '-std=c++20', '-DSKYRIM_RUST_COMPILER', '-Isrc/runtime',
         '-isystem', ".tools/wasmtime-$platform/include"
     ))
 }

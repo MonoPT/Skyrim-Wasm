@@ -732,6 +732,7 @@ version = "0.1.0"
 dependencies = [
  "papyrus-ir",
  "papyrus-wasm",
+ "wasm-runtime",
 ]
 
 [[package]]
