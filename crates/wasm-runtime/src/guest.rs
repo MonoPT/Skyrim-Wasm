@@ -96,7 +96,12 @@ impl Guest {
             },
         );
         store.limiter(|state| &mut state.limits);
-        store.set_fuel(fuel).map_err(|_| Failure::Internal)?;
+
+        // Wasmtime can charge for initializing memory on each instantiation.
+        // Layout validation excludes start functions. Bound setup separately so
+        // rebuilding a store cannot spend the saved execution budget.
+        store.set_fuel(PAGE as u64).map_err(|_| Failure::Internal)?;
+
         let mut linker = Linker::new(module.engine());
         linker
             .func_wrap(
@@ -148,6 +153,7 @@ impl Guest {
         let instance = linker
             .instantiate(&mut store, module)
             .map_err(|_| Failure::InvalidModule)?;
+
         let memory = instance
             .get_memory(&mut store, "memory")
             .ok_or(Failure::InvalidModule)?;
@@ -157,6 +163,9 @@ impl Guest {
         let run = instance
             .get_typed_func::<i32, i32>(&mut store, "run")
             .map_err(|_| Failure::InvalidModule)?;
+
+        store.set_fuel(fuel).map_err(|_| Failure::Internal)?;
+
         Ok(Self { store, memory, run })
     }
 

@@ -185,6 +185,8 @@ The two tests compile the same synthetic calculation. The guest multiplies 16 by
 
 This test runtime accepts the compiler's one-Int input and result convention. Its only host import is `env.host_suspend_call` for a void `Utility.Wait` with a finite, nonnegative Float duration. It limits modules to 32 KiB and guest memory to one 64 KiB page. The compiler supports a broader set of calls than this test host. The game and existing comparison tests still use their original C++ host.
 
+Store setup has a separate 65,536-unit fuel limit because Wasmtime can charge for initializing memory on Windows. Modules with start functions are rejected. The guest starts with the requested execution budget and reload restores exactly the saved remainder.
+
 Each wait gives the host a single-use ticket. Schedule completion on the owner thread. A successful resume consumes that ticket before entering Wasm. A trap or fuel exhaustion closes execution. Cancel a pending ticket before discarding its scheduled work. Release the session once, including on failure.
 
 Saving retires the ticket, stores the remaining fuel and guest memory in a 65,560-byte `SW01` image and drops the store. A live session accepts only its own unchanged image, once. Reload creates a fresh store and issues a new ticket without invoking the guest. The duration is the original request. The host tracks elapsed time. The image supports in-session suspension tests only. It cannot restore across process restarts and does not change SKSE save data.

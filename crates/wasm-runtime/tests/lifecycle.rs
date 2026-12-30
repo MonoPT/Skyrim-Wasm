@@ -48,6 +48,27 @@ fn wait_resumes_once_and_preserves_locals() {
 }
 
 #[test]
+fn rebuilding_a_store_preserves_the_exact_execution_budget() {
+    let module = guest(b"Wait", 1);
+    let mut limited = Session::new(&module, 1).unwrap();
+    assert_eq!(limited.start(16), Err(Failure::Budget));
+
+    let mut session = Session::new(&module, 1000).unwrap();
+    let first = ticket(session.start(16).unwrap());
+    let image = session.save(first).unwrap();
+
+    let restored = ticket(session.reload(&image).unwrap());
+    let saved_again = session.save(restored).unwrap();
+
+    // The ticket changes on reload. Fuel, duration and memory must be identical.
+    assert_ne!(first, restored);
+    assert_eq!(image[12..], saved_again[12..]);
+
+    let final_ticket = ticket(session.reload(&saved_again).unwrap());
+    assert_eq!(session.resume(final_ticket), Ok(Outcome::Done(55)));
+}
+
+#[test]
 fn reload_retires_old_completions_and_preserves_fuel() {
     let mut session = Session::new(&guest(b"Wait", 2), 10000).unwrap();
     let original = ticket(session.start(16).unwrap());
