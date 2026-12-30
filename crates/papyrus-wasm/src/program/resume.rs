@@ -132,7 +132,15 @@ pub fn compile_resumable_with(
                 f.instruction(&Op::I32Const(0));
                 f.instruction(&Op::Return);
             }
-            _ => emit(&mut f, &mut imports, &step, depth, pc, kind),
+            _ => emit(
+                &mut f,
+                &mut imports,
+                &step,
+                depth,
+                pc,
+                program.result(),
+                kind,
+            ),
         }
     }
     f.instruction(&Op::End);

@@ -922,19 +922,26 @@ TranslatedEntry GetOrTranslateEntry(const skyrim_wasm::ScriptFunctionView *self)
 
     std::vector<std::uint64_t> member_raw_types;
     std::vector<std::string_view> var_type_names;
+    std::vector<std::string_view> member_type_names;
     var_type_names.reserve(raw_types.size());
 #if defined(SKYRIM_WASM_USE_COMMONLIB)
     CollectMemberRawTypes(self->object_name, member_raw_types);
-    for (const auto rt : raw_types) {
-        if (rt >= 16 && (rt & 1ULL) == 0ULL) {
-            const auto *oti = reinterpret_cast<const RE::BSScript::ObjectTypeInfo *>(
-                static_cast<std::uintptr_t>(rt));
-            const char *name = (oti != nullptr) ? oti->GetName() : nullptr;
-            var_type_names.emplace_back(name != nullptr ? name : "");
-        } else {
-            var_type_names.emplace_back();
+    auto append_type_names = [](const std::vector<std::uint64_t> &types,
+                                std::vector<std::string_view> &out) {
+        out.reserve(types.size());
+        for (const auto rt : types) {
+            if (rt >= 16 && (rt & 1ULL) == 0ULL) {
+                const auto *oti = reinterpret_cast<const RE::BSScript::ObjectTypeInfo *>(
+                    static_cast<std::uintptr_t>(rt));
+                const char *name = (oti != nullptr) ? oti->GetName() : nullptr;
+                out.emplace_back(name != nullptr ? name : "");
+            } else {
+                out.emplace_back();
+            }
         }
-    }
+    };
+    append_type_names(raw_types, var_type_names);
+    append_type_names(member_raw_types, member_type_names);
 #endif
 
     const skyrim_wasm::runtime::PackedFunctionView packed{
@@ -949,6 +956,7 @@ TranslatedEntry GetOrTranslateEntry(const skyrim_wasm::ScriptFunctionView *self)
         self->object_name != nullptr ? std::string_view{self->object_name} : std::string_view{},
         member_raw_types,
         var_type_names,
+        member_type_names,
     };
 
 #ifdef SKYRIM_BATCH_VALIDATION
@@ -2021,6 +2029,30 @@ bool G08PropGetStrCallback(void *, std::uint32_t obj_form_id, std::uint32_t prop
 
 bool G08ReadMemberStrCallback(void *, std::uint32_t member_index, char *out_buf,
                               std::size_t out_cap, std::size_t *out_len) {
+    if (out_buf == nullptr || out_len == nullptr) {
+        return false;
+    }
+    if (member_index == 1) {
+#if defined(SKYRIM_WASM_USE_COMMONLIB)
+        if (t_sync_self_obj == nullptr) {
+            return false;
+        }
+        const auto *self_re = reinterpret_cast<const RE::BSScript::Object *>(t_sync_self_obj);
+        const char *state_cstr = self_re->currentState.c_str();
+        const std::string_view sv(state_cstr != nullptr ? state_cstr : "");
+        if (sv.size() > out_cap) {
+            return false;
+        }
+        if (!sv.empty()) {
+            std::memcpy(out_buf, sv.data(), sv.size());
+        }
+        *out_len = sv.size();
+        return true;
+#else
+        (void)out_cap;
+        return false;
+#endif
+    }
     return CopyVariableString(ResolveMemberVar(member_index), out_buf, out_cap, out_len);
 }
 
@@ -2738,7 +2770,16 @@ bool G08ArrayFindCallback(void *, std::int32_t array_handle,
             return elem.IsBool() && (elem.GetBool() == (raw_bits != 0));
         case skyrim_wasm::runtime::PreparedGuest::ScalarKind::Object: {
             if (!target_obj) {
-                return elem.IsNoneObject();
+                if (elem.IsNoneObject()) {
+                    return true;
+                }
+                if (!elem.IsObject()) {
+                    return false;
+                }
+#pragma push_macro("GetObject")
+#undef GetObject
+                return elem.GetObject().get() == nullptr;
+#pragma pop_macro("GetObject")
             }
             if (!elem.IsObject()) {
                 return false;
@@ -2814,6 +2855,82 @@ bool G08ArrayFindStrCallback(void *, std::int32_t array_handle, const char *str_
 #endif
 }
 
+bool G08ArrayEqCallback(void *, std::int32_t lhs_handle, std::int32_t rhs_handle, bool *out_equal) {
+    if (out_equal == nullptr) {
+        return false;
+    }
+    *out_equal = false;
+#if defined(SKYRIM_WASM_USE_COMMONLIB)
+    const auto lhs = ResolveArrayPtr(lhs_handle);
+    const auto rhs = ResolveArrayPtr(rhs_handle);
+    // OpenPapyrus CompareVariables: null array equals empty array; null vs non-empty differs.
+    if (!lhs) {
+        *out_equal = (!rhs || rhs->size() == 0);
+        return true;
+    }
+    if (!rhs) {
+        *out_equal = (lhs->size() == 0);
+        return true;
+    }
+    if (lhs.get() == rhs.get()) {
+        *out_equal = true;
+        return true;
+    }
+    if (lhs->size() != rhs->size()) {
+        *out_equal = false;
+        return true;
+    }
+    constexpr std::uint64_t kEmptyHandle = 0x0000FFFF00000000ULL;
+    for (std::uint32_t i = 0; i < lhs->size(); ++i) {
+        const auto &a = (*lhs)[i];
+        const auto &b = (*rhs)[i];
+        if (a.IsInt() && b.IsInt()) {
+            if (a.GetSInt() != b.GetSInt()) {
+                return true;
+            }
+        } else if (a.IsFloat() && b.IsFloat()) {
+            if (!(std::fabs(a.GetFloat() - b.GetFloat()) <= 0.0001f)) {
+                return true;
+            }
+        } else if (a.IsBool() && b.IsBool()) {
+            if (a.GetBool() != b.GetBool()) {
+                return true;
+            }
+        } else if (a.IsString() && b.IsString()) {
+            const auto sa = a.GetString();
+            const auto sb = b.GetString();
+            if (sa.size() != sb.size() || _strnicmp(sa.data(), sb.data(), sa.size()) != 0) {
+                return true;
+            }
+        } else if ((a.IsObject() || a.IsNoneObject()) && (b.IsObject() || b.IsNoneObject())) {
+#pragma push_macro("GetObject")
+#undef GetObject
+            const auto oa =
+                a.IsObject() ? a.GetObject() : RE::BSTSmartPointer<RE::BSScript::Object>{};
+            const auto ob =
+                b.IsObject() ? b.GetObject() : RE::BSTSmartPointer<RE::BSScript::Object>{};
+#pragma pop_macro("GetObject")
+            if (oa.get() != ob.get()) {
+                if (!oa || !ob) {
+                    return true;
+                }
+                const auto ha = oa->GetHandle();
+                if (ha == kEmptyHandle || ha != ob->GetHandle()) {
+                    return true;
+                }
+            }
+        } else {
+            return true;
+        }
+    }
+    *out_equal = true;
+    return true;
+#else
+    *out_equal = (lhs_handle == rhs_handle);
+    return true;
+#endif
+}
+
 bool G08ObjToStrCallback(void *, std::int32_t obj_handle, char *out_buf, size_t out_cap,
                          size_t *out_len) {
     if (out_buf == nullptr || out_len == nullptr) {
@@ -2860,6 +2977,17 @@ bool G08ObjCastCallback(void *, std::int32_t obj_handle, const char *type_ptr, s
         return true;
     }
     const std::string target_name(type_ptr, type_len);
+    if (auto *vm = RE::BSScript::Internal::VirtualMachine::GetSingleton()) {
+        RE::BSTSmartPointer<RE::BSScript::ObjectTypeInfo> target_type;
+        if (vm->GetScriptObjectTypeNoLoad1(RE::BSFixedString(target_name.c_str()), target_type) &&
+            target_type) {
+            RE::BSTSmartPointer<RE::BSScript::Object> cast_result;
+            if (vm->CastObject(obj, target_type, cast_result) && cast_result) {
+                *out_handle = InternObjectPtr(cast_result.get());
+            }
+            return true;
+        }
+    }
     for (const auto *cur = obj->GetTypeInfo(); cur != nullptr; cur = cur->GetParent()) {
         if (cur->GetName() != nullptr && _stricmp(cur->GetName(), target_name.c_str()) == 0) {
             *out_handle = obj_handle;
@@ -3163,6 +3291,7 @@ skyrim_wasm::runtime::PreparedGuest::HostCallbacks BuildG08HostCallbacks() noexc
     cb.array_set_str = &G08ArraySetStrCallback;
     cb.array_find = &G08ArrayFindCallback;
     cb.array_find_str = &G08ArrayFindStrCallback;
+    cb.array_eq = &G08ArrayEqCallback;
     cb.obj_to_str = &G08ObjToStrCallback;
     cb.obj_cast = &G08ObjCastCallback;
     cb.read_member_obj = &G08ReadMemberObjCallback;

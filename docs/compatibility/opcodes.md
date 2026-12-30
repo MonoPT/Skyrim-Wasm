@@ -4,11 +4,13 @@
 
 The inspector recognizes all 36 Skyrim opcode layouts. Skyrim-Wasm now compiles Papyrus exclusively in Rust (`crates/papyrus-wasm` via `crates/skyrim-ffi`) and executes generated modules through the Rust-owned Wasmtime 48.0.11 runtime (`crates/wasm-runtime`). The C++ bridge (`src/runtime/pex_translator.cpp`) decodes OpenPapyrus's packed instruction stream and forwards validated instructions to Rust, while `src/plugin/skse_entry.cpp` handles SKSE, CommonLibSSE-NG, and OpenPapyrus VM hooks. Each row gives the number of fixed operands. Calls also have a tagged argument count and argument values. Reading an instruction does not prove execution matches Skyrim.
 
-The experimental [Rust compiler](../../crates/papyrus-wasm/src/program.rs) accepts Int, Float and Bool parameters, locals and return values. Within this scalar subset it supports opcodes 0–22 and RETURN (26). These include signed integer and float arithmetic, NOT, same-type ASSIGN, scalar CAST, comparisons and jumps. Equality uses an absolute Float difference of at most 0.0001. Ordering uses the signed difference with the same tolerance. Float division skips the destination write when the absolute divisor is below 0.0001 or NaN. Bool supports equality only. Only local destinations and literal or local sources are accepted. Programs end in an explicit RETURN. Jump targets must be instruction indices inside the function. At most 256 instructions and 256 slots including all parameters are accepted. This bounds compilation work. Loops still need an execution budget from the host.
+The [Rust compiler](../../crates/papyrus-wasm/src/program.rs) accepts `Int`, `Float`, `Bool`, `String`, `Object`, `Array`, and `None` (`::nonevar` local / void return) slots across opcodes 0–35. Scalar arithmetic and comparisons match OpenPapyrus 1.1.4 (`CodeTasklet.cpp`): `Float` equality and ordering use `FLOAT_MINIMUM` (`0.0001f`), `FDIV` skips the store when `!(|rhs| >= 0.0001f)`, integer comparisons compare the 32-bit wrapping difference against zero, and truthiness (`NOT`, `CAST -> Bool`, `JMPT`, `JMPF`) matches `Variable::IsTruthyValue()` (`CommonLibSSE-OpenPapyrus/src/RE/V/Variable.cpp:213-258`) across `Int`, `Float` (`|v| >= 0.0001f`, so tiny floats and `NaN` are falsy), `Bool`, `String` (`len != 0`), `Object` (`handle != 0`), `Array` (`host_array_length > 0`), and `None` (`false`).
+
+`CAST` (14) covers scalar conversions, `Int`/`Float`/`Bool`/`Object`/`String`/`None` to `String` (`Util.cpp:FormatVariableValueName`), `String` to `Int`/`Float` (`strtol`/`strtod` tolerance without error trapping), `Object` to `Object` via `host_obj_cast` (backed by `VirtualMachine::CastObject`), and any value to `Bool`. `None` literals (`Operand::Null`) work in `ASSIGN`, `CMP_EQ`, `RETURN` (void or nullable return), `CAST`, call arguments, `PROPSET`, and `Object[]` `ARRAY_{SET,FIND,RFIND}`. Reserved members `mem(0)` (`self`, read-only `Object`) and `mem(1)` (`::State`, read/write `String`) are supported alongside user members `mem(2+)`. Array `CMP_EQ` handles `arr == None` (`handle == 0`) and `arr1 == arr2` via `host_array_eq` (null equals empty; element-wise comparison). At most 256 instructions and 256 slots including all parameters are accepted. Programs end in an explicit or synthesized `RETURN`. Jump targets must be instruction indices inside the function. Loops still need an execution budget from the host.
 
 The Rust backend also supports two read-only host operations. The direct CALLMETHOD (23) getters operate on `self` on known classes. PEX uses the declared parent and the packed adapter uses the resolved function object name. Supported reads are Quest.GetStage/GetCurrentStageID, Quest.IsStageDone/GetStageDone, Quest.IsCompleted, GlobalVariable.GetValue and ObjectReference or Actor.GetPositionZ. PROPGET (28) accepts scalar properties on `self` using the active instance and the host's lowercase FNV-1a hash. Both require a local destination. The module imports only the callbacks it needs from `env`. The loader must supply those callbacks.
 
-String parameters, locals, literals and results support same-type assignment, equality, STRCAT (27) and self properties. Equality and concatenation use the host's string functions. String casts, ordering and truth tests are unsupported. PROPSET (29) accepts Int, Float, Bool and String values on `self`. It passes receiver -1 and the original name to `host_prop_set`. A host failure traps. Replaying a function after a write could duplicate side effects.
+String parameters, locals, literals and results support assignment (including `None`), case-insensitive equality (`host_str_eq`), truthiness (`len != 0`), casts (`Int`/`Float`/`Bool`/`Object`/`None` <-> `String`), STRCAT (27), and self properties. PROPSET (29) accepts `Int`, `Float`, `Bool`, `String`, `Object`, `Array`, and `None` values on `self`, member, or local object receivers. A host failure traps. Replaying a function after a write could duplicate side effects.
 
 Array instructions 30–35 support creation, length, indexed reads and writes, Find and RFind for Int[], Float[], Bool[] and String[]. Array parameters, locals and results use host handles. Assignment copies a handle. Indices, lengths and search starts must be Int. The element type must match exactly. The host implements allocation, bounds handling and search semantics. Object arrays use element ID 1 and host tag 5 for object values. Packed member arrays pass negative member indices to the host. The packed comparison uses an Int[] fixture. Synthetic PEX tests check the callback arguments for all four types.
 
@@ -16,9 +18,9 @@ CALLPARENT (24) and CALLSTATIC (25) accept up to 32 typed arguments and a local 
 
 Synthetic tests now exercise all 36 opcode shapes within these limits. The packed tests compare a trace followed by a parent call, a wait with a retained local and a loop with two suspensions. A mixed fixture checks that a static read runs once before a wait and a parent read runs once after it. These paths have standalone evidence only. The Windows Rust probe remains restricted to RustPortProbe.Run. The [resumable reader](../../crates/papyrus-pex/src/lib.rs) also emits generic calls on self and local objects. The packed adapter adds member receivers. Object handles are opaque 32-bit values. The VM owns type resolution, state changes, event ordering and handle lifetimes. A synthetic host accepts GoToState and returns the state on GetState. The compiler does not implement a Papyrus state machine or read multiple named states from disk. Named array property reads suspend for host resolution. Writes use the existing property callback.
 
-The Phase B interpreter comparison covers the integer sum loop. Both packed compilers reject the tested String-to-Int cast, unsupported raw type and reserved member. Rust exposes a single unsupported status for these cases. No retail interpreter trace or full equivalence is claimed.
+The Phase B interpreter comparison covers the integer sum loop. Invalid casts (such as `Array -> Int` or `Object -> Int`), unsupported raw types, and writes to read-only `mem(0)` (`self`) are rejected with a single unsupported status. Offline tests cover all 36 opcodes and the Phase 1 OpenPapyrus 1.1.4 parity semantics (`host_execution`, `translator`, `rust_bridge`, and `test_rust_port.py`). No retail interpreter trace or full VM equivalence is claimed without an in-game run.
 
-The [PEX tests](../../tests/test_rust_port.py) execute synthetic functions under Wasmtime with fuel. The packed adapter is tested separately. The table below describes the wider C++ coverage.
+The [PEX tests](../../tests/test_rust_port.py) execute synthetic functions under Wasmtime with fuel. The packed adapter and Rust host runtime are tested in `tests/translator.cpp`, `tests/rust_bridge.cpp`, and `crates/wasm-runtime/tests/host_execution.rs`. The table below summarizes current Rust translation boundaries.
 
 | ID | Opcode | Fixed | Translation boundary |
 | ---: | --- | ---: | --- |
@@ -32,19 +34,19 @@ The [PEX tests](../../tests/test_rust_port.py) execute synthetic functions under
 | 7 | IDIV | 3 | Guarded i32 division (skips store on 0; wraps `INT32_MIN / -1`) |
 | 8 | FDIV | 3 | Guarded f32 division (skips store when `!(|rhs| >= 0.0001f)`) |
 | 9 | IMOD | 3 | Guarded i32 remainder (skips store on 0) |
-| 10 | NOT | 2 | Logical negation of Int, Bool, or Float truthiness |
+| 10 | NOT | 2 | Logical negation of `Int`, `Float` (`\|v\| >= 0.0001f`), `Bool`, `String`, `Object`, `Array` (`length > 0`), or `None` truthiness |
 | 11 | INEG | 2 | Checked local i32 negation with wraparound |
 | 12 | FNEG | 2 | f32 negation |
-| 13 | ASSIGN | 2 | Local/member assignment (`Int`, `Float`, `Bool`, `String`, `Object`, `Array`, `None`), including `mem(0)` (`self`) reads, `mem(1)` (`::State`) string writes, string literal member writes, and `host_write_member_arr` |
-| 14 | CAST | 2 | Scalar conversions (`Int`, `Float`, `Bool`), object casts (`host_obj_cast`), and `Int`/`Float`/`Bool`/`Object`/`String`/`None` to `String` |
-| 15 | CMP_EQ | 3 | `Int`/`Bool`/object/array handle equality, `Float` equality within `0.0001f`, `None` checks, and case-insensitive `String` equality (`host_str_eq`) |
-| 16 | CMP_LT | 3 | `Int` signed `<` and `Float` `< -0.0001f` difference |
-| 17 | CMP_LTE | 3 | `Int` signed `<=` and `Float` `<= 0.0001f` difference |
-| 18 | CMP_GT | 3 | `Int` signed `>` and `Float` `> 0.0001f` difference |
-| 19 | CMP_GTE | 3 | `Int` signed `>=` and `Float` `>= -0.0001f` difference |
-| 20 | JMP | 1 | Structured loop/else jumps, or general `loop` + `br_table` CFG relooper fallback |
-| 21 | JMPT | 2 | Structured forward `if`/loop exits, or general `loop` + `br_table` CFG relooper fallback |
-| 22 | JMPF | 2 | Structured forward `if`/loop exits, or general `loop` + `br_table` CFG relooper fallback |
+| 13 | ASSIGN | 2 | Local/member assignment (`Int`, `Float`, `Bool`, `String`, `Object`, `Array`, `None`), including `mem(0)` (`self`) reads, `mem(1)` (`::State`) string reads/writes, string literal member writes, and `host_write_member_arr` |
+| 14 | CAST | 2 | Scalar conversions (`Int`, `Float`, `Bool`), `String -> Int`/`Float`, `Int`/`Float`/`Bool`/`Object`/`String`/`None` to `String`, any value to `Bool`, and `Object -> Object` (`host_obj_cast` via `VirtualMachine::CastObject`) |
+| 15 | CMP_EQ | 3 | `Int`/`Bool`/object equality, `Float` equality within `0.0001f`, `None` checks (`handle == 0`), array equality (`host_array_eq`), and case-insensitive `String` equality (`host_str_eq`) |
+| 16 | CMP_LT | 3 | `Int` signed wrapping `<` and `Float` `< -0.0001f` difference |
+| 17 | CMP_LTE | 3 | `Int` signed wrapping `<=` and `Float` `<= 0.0001f` difference |
+| 18 | CMP_GT | 3 | `Int` signed wrapping `>` and `Float` `> 0.0001f` difference |
+| 19 | CMP_GTE | 3 | `Int` signed wrapping `>=` and `Float` `>= -0.0001f` difference |
+| 20 | JMP | 1 | `loop` + `br_table` CFG dispatch |
+| 21 | JMPT | 2 | Branch if truthy (`Variable::IsTruthyValue()` across all slot types and `None`) |
+| 22 | JMPF | 2 | Branch if falsy (`Variable::IsTruthyValue()` across all slot types and `None`) |
 | 23 | CALLMETHOD | 3 | Fast paths, sync native VM fallback, or resumable `DispatchMethodCall1` suspension (supports negative-handle member array args) |
 | 24 | CALLPARENT | 2 | Sync native VM fallback against parent `ObjectTypeInfo`, or resumable suspension |
 | 25 | CALLSTATIC | 3 | Sync native VM fallback, or resumable `DispatchStaticCall` suspension |

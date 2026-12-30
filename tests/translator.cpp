@@ -746,6 +746,213 @@ bool TestConstReturnAndRejections() {
     return Check(!bad.has_value() && !reason.empty(), "Bad opcode should be rejected with reason");
 }
 
+bool TestPhase1OpcodeParity() {
+    // 1. Object -> Object CAST with var_type_names, plus rejection when type name is missing.
+    {
+        BitWriter bw;
+        bw.write_opcode(14); // CAST dst(1), src(0)
+        bw.write_local(2, 1);
+        bw.write_local(2, 0);
+        bw.write_opcode(26);
+        bw.write_local(2, 1);
+
+        const std::array<std::uint64_t, 2> types{kTypeObject, kTypeObject};
+        std::string reason;
+        const auto missing = TranslateRustScalar(
+            {bw.position(), 8, 2, 0, bw.data(), 1, types, kTypeObject}, nullptr, nullptr, &reason);
+        if (!Check(!missing.has_value(), "Object cast without target type name must be rejected")) {
+            return false;
+        }
+
+        const std::array<std::string_view, 2> type_names{"Form", "Actor"};
+        const auto wasm = TranslateRustScalar({bw.position(),
+                                               8,
+                                               2,
+                                               0,
+                                               bw.data(),
+                                               1,
+                                               types,
+                                               kTypeObject,
+                                               "TestScript",
+                                               {},
+                                               type_names});
+        if (!Check(wasm.has_value(), "Object cast with var_type_names should translate")) {
+            return false;
+        }
+        PreparedGuest::HostCallbacks cb{};
+        cb.obj_cast = [](void *, std::int32_t handle, const char *type_ptr, size_t type_len,
+                         std::int32_t *out_handle) -> bool {
+            *out_handle = (handle == 5 && std::string_view(type_ptr, type_len) == "Actor") ? 9 : 0;
+            return true;
+        };
+        const PreparedGuest guest(*wasm);
+        const std::array<PreparedGuest::ScalarValue, 1> ok_args{
+            PreparedGuest::ScalarValue{PreparedGuest::ScalarKind::Object, 5}};
+        const auto ok_res =
+            guest.invokeScalarTimed(ok_args, PreparedGuest::ScalarKind::Object, &cb);
+        if (!Check(ok_res.value.raw_bits == 9, "Object cast result mismatch")) {
+            return false;
+        }
+    }
+
+    // 2. String -> Int cast and Int/None -> String cast through packed bytecode.
+    {
+        BitWriter bw;
+        bw.write_opcode(14); // CAST int_out(1), str_in(0)
+        bw.write_local(2, 1);
+        bw.write_local(2, 0);
+        bw.write_opcode(14); // CAST str_out(2), int_out(1)
+        bw.write_local(2, 2);
+        bw.write_local(2, 1);
+        bw.write_opcode(26);
+        bw.write_local(2, 2);
+
+        const std::array<std::uint64_t, 3> types{kTypeString, kTypeInt, kTypeString};
+        const auto wasm =
+            TranslateRustScalar({bw.position(), 8, 2, 0, bw.data(), 1, types, kTypeString});
+        if (!Check(wasm.has_value(), "String <-> Int casts should translate")) {
+            return false;
+        }
+        const PreparedGuest guest(*wasm);
+        const std::array<PreparedGuest::ScalarValue, 1> args{StringArg(" -123tail")};
+        const auto res = guest.invokeScalarTimed(args, PreparedGuest::ScalarKind::String);
+        if (!Check(res.value.str_value == "-123", "String <-> Int cast round-trip mismatch")) {
+            return false;
+        }
+    }
+
+    // 3. None literal in ASSIGN, CMP_EQ, and non-void RETURN.
+    {
+        BitWriter bw;
+        bw.write_opcode(13); // ASSIGN loc(0), None
+        bw.write_local(2, 0);
+        bw.write_none();
+        bw.write_opcode(15); // CMP_EQ cond(1), loc(0), None
+        bw.write_local(2, 1);
+        bw.write_local(2, 0);
+        bw.write_none();
+        bw.write_opcode(22); // JMPF cond(1) -> ret_none
+        bw.write_local(2, 1);
+        const std::uint32_t patch = bw.position();
+        bw.write_bits(8, 0);
+        bw.write_opcode(26); // RETURN None (Object)
+        bw.write_none();
+        bw.patch_bits(patch, 8, bw.position());
+        bw.write_opcode(26);
+        bw.write_local(2, 0);
+
+        const std::array<std::uint64_t, 2> types{kTypeObject, kTypeBool};
+        const auto wasm =
+            TranslateRustScalar({bw.position(), 8, 2, 0, bw.data(), 0, types, kTypeObject});
+        if (!Check(wasm.has_value(), "None literal ASSIGN/CMP_EQ/RETURN should translate")) {
+            return false;
+        }
+        const PreparedGuest guest(*wasm);
+        const auto res = guest.invokeScalarTimed({}, PreparedGuest::ScalarKind::Object);
+        if (!Check(res.value.raw_bits == 0, "None Object return should be 0")) {
+            return false;
+        }
+    }
+
+    // 4. mem(0) (self) read and mem(1) (::State) read/write.
+    {
+        BitWriter bw;
+        bw.write_opcode(13); // ASSIGN self_loc(0), mem(0)
+        bw.write_local(2, 0);
+        bw.write_member(2, 0);
+        bw.write_opcode(13); // ASSIGN mem(1), "Active"
+        bw.write_member(2, 1);
+        bw.write_string("Active");
+        bw.write_opcode(13); // ASSIGN state_loc(1), mem(1)
+        bw.write_local(2, 1);
+        bw.write_member(2, 1);
+        bw.write_opcode(26);
+        bw.write_local(2, 1);
+
+        const std::array<std::uint64_t, 2> types{kTypeObject, kTypeString};
+        const auto wasm =
+            TranslateRustScalar({bw.position(), 8, 2, 2, bw.data(), 0, types, kTypeString});
+        if (!Check(wasm.has_value(), "mem(0) read and mem(1) read/write should translate")) {
+            return false;
+        }
+
+        struct HostState {
+            bool saw_self{false};
+            std::string state;
+        } hs{};
+
+        PreparedGuest::HostCallbacks cb{};
+        cb.user_data = &hs;
+        cb.read_member_obj = [](void *ud, std::uint32_t idx, std::int32_t *out) -> bool {
+            if (idx != 0) {
+                return false;
+            }
+            static_cast<HostState *>(ud)->saw_self = true;
+            *out = 42;
+            return true;
+        };
+        cb.write_member_str = [](void *ud, std::uint32_t idx, const char *p, size_t n) -> bool {
+            if (idx != 1) {
+                return false;
+            }
+            static_cast<HostState *>(ud)->state.assign(p, n);
+            return true;
+        };
+        cb.read_member_str = [](void *ud, std::uint32_t idx, char *buf, size_t cap,
+                                size_t *len) -> bool {
+            if (idx != 1) {
+                return false;
+            }
+            const auto &s = static_cast<const HostState *>(ud)->state;
+            if (s.size() > cap) {
+                return false;
+            }
+            std::memcpy(buf, s.data(), s.size());
+            *len = s.size();
+            return true;
+        };
+        const PreparedGuest guest(*wasm);
+        const auto res = guest.invokeScalarTimed({}, PreparedGuest::ScalarKind::String, &cb);
+        if (!Check(hs.saw_self && res.value.str_value == "Active", "mem(0)/mem(1) mismatch")) {
+            return false;
+        }
+    }
+
+    // 5. Array CMP_EQ invokes array_eq callback.
+    {
+        BitWriter bw;
+        bw.write_opcode(15); // CMP_EQ cond(2), a(0), b(1)
+        bw.write_local(2, 2);
+        bw.write_local(2, 0);
+        bw.write_local(2, 1);
+        bw.write_opcode(26);
+        bw.write_local(2, 2);
+
+        const std::array<std::uint64_t, 3> types{kTypeIntArray, kTypeIntArray, kTypeBool};
+        const auto wasm =
+            TranslateRustScalar({bw.position(), 8, 2, 0, bw.data(), 2, types, kTypeBool});
+        if (!Check(wasm.has_value(), "Array CMP_EQ should translate")) {
+            return false;
+        }
+        PreparedGuest::HostCallbacks cb{};
+        cb.array_eq = [](void *, std::int32_t lhs, std::int32_t rhs, bool *out_eq) -> bool {
+            *out_eq = (lhs == 10 && rhs == 20);
+            return true;
+        };
+        const PreparedGuest guest(*wasm);
+        const std::array<PreparedGuest::ScalarValue, 2> args{
+            PreparedGuest::ScalarValue{PreparedGuest::ScalarKind::Array, 10},
+            PreparedGuest::ScalarValue{PreparedGuest::ScalarKind::Array, 20},
+        };
+        const auto res = guest.invokeScalarTimed(args, PreparedGuest::ScalarKind::Bool, &cb);
+        if (!Check(res.value.raw_bits == 1, "Array CMP_EQ mismatch")) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -753,7 +960,7 @@ int main() {
         if (!TestAffineAndLargeInt() || !TestSumLoop() || !TestIntDivModAndWraparoundCmp() ||
             !TestFloatAndCast() || !TestVoidReturnAndNoneLocal() || !TestStringsAndArrays() ||
             !TestHostCallbacks() || !TestMixedCallEligibility() || !TestResumableLoop() ||
-            !TestConstReturnAndRejections()) {
+            !TestConstReturnAndRejections() || !TestPhase1OpcodeParity()) {
             return 1;
         }
         std::puts("Translator checks passed.");

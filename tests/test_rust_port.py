@@ -259,10 +259,15 @@ class RustPortTests(unittest.TestCase):
             execute(trunc, [3.9, -3.9, float("nan"), float("inf"), -float("inf")]),
             [3, -3, 0, 2**31 - 1, -(2**31)],
         )
+        # OpenPapyrus Variable::IsTruthyValue() (Variable.cpp:236) uses |v| >= 0.0001f,
+        # so tiny floats and NaN are falsy.
         negated = script(
             bytes([10]) + cond + n, bytes([26]) + cond, parameter=9, result=8
         )
-        self.assertEqual(execute(negated, [-0.0, 0.1, float("nan")]), [1, 0, 0])
+        self.assertEqual(
+            execute(negated, [-0.0, 0.00001, 0.0001, 0.1, float("nan")]),
+            [1, 1, 0, 0, 1],
+        )
 
         branch = script(
             bytes([22]) + n + integer(2),
@@ -271,7 +276,10 @@ class RustPortTests(unittest.TestCase):
             parameter=9,
             result=9,
         )
-        self.assertEqual(execute(branch, [-0.0, 0.1, float("nan")]), [0, 1, 1])
+        self.assertEqual(
+            execute(branch, [-0.0, 0.00001, 0.0001, 0.1, float("nan")]),
+            [0, 0, 1, 1, 0],
+        )
 
     def test_mixed_signature_and_int_to_float_cast(self):
         value, acc, scale, enabled = local(4), local(5), local(10), local(11)
@@ -487,6 +495,52 @@ class GuestStrings(unittest.TestCase):
         run = bind(store, module, {"host_str_eq": lambda a, b: int(a != b)})
         self.assertEqual(run(store, 0), 1)
 
+    def test_string_and_none_casts_and_truthiness(self):
+        # String -> Int cast uses host_str_to_i32.
+        data = script(
+            bytes([14]) + local(5) + literal(16),
+            bytes([26]) + local(5),
+        )
+        store, module = host_module(data)
+        run = bind(store, module, {"host_str_to_i32": lambda handle: handle & 0xFFFF})
+        self.assertEqual(run(store, 0), 3)
+
+        # Bool -> String cast uses host_bool_to_str.
+        bool_str = script(
+            bytes([14]) + local(5) + local(4),
+            bytes([26]) + local(5),
+            parameter=8,
+            accumulator=15,
+            result=15,
+        )
+        store, module = host_module(bool_str)
+        run = bind(
+            store, module, {"host_bool_to_str": lambda v: 0x1004 if v else 0x2005}
+        )
+        self.assertEqual(run(store, 1), 0x1004)
+        self.assertEqual(run(store, 0), 0x2005)
+
+        # None -> Bool via NOT produces 1 without any host callback.
+        none_not = script(
+            bytes([10]) + local(7) + bytes([0]),
+            bytes([26]) + local(7),
+            result=8,
+        )
+        self.assertEqual(execute(none_not, [0]), [1])
+
+        # String truthiness via JMPF checks length bits (handle & 0xFFFF != 0).
+        str_branch = script(
+            bytes([22]) + local(4) + integer(2),
+            bytes([26]) + integer(1),
+            bytes([26]) + integer(0),
+            parameter=15,
+            result=3,
+        )
+        store, module = host_module(str_branch)
+        run = bind(store, module, {})
+        self.assertEqual(run(store, 0), 0)
+        self.assertEqual(run(store, 0x04000003), 1)
+
     def test_rejects_bad_strings_and_receivers(self):
         write = bytes([29]) + local(13)
         for instruction, name, parent in [
@@ -495,7 +549,6 @@ class GuestStrings(unittest.TestCase):
             (write + local(14) + local(4), b"", b"Quest"),
             (write + local(14) + local(4), b"x" * 4097, b"Quest"),
             (write + local(14) + literal(13), b"a\0b", b"Quest"),
-            (bytes([14]) + local(5) + literal(16), b"", None),
             (bytes([27]) + local(5) + literal(16) + integer(1), b"", None),
         ]:
             with self.assertRaises(subprocess.CalledProcessError):
@@ -504,6 +557,17 @@ class GuestStrings(unittest.TestCase):
                         instruction, bytes([26]) + local(4), parent=parent, member=name
                     )
                 )
+        # Casting Array -> Int is rejected per OpenPapyrus CodeTasklet::ConvertVariable.
+        with self.assertRaises(subprocess.CalledProcessError):
+            compile_pex(
+                script(
+                    bytes([14]) + local(5) + local(4),
+                    bytes([26]) + local(5),
+                    parameter=17,
+                    accumulator=3,
+                    result=3,
+                )
+            )
 
 
 class PrimitiveArrays(unittest.TestCase):

@@ -361,7 +361,55 @@ static bool CheckNoneSlotAndVoidReturn() {
     return true;
 }
 
+static bool CheckNullAndReservedMembers() {
+    auto input = std::make_unique<RustProgramV6>();
+    auto output = std::make_unique<RustOutputV2>();
+    auto text = std::make_unique<RustTextV4>();
+
+    // Tag 19 (Null) with value 0 is accepted for Object return; non-zero value is rejected.
+    input->slot_count = 0;
+    input->step_count = 1;
+    input->steps[0] = {26, 1, {{19, 1}}};
+    if (skyrim_compile_program_v6(6, input.get(), output.get(), 0, 1, text.get(), 0) != -1) {
+        return false;
+    }
+    input->steps[0] = {26, 1, {{19, 0}}};
+    if (skyrim_compile_program_v6(6, input.get(), output.get(), 0, 1, text.get(), 0) <= 0) {
+        return false;
+    }
+
+    // mem(0) (self) is readable as Object, but writing to mem(0) is rejected.
+    input->slot_count = 1;
+    input->types[0] = 1;
+    input->step_count = 2;
+    input->steps[0] = {13, 2, {{31, 0}, {6, 0}}};
+    input->steps[1] = {26, 1, {{6, 0}}};
+    if (skyrim_compile_program_v6(6, input.get(), output.get(), 1, 1, text.get(), 0) != -1) {
+        return false;
+    }
+    input->steps[0] = {13, 2, {{6, 0}, {31, 0}}};
+    if (skyrim_compile_program_v6(6, input.get(), output.get(), 0, 1, text.get(), 0) <= 0) {
+        return false;
+    }
+
+    // mem(1) (::State) accepts String read/write and rejects Int type at index 1.
+    input->types[0] = 2;
+    input->steps[0] = {13, 2, {{32, 1}, {6, 0}}};
+    input->steps[1] = {26, 1, {{32, 1}}};
+    if (skyrim_compile_program_v6(6, input.get(), output.get(), 1, 2, text.get(), 0) <= 0) {
+        return false;
+    }
+    input->types[0] = 3;
+    input->steps[0] = {13, 2, {{33, 1}, {6, 0}}};
+    input->steps[1] = {26, 1, {{33, 1}}};
+    return skyrim_compile_program_v6(6, input.get(), output.get(), 1, 3, text.get(), 0) == -1;
+}
+
 int main() {
+    if (!CheckNullAndReservedMembers()) {
+        return 10;
+    }
+
     if (!CheckNoneSlotAndVoidReturn()) {
         return 9;
     }

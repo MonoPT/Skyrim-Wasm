@@ -112,7 +112,14 @@ fn scalar(
     names: &std::collections::HashMap<Vec<u8>, u32>,
 ) -> Result<Operand> {
     match value {
+        Value::None => Ok(Operand::Null),
         Value::Identifier(name) => {
+            if name.eq_ignore_ascii_case(b"self") {
+                return Ok(Operand::Member(0, papyrus_ir::Element::Object));
+            }
+            if name.eq_ignore_ascii_case(b"::state") {
+                return Ok(Operand::Member(1, papyrus_ir::Element::String));
+            }
             let slot = names
                 .get(&name.to_ascii_lowercase())
                 .ok_or(Error::Invalid)?;
@@ -122,7 +129,6 @@ fn scalar(
         Value::Float(value) => Ok(Operand::FloatBits(value.to_bits())),
         Value::Integer(value) => Ok(Operand::Int(*value)),
         Value::Bool(value) => Ok(Operand::Bool(*value)),
-        _ => Err(Error::Unsupported),
     }
 }
 
@@ -152,6 +158,7 @@ fn parse(bytes: &[u8], resumable: bool) -> Result<papyrus_ir::Program> {
 
     let mut names = HashMap::new();
     let mut slots = Vec::new();
+    let mut slot_type_names: Vec<&[u8]> = Vec::new();
     for variable in function.params.iter().chain(&function.locals) {
         let kind = slot_type(variable.type_name)?;
         let key = variable.name.to_ascii_lowercase();
@@ -160,6 +167,7 @@ fn parse(bytes: &[u8], resumable: bool) -> Result<papyrus_ir::Program> {
         }
 
         slots.push(kind);
+        slot_type_names.push(variable.type_name);
     }
 
     let mut literals = papyrus_ir::Literals::default();
@@ -235,11 +243,24 @@ fn parse(bytes: &[u8], resumable: bool) -> Result<papyrus_ir::Program> {
             if matches!(opcode, 20..=22) && index + 1 == operands.len() {
                 let target = jump_target(ip, value)?;
                 args.push(Operand::Int(target as i32));
-            } else if opcode == 26 && matches!(value, Value::None) {
+            } else if opcode == 26
+                && matches!(value, Value::None)
+                && result == papyrus_ir::SlotType::None
+            {
                 args.push(Operand::Discard);
             } else {
                 args.push(scalar(&mut literals, value, &names)?);
             }
+        }
+
+        if opcode == 14
+            && let [Operand::Local(dst_idx), src] = args.as_slice()
+            && slots.get(*dst_idx as usize) == Some(&papyrus_ir::SlotType::Object)
+            && !matches!(src, Operand::Null)
+            && let Some(&type_name) = slot_type_names.get(*dst_idx as usize)
+            && !type_name.is_empty()
+        {
+            args.push(literals.append(type_name).ok_or(Error::Unsupported)?);
         }
 
         steps.push(Step { opcode, args });

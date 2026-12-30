@@ -20,6 +20,9 @@ fn load(f: &mut Function, imports: &mut Imports, value: Operand) {
         Operand::MemberArray(index, _) => {
             f.instruction(&Op::I32Const(-(index as i32)));
         }
+        Operand::Null => {
+            f.instruction(&Op::I32Const(0));
+        }
         Operand::Receiver(_) | Operand::Discard | Operand::Method(_) | Operand::PropertyHash(_) => {
             unreachable!("host metadata is not a scalar")
         }
@@ -151,24 +154,106 @@ fn store_float(
     }
 }
 
-fn cast(f: &mut Function, source: SlotType, destination: SlotType) {
-    use SlotType::{Bool, Float, Int};
-    match (source, destination) {
-        (Int | Bool, Float) => {
-            f.instruction(&Op::F32ConvertI32S);
+/// Emit Papyrus `Variable::IsTruthyValue()` (`CommonLibSSE-OpenPapyrus/src/RE/V/Variable.cpp:213`).
+fn emit_truthy(f: &mut Function, imports: &mut Imports, value: Operand, source: SlotType) {
+    match source {
+        SlotType::None => {
+            f.instruction(&Op::I32Const(0));
         }
-        (Float, Int) => {
-            f.instruction(&Op::I32TruncSatF32S);
-        }
-        (Float, Bool) => {
-            f.instruction(&Op::F32Const(0.0.into()));
-            f.instruction(&Op::F32Ne);
-        }
-        (Int, Bool) => {
+        SlotType::Int | SlotType::Bool | SlotType::Object => {
+            load(f, imports, value);
             f.instruction(&Op::I32Const(0));
             f.instruction(&Op::I32Ne);
         }
-        _ => {} // Same type or a canonical Bool promoted to Int.
+        SlotType::Float => {
+            load(f, imports, value);
+            f.instruction(&Op::F32Abs);
+            f.instruction(&Op::F32Const(FLOAT_MINIMUM.into()));
+            f.instruction(&Op::F32Ge);
+        }
+        SlotType::String => {
+            load(f, imports, value);
+            f.instruction(&Op::I32Const(0xffff));
+            f.instruction(&Op::I32And);
+            f.instruction(&Op::I32Const(0));
+            f.instruction(&Op::I32Ne);
+        }
+        SlotType::Array(_) => {
+            load(f, imports, value);
+            f.instruction(&Op::Call(imports.require(Host::ArrayLength)));
+            f.instruction(&Op::I32Const(0));
+            f.instruction(&Op::I32GtS);
+        }
+    }
+}
+
+fn emit_cast(
+    f: &mut Function,
+    imports: &mut Imports,
+    value: Operand,
+    source: SlotType,
+    destination: SlotType,
+) {
+    use SlotType::{Bool, Float, Int, None, Object, String};
+    if destination == Bool {
+        emit_truthy(f, imports, value, source);
+        return;
+    }
+
+    match (source, destination) {
+        (None, Object) => {
+            f.instruction(&Op::I32Const(0));
+        }
+        (None, String) => {
+            f.instruction(&Op::Call(imports.require(Host::NoneToString)));
+        }
+        (Int, String) => {
+            load(f, imports, value);
+            f.instruction(&Op::Call(imports.require(Host::IntToString)));
+        }
+        (Float, String) => {
+            load(f, imports, value);
+            f.instruction(&Op::Call(imports.require(Host::FloatToString)));
+        }
+        (Bool, String) => {
+            load(f, imports, value);
+            f.instruction(&Op::Call(imports.require(Host::BoolToString)));
+        }
+        (Object, String) => {
+            load(f, imports, value);
+            f.instruction(&Op::Call(imports.require(Host::ObjectToString)));
+        }
+        (String, Int) => {
+            load(f, imports, value);
+            f.instruction(&Op::Call(imports.require(Host::StringToInt)));
+        }
+        (String, Float) => {
+            load(f, imports, value);
+            f.instruction(&Op::Call(imports.require(Host::StringToFloat)));
+        }
+        (Int, Float) => {
+            load(f, imports, value);
+            f.instruction(&Op::F32ConvertI32S);
+        }
+        (Bool, Float) => {
+            load(f, imports, value);
+            f.instruction(&Op::I32Const(0));
+            f.instruction(&Op::I32Ne);
+            f.instruction(&Op::F32ConvertI32S);
+        }
+        (Float, Int) => {
+            load(f, imports, value);
+            f.instruction(&Op::I32TruncSatF32S);
+        }
+        (Bool, Int) => {
+            load(f, imports, value);
+            f.instruction(&Op::I32Const(0));
+            f.instruction(&Op::I32Ne);
+        }
+        _ => {
+            // Same-type cast (Int->Int, Float->Float, String->String).
+            load(f, imports, value);
+        }
     }
 }
 
@@ -313,6 +398,7 @@ fn emit(
     step: &Step,
     depth: u32,
     pc: u32,
+    result_type: SlotType,
     kind: impl Fn(&Operand) -> SlotType,
 ) {
     use Operand::Int;
@@ -354,10 +440,14 @@ fn emit(
             });
         }
         (33, [array, index, value]) => {
+            let SlotType::Array(elem) = kind(array) else {
+                unreachable!("validated array target");
+            };
+            let elem_kind = elem.scalar();
             load(f, imports, *array);
             load(f, imports, *index);
-            array_value(f, imports, *value, kind(value));
-            let host = if kind(value) == SlotType::String {
+            array_value(f, imports, *value, elem_kind);
+            let host = if elem_kind == SlotType::String {
                 Host::ArraySetString
             } else {
                 Host::ArraySet
@@ -366,14 +456,18 @@ fn emit(
             f.instruction(&Op::Drop);
         }
         (34 | 35, [array, dest, value, start]) => {
-            let host = if kind(value) == SlotType::String {
+            let SlotType::Array(elem) = kind(array) else {
+                unreachable!("validated array source");
+            };
+            let elem_kind = elem.scalar();
+            let host = if elem_kind == SlotType::String {
                 Host::ArrayFindString
             } else {
                 Host::ArrayFind
             };
             store_to(f, imports, *dest, |f, imports| {
                 load(f, imports, *array);
-                array_value(f, imports, *value, kind(value));
+                array_value(f, imports, *value, elem_kind);
                 load(f, imports, *start);
                 f.instruction(&Op::I32Const(i32::from(step.opcode == 35)));
                 f.instruction(&Op::Call(imports.require(host)));
@@ -413,6 +507,42 @@ fn emit(
         (29, [Operand::Text(name), receiver, value]) => {
             write_property(f, imports, *name, *receiver, *value, kind(value));
         }
+        (14, [dest, value, Operand::Text(type_handle)]) => {
+            store_to(f, imports, *dest, |f, imports| {
+                if matches!(value, Operand::Null) {
+                    f.instruction(&Op::I32Const(0));
+                } else {
+                    load(f, imports, *value);
+                    f.instruction(&Op::I32Const((*type_handle >> 16) as i32));
+                    f.instruction(&Op::I32Const((*type_handle & 0xffff) as i32));
+                    f.instruction(&Op::Call(imports.require(Host::ObjectCast)));
+                }
+            });
+        }
+        (15, [dest, Operand::Null, Operand::Null]) => {
+            store_to(f, imports, *dest, |f, _| {
+                f.instruction(&Op::I32Const(1));
+            });
+        }
+        (15, [dest, Operand::Null, rhs]) => {
+            store_to(f, imports, *dest, |f, imports| {
+                load(f, imports, *rhs);
+                f.instruction(&Op::I32Eqz);
+            });
+        }
+        (15, [dest, lhs, Operand::Null]) => {
+            store_to(f, imports, *dest, |f, imports| {
+                load(f, imports, *lhs);
+                f.instruction(&Op::I32Eqz);
+            });
+        }
+        (15, [dest, lhs, rhs]) if matches!(kind(lhs), SlotType::Array(_)) => {
+            store_to(f, imports, *dest, |f, imports| {
+                load(f, imports, *lhs);
+                load(f, imports, *rhs);
+                f.instruction(&Op::Call(imports.require(Host::ArrayEqual)));
+            });
+        }
         (opcode, [dest, lhs, rhs]) if kind(lhs) == SlotType::String => {
             let host = if opcode == 27 {
                 Host::Concat
@@ -435,13 +565,8 @@ fn emit(
         (10, [dest, value]) => {
             let source_kind = kind(value);
             store_to(f, imports, *dest, |f, imports| {
-                load(f, imports, *value);
-                if source_kind == SlotType::Float {
-                    f.instruction(&Op::F32Const(0.0.into()));
-                    f.instruction(&Op::F32Eq);
-                } else {
-                    f.instruction(&Op::I32Eqz);
-                }
+                emit_truthy(f, imports, *value, source_kind);
+                f.instruction(&Op::I32Eqz);
             });
         }
         (12, [dest, value]) => {
@@ -454,8 +579,7 @@ fn emit(
             let source_kind = kind(value);
             let target_kind = kind(dest);
             store_to(f, imports, *dest, |f, imports| {
-                load(f, imports, *value);
-                cast(f, source_kind, target_kind);
+                emit_cast(f, imports, *value, source_kind, target_kind);
             });
         }
         (11, [dest, value]) => {
@@ -478,8 +602,7 @@ fn emit(
         (21 | 22, [condition, Int(target)]) => {
             f.instruction(&Op::I32Const(*target));
             f.instruction(&Op::LocalSet(pc));
-            load(f, imports, *condition);
-            cast(f, kind(condition), SlotType::Bool);
+            emit_truthy(f, imports, *condition, kind(condition));
             if step.opcode == 22 {
                 f.instruction(&Op::I32Eqz);
             }
@@ -487,7 +610,7 @@ fn emit(
             f.instruction(&Op::BrIf(depth));
         }
         (26, [value]) => {
-            if !matches!(value, Operand::Discard) && kind(value) != SlotType::None {
+            if result_type != SlotType::None {
                 load(f, imports, *value);
             }
             f.instruction(&Op::Return);
@@ -540,6 +663,7 @@ pub fn compile_program(program: &Program) -> Vec<u8> {
             step,
             count - ip as u32 - 1,
             pc,
+            program.result(),
             |value| program.kind(value).expect("validated slot"),
         );
     }

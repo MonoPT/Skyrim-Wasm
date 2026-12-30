@@ -79,8 +79,11 @@ impl SelfMethod {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operand {
     Discard,
+    /// Papyrus `None` literal value (distinct from `Discard`).
+    Null,
     /// Zero selects self, indices from two select object members.
     Receiver(u32),
+    /// Index 0 is read-only `self` (`Object`), 1 is `::State` (`String`), >= 2 are script fields.
     Member(u32, Element),
     MemberArray(u32, Element),
     Method(SelfMethod),
@@ -224,6 +227,9 @@ impl Program {
     pub fn kind(&self, value: &Operand) -> Option<SlotType> {
         match value {
             Operand::Receiver(_) => None,
+            Operand::Null => Some(SlotType::None),
+            Operand::Member(0, Element::Object) => Some(SlotType::Object),
+            Operand::Member(1, Element::String) => Some(SlotType::String),
             Operand::Member(2..=2147483647, element) => Some(element.scalar()),
             Operand::Member(..) => None,
             Operand::MemberArray(2..=2147483647, element) => Some(SlotType::Array(*element)),
@@ -243,7 +249,7 @@ impl Program {
     }
 
     fn valid(&self, step: &Step) -> bool {
-        use Operand::{Int, Local};
+        use Operand::{Int, Local, Null};
         let integer = |v| self.kind(v) == Some(SlotType::Int);
         let float = |v| self.kind(v) == Some(SlotType::Float);
         let string = |v: &Operand| self.kind(v) == Some(SlotType::String);
@@ -251,6 +257,12 @@ impl Program {
         let scalar = |v| numeric(v) || string(v);
         let array_of = |array, value| matches!(self.kind(array), Some(SlotType::Array(element)) if self.kind(value) == Some(element.scalar()));
         let array = |v| matches!(self.kind(v), Some(SlotType::Array(_)));
+        let nullable = |kind: SlotType| {
+            matches!(
+                kind,
+                SlotType::Object | SlotType::Array(_) | SlotType::String
+            )
+        };
         let receiver = |v: &Operand| {
             matches!(v, Operand::Receiver(0 | 2..=2147483647))
                 || self.kind(v) == Some(SlotType::Object)
@@ -258,7 +270,13 @@ impl Program {
         let name =
             |v: &Operand| matches!(v, Operand::Text(handle) if handle & 0xffff != 0 && string(v));
         let typed_value = |v: &Operand| matches!(self.kind(v), Some(k) if k != SlotType::None);
-        let assignable = |v: &Operand| matches!(v, Local(_) | Operand::Member(..));
+        let value_or_null = |v: &Operand| typed_value(v) || matches!(v, Null);
+        // Member 0 (`self`) is read-only per OpenPapyrus CodeTasklet::StoreVariable.
+        let assignable = |v: &Operand| {
+            matches!(v, Local(_))
+                || matches!(v, Operand::Member(1, Element::String))
+                || matches!(v, Operand::Member(2..=2147483647, _))
+        };
         let target = |index: i32| (index as usize) < self.steps.len();
 
         match (step.opcode, step.args.as_slice()) {
@@ -270,27 +288,57 @@ impl Program {
                 assignable(dest) && float(dest) && float(a) && float(b)
             }
             (10, [dest, a]) => {
-                assignable(dest) && self.kind(dest) == Some(SlotType::Bool) && numeric(a)
+                assignable(dest) && self.kind(dest) == Some(SlotType::Bool) && value_or_null(a)
             }
             (11, [dest, a]) => assignable(dest) && integer(dest) && integer(a),
             (12, [dest, a]) => assignable(dest) && float(dest) && float(a),
             (13, [dest, a]) => {
-                matches!(
-                    dest,
-                    Local(_) | Operand::Member(..) | Operand::MemberArray(..)
-                ) && typed_value(dest)
-                    && self.kind(dest) == self.kind(a)
+                let valid_dest = assignable(dest) || matches!(dest, Operand::MemberArray(..));
+                let dest_kind = self.kind(dest);
+                valid_dest
+                    && typed_value(dest)
+                    && (dest_kind == self.kind(a)
+                        || (matches!(a, Null) && matches!(dest_kind, Some(k) if nullable(k))))
             }
-            (14, [dest, a]) => assignable(dest) && numeric(dest) && numeric(a),
-            (15..=19, [dest, a, b]) => {
+            (14, [dest, a]) => {
+                if !assignable(dest) {
+                    return false;
+                }
+                match self.kind(dest) {
+                    Some(SlotType::Bool) => value_or_null(a),
+                    Some(SlotType::Int | SlotType::Float) => numeric(a) || string(a),
+                    Some(SlotType::String) => {
+                        scalar(a) || self.kind(a) == Some(SlotType::Object) || matches!(a, Null)
+                    }
+                    Some(SlotType::Object) => matches!(a, Null),
+                    _ => false,
+                }
+            }
+            (14, [dest, a, type_name]) => {
+                assignable(dest)
+                    && self.kind(dest) == Some(SlotType::Object)
+                    && (self.kind(a) == Some(SlotType::Object) || matches!(a, Null))
+                    && name(type_name)
+            }
+            (15, [dest, a, b]) => {
+                if !assignable(dest) || self.kind(dest) != Some(SlotType::Bool) {
+                    return false;
+                }
+                let ref_type = |v: &Operand| {
+                    matches!(self.kind(v), Some(SlotType::Object | SlotType::Array(_)))
+                };
+                (typed_value(a) && self.kind(a) == self.kind(b))
+                    || (matches!(a, Null) && (ref_type(b) || matches!(b, Null)))
+                    || (matches!(b, Null) && ref_type(a))
+            }
+            (16..=19, [dest, a, b]) => {
                 assignable(dest)
                     && self.kind(dest) == Some(SlotType::Bool)
-                    && (scalar(a) || self.kind(a) == Some(SlotType::Object))
+                    && (integer(a) || float(a))
                     && self.kind(a) == self.kind(b)
-                    && (step.opcode == 15 || integer(a) || float(a))
             }
             (20, [Int(index)]) => target(*index),
-            (21 | 22, [condition, Int(index)]) => numeric(condition) && target(*index),
+            (21 | 22, [condition, Int(index)]) => value_or_null(condition) && target(*index),
             (23, [Operand::Method(method), dest, args @ ..]) => {
                 assignable(dest)
                     && self.kind(dest) == Some(method.result())
@@ -305,7 +353,7 @@ impl Program {
                     && (*dst == Operand::Discard
                         || matches!(dst, Local(_)) && self.kind(dst).is_some())
                     && args.len() <= 32
-                    && args.iter().all(typed_value)
+                    && args.iter().all(value_or_null)
             }
             (28, [property, object, dst @ Local(_)]) => {
                 name(property) && receiver(object) && typed_value(dst)
@@ -320,12 +368,12 @@ impl Program {
                 ) && (*dest == Operand::Discard
                     || matches!(dest, Local(_)) && self.kind(dest).is_some())
                     && args.len() <= 32
-                    && args.iter().all(typed_value)
+                    && args.iter().all(value_or_null)
             }
             (27, [dest, a, b]) => assignable(dest) && string(dest) && string(a) && string(b),
-            (29, [property, value]) => name(property) && typed_value(value),
+            (29, [property, value]) => name(property) && value_or_null(value),
             (29, [property, object, value]) => {
-                name(property) && receiver(object) && typed_value(value)
+                name(property) && receiver(object) && value_or_null(value)
             }
             (28, [Operand::PropertyHash(_), dest]) => {
                 assignable(dest) && (scalar(dest) || self.kind(dest) == Some(SlotType::Object))
@@ -339,11 +387,22 @@ impl Program {
             (32, [dest, source, index]) => {
                 assignable(dest) && array_of(source, dest) && integer(index)
             }
-            (33, [target, index, value]) => array_of(target, value) && integer(index),
+            (33, [target, index, value]) => {
+                integer(index)
+                    && (array_of(target, value)
+                        || (self.kind(target) == Some(SlotType::Array(Element::Object))
+                            && matches!(value, Null)))
+            }
             (34 | 35, [source, dest, value, start]) => {
-                assignable(dest) && array_of(source, value) && integer(dest) && integer(start)
+                assignable(dest)
+                    && integer(dest)
+                    && integer(start)
+                    && (array_of(source, value)
+                        || (self.kind(source) == Some(SlotType::Array(Element::Object))
+                            && matches!(value, Null)))
             }
             (26, [Operand::Discard]) => self.result == SlotType::None,
+            (26, [Null]) => self.result == SlotType::None || nullable(self.result),
             (26, [value]) => self.kind(value) == Some(self.result),
             _ => false,
         }

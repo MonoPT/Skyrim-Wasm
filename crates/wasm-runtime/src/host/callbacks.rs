@@ -181,9 +181,10 @@ pub struct RawHostCallbacks {
             i32,
         ) -> bool,
     >,
+    pub array_eq: Option<unsafe extern "C" fn(*mut c_void, i32, i32, *mut bool) -> bool>,
 }
 
-const _: () = assert!(size_of::<RawHostCallbacks>() == 45 * size_of::<usize>());
+const _: () = assert!(size_of::<RawHostCallbacks>() == 46 * size_of::<usize>());
 
 impl Default for RawHostCallbacks {
     fn default() -> Self {
@@ -233,8 +234,95 @@ impl Default for RawHostCallbacks {
             call_native_static_str: None,
             call_native_method_str: None,
             suspend_call: None,
+            array_eq: None,
         }
     }
+}
+
+/// Base-10 integer parser matching MSVC `strtol(s, nullptr, 10)` (`CodeTasklet.cpp:1678`).
+fn parse_papyrus_int(bytes: &[u8]) -> i32 {
+    let mut i = 0;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+        i += 1;
+    }
+    let mut negative = false;
+    if i < bytes.len() {
+        if bytes[i] == b'-' {
+            negative = true;
+            i += 1;
+        } else if bytes[i] == b'+' {
+            i += 1;
+        }
+    }
+    let mut saw_digit = false;
+    let mut acc: u64 = 0;
+    let limit = if negative {
+        (i32::MAX as u64) + 1
+    } else {
+        i32::MAX as u64
+    };
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        saw_digit = true;
+        let digit = u64::from(bytes[i] - b'0');
+        acc = acc.saturating_mul(10).saturating_add(digit);
+        if acc >= limit {
+            return if negative { i32::MIN } else { i32::MAX };
+        }
+        i += 1;
+    }
+    if !saw_digit {
+        return 0;
+    }
+    if negative {
+        (acc as i64).wrapping_neg() as i32
+    } else {
+        acc as i32
+    }
+}
+
+/// Floating-point prefix parser matching `static_cast<float>(std::strtod(s, nullptr))` (`CodeTasklet.cpp:1696`).
+fn parse_papyrus_float(bytes: &[u8]) -> f32 {
+    let mut i = 0;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+        i += 1;
+    }
+    let start = i;
+    if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+        i += 1;
+    }
+    let mut saw_digit = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        saw_digit = true;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            saw_digit = true;
+            i += 1;
+        }
+    }
+    if !saw_digit {
+        return 0.0;
+    }
+    let mut end = i;
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        let mut exp_i = i + 1;
+        if exp_i < bytes.len() && matches!(bytes[exp_i], b'+' | b'-') {
+            exp_i += 1;
+        }
+        let exp_digits = exp_i;
+        while exp_i < bytes.len() && bytes[exp_i].is_ascii_digit() {
+            exp_i += 1;
+        }
+        if exp_i > exp_digits {
+            end = exp_i;
+        }
+    }
+    let Ok(slice) = std::str::from_utf8(&bytes[start..end]) else {
+        return 0.0;
+    };
+    slice.parse::<f64>().map_or(0.0, |v| v as f32)
 }
 
 fn guest_memory(caller: &mut Caller<'_, HostState>, context: &str) -> wasmtime::Result<Memory> {
@@ -1060,6 +1148,87 @@ pub(super) fn define_host_callbacks(
                 |mut caller: Caller<'_, HostState>, value: f32| -> wasmtime::Result<i32> {
                     let text = format!("{:.6}", f64::from(value));
                     alloc_guest_string(&mut caller, text.as_bytes())
+                },
+            )
+            .map_err(|err| err.to_string())?;
+    }
+
+    if is_needed("host_bool_to_str") {
+        linker
+            .func_wrap(
+                "env",
+                "host_bool_to_str",
+                |mut caller: Caller<'_, HostState>, value: i32| -> wasmtime::Result<i32> {
+                    let text: &[u8] = if value != 0 { b"True" } else { b"False" };
+                    alloc_guest_string(&mut caller, text)
+                },
+            )
+            .map_err(|err| err.to_string())?;
+    }
+
+    if is_needed("host_none_to_str") {
+        linker
+            .func_wrap(
+                "env",
+                "host_none_to_str",
+                |mut caller: Caller<'_, HostState>| -> wasmtime::Result<i32> {
+                    alloc_guest_string(&mut caller, b"None")
+                },
+            )
+            .map_err(|err| err.to_string())?;
+    }
+
+    if is_needed("host_str_to_i32") {
+        linker
+            .func_wrap(
+                "env",
+                "host_str_to_i32",
+                |mut caller: Caller<'_, HostState>, handle: i32| -> wasmtime::Result<i32> {
+                    let memory = guest_memory(&mut caller, "host_str_to_i32")?;
+                    let mem = memory.data(&caller);
+                    let bytes = unpack_packed_string(mem, handle).map_err(|_| {
+                        wasmtime::format_err!("invalid string handle in host_str_to_i32")
+                    })?;
+                    Ok(parse_papyrus_int(bytes))
+                },
+            )
+            .map_err(|err| err.to_string())?;
+    }
+
+    if is_needed("host_str_to_f32") {
+        linker
+            .func_wrap(
+                "env",
+                "host_str_to_f32",
+                |mut caller: Caller<'_, HostState>, handle: i32| -> wasmtime::Result<f32> {
+                    let memory = guest_memory(&mut caller, "host_str_to_f32")?;
+                    let mem = memory.data(&caller);
+                    let bytes = unpack_packed_string(mem, handle).map_err(|_| {
+                        wasmtime::format_err!("invalid string handle in host_str_to_f32")
+                    })?;
+                    Ok(parse_papyrus_float(bytes))
+                },
+            )
+            .map_err(|err| err.to_string())?;
+    }
+
+    if is_needed("host_array_eq") {
+        linker
+            .func_wrap(
+                "env",
+                "host_array_eq",
+                |caller: Caller<'_, HostState>, h0: i32, h1: i32| -> wasmtime::Result<i32> {
+                    let cb = caller.data().callbacks();
+                    if let Some(func) = cb.array_eq {
+                        let mut equal = false;
+                        let ok = unsafe { func(cb.user_data, h0, h1, &mut equal) };
+                        if !ok {
+                            wasmtime::bail!("array_eq failed");
+                        }
+                        Ok(i32::from(equal))
+                    } else {
+                        Ok(i32::from(h0 == h1))
+                    }
                 },
             )
             .map_err(|err| err.to_string())?;

@@ -550,22 +550,31 @@ bool DecodeInstructions(const PackedFunctionView &fn, std::vector<Instruction> &
     return true;
 }
 
+std::optional<RustOperandV2> AppendRustText(std::string_view value, RustTextV4 &text) {
+    if (value.size() > 4096 || value.size() + 1 > sizeof(text.bytes) - text.length) {
+        return std::nullopt;
+    }
+    const auto offset = text.length;
+    if (!value.empty()) {
+        std::memcpy(text.bytes + offset, value.data(), value.size());
+    }
+    text.bytes[offset + value.size()] = '\0';
+    text.length += static_cast<std::uint32_t>(value.size() + 1);
+    return RustOperandV2{static_cast<std::uint32_t>(ArgKind::kString),
+                         static_cast<std::int32_t>(offset)};
+}
+
 std::optional<RustOperandV2> RustScalarOperand(const Operand &arg, std::uint32_t slot_count,
                                                RustTextV4 &text) {
     const auto kind = static_cast<std::uint32_t>(arg.kind);
     switch (arg.kind) {
+    case ArgKind::kNone:
+        return RustOperandV2{19, 0};
     case ArgKind::kString: {
         if (!arg.string_value) {
             return std::nullopt;
         }
-        const std::string_view value(arg.string_value);
-        if (value.size() > 4096 || value.size() + 1 > sizeof(text.bytes) - text.length) {
-            return std::nullopt;
-        }
-        const auto offset = text.length;
-        std::memcpy(text.bytes + offset, arg.string_value, value.size() + 1);
-        text.length += static_cast<std::uint32_t>(value.size() + 1);
-        return RustOperandV2{kind, static_cast<std::int32_t>(offset)};
+        return AppendRustText(std::string_view(arg.string_value), text);
     }
     case ArgKind::kLocal:
         if (arg.local_index >= slot_count) {
@@ -628,18 +637,27 @@ std::optional<std::uint8_t> RustSlotType(std::uint64_t type) {
 
 std::optional<RustOperandV2> RustValue(const PackedFunctionView &fn, const Operand &value,
                                        RustTextV4 &text) {
-    if (value.kind == ArgKind::kMember && value.local_index >= 2 &&
-        value.local_index <= INT32_MAX) {
-        const auto member_raw = GetMemberRawType(fn, value.local_index);
-        const auto type = member_raw ? RustSlotType(*member_raw) : std::nullopt;
-        if (type && *type >= kRawTypeObjectArray && *type <= kRawTypeBoolArray) {
-            return RustOperandV2{static_cast<std::uint32_t>(*type) + 10U,
-                                 static_cast<std::int32_t>(value.local_index)};
+    if (value.kind == ArgKind::kMember) {
+        if (value.local_index == 0) {
+            // Read-only `self` object (CodeTasklet::MEMBER_SELF_INDEX).
+            return RustOperandV2{31U, 0};
         }
+        if (value.local_index == 1) {
+            // Script `::State` string (CodeTasklet::MEMBER_STATE_INDEX).
+            return RustOperandV2{32U, 1};
+        }
+        if (value.local_index >= 2 && value.local_index <= INT32_MAX) {
+            const auto member_raw = GetMemberRawType(fn, value.local_index);
+            const auto type = member_raw ? RustSlotType(*member_raw) : std::nullopt;
+            if (type && *type >= kRawTypeObjectArray && *type <= kRawTypeBoolArray) {
+                return RustOperandV2{static_cast<std::uint32_t>(*type) + 10U,
+                                     static_cast<std::int32_t>(value.local_index)};
+            }
 
-        if (type && *type >= kRawTypeObject && *type <= kRawTypeBool) {
-            return RustOperandV2{static_cast<std::uint32_t>(*type) + 30U,
-                                 static_cast<std::int32_t>(value.local_index)};
+            if (type && *type >= kRawTypeObject && *type <= kRawTypeBool) {
+                return RustOperandV2{static_cast<std::uint32_t>(*type) + 30U,
+                                     static_cast<std::int32_t>(value.local_index)};
+            }
         }
     }
     return RustScalarOperand(value, static_cast<std::uint32_t>(fn.var_raw_types.size()), text);
@@ -720,7 +738,7 @@ bool EncodeRustHost(const PackedFunctionView &fn, const Instruction &ins, RustSt
     const auto slots = static_cast<std::uint32_t>(fn.var_raw_types.size());
     if (ins.opcode == Opcode::kPropSet) {
         const auto property = RustScalarOperand(name, slots, text);
-        const auto value = RustScalarOperand(dst, slots, text);
+        const auto value = RustValue(fn, dst, text);
         if (!property || !value) {
             return false;
         }
@@ -835,7 +853,8 @@ std::optional<std::vector<std::uint8_t>> CompileRustProgram(const PackedFunction
         }
         for (std::uint32_t j = 0; j < ins.operand_count; ++j) {
             const bool discard_none =
-                ((call && j + 1 == ins.operand_count) || ins.opcode == Opcode::kReturn) &&
+                ((call && j + 1 == ins.operand_count) ||
+                 (ins.opcode == Opcode::kReturn && fn.return_raw_type == kRawTypeNone)) &&
                 ins.operands[j].kind == ArgKind::kNone;
             if (discard_none) {
                 step.args[step.count++] = {0, 0};
@@ -846,6 +865,39 @@ std::optional<std::vector<std::uint8_t>> CompileRustProgram(const PackedFunction
                 return fail("unsupported operand");
             }
             step.args[step.count++] = *arg;
+        }
+
+        if (ins.opcode == Opcode::kCast && ins.operand_count == 2 &&
+            ins.operands[1].kind != ArgKind::kNone) {
+            const auto &dst = ins.operands[0];
+            std::string_view target_type_name;
+            bool dst_is_object = false;
+            if (dst.kind == ArgKind::kLocal && dst.local_index < fn.var_raw_types.size() &&
+                IsObjectRawType(fn.var_raw_types[dst.local_index])) {
+                dst_is_object = true;
+                if (dst.local_index < fn.var_type_names.size()) {
+                    target_type_name = fn.var_type_names[dst.local_index];
+                }
+            } else if (dst.kind == ArgKind::kMember && dst.local_index >= 2) {
+                const auto member_raw = GetMemberRawType(fn, dst.local_index);
+                if (member_raw && IsObjectRawType(*member_raw)) {
+                    dst_is_object = true;
+                    const std::size_t idx = static_cast<std::size_t>(dst.local_index - 2);
+                    if (idx < fn.member_type_names.size()) {
+                        target_type_name = fn.member_type_names[idx];
+                    }
+                }
+            }
+            if (dst_is_object) {
+                if (target_type_name.empty()) {
+                    return fail("missing object cast target type name");
+                }
+                const auto type_arg = AppendRustText(target_type_name, *text);
+                if (!type_arg) {
+                    return fail("object cast target type name too long");
+                }
+                step.args[step.count++] = *type_arg;
+            }
         }
 
         if (call) {

@@ -110,6 +110,7 @@ fn decode<const N: usize>(
                     Operand::Member(u32::try_from(value).ok()?, element)
                 }
                 (0, 0) if N == CALL_WIDTH => Operand::Discard,
+                (19, 0) if N == CALL_WIDTH => Operand::Null,
                 (2, offset) => {
                     let start = usize::try_from(offset).ok()?;
                     if start != 0 && *bytes.get(start - 1)? != 0 {

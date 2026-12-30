@@ -21,6 +21,7 @@ struct PackedFunctionView {
     std::string_view object_name{};
     std::span<const std::uint64_t> member_raw_types{};
     std::span<const std::string_view> var_type_names{};
+    std::span<const std::string_view> member_type_names{};
 };
 
 struct NativeCallQuery {

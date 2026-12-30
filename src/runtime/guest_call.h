@@ -191,9 +191,12 @@ class PreparedGuest {
                              uint32_t member_or_obj, const char *class_ptr, size_t class_len,
                              const char *fn_ptr, size_t fn_len, const NativeArg *args_ptr,
                              size_t args_len, ScalarKind ret_kind, int32_t dst_local){nullptr};
+        // Element-wise Papyrus array equality (null array equals empty array).
+        bool (*array_eq)(void *user_data, int32_t lhs_handle, int32_t rhs_handle,
+                         bool *out_equal){nullptr};
     };
 
-    static_assert(sizeof(HostCallbacks) == 45 * sizeof(void *));
+    static_assert(sizeof(HostCallbacks) == 46 * sizeof(void *));
 
     // Thread-safe for concurrent callers: each call owns an isolated store and instance.
     int32_t invoke(int32_t input) const;
