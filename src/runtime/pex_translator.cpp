@@ -695,7 +695,7 @@ bool EncodeRustDispatch(const PackedFunctionView &fn, const Instruction &ins,
         args.push_back({18, static_cast<std::int32_t>(receiver.local_index)});
     } else if (receiver.kind == ArgKind::kLocal && receiver.local_index < fn.var_raw_types.size() &&
                IsObjectRawType(fn.var_raw_types[receiver.local_index])) {
-        query.member_index = receiver.local_index;
+        query.receiver_is_local = true;
         if (receiver.local_index < fn.var_type_names.size()) {
             query.class_name = fn.var_type_names[receiver.local_index];
         }
@@ -719,6 +719,14 @@ bool EncodeRustDispatch(const PackedFunctionView &fn, const Instruction &ins,
         }
         args.push_back(*value);
     }
+    if (ins.opcode == Opcode::kPropSet && filter != nullptr) {
+        // Property writes always emit synchronous host_prop_set, which only handles
+        // auto-properties and GlobalVariable.Value. Reject non-auto setters so the VM runs them.
+        query.is_prop_set = true;
+        if (!filter(filter_data, query)) {
+            return false;
+        }
+    }
     if (ins.opcode == Opcode::kCallMethod && filter) {
         synchronous = filter(filter_data, query) ? 1 : 0;
     }
@@ -726,7 +734,8 @@ bool EncodeRustDispatch(const PackedFunctionView &fn, const Instruction &ins,
 }
 
 bool EncodeRustHost(const PackedFunctionView &fn, const Instruction &ins,
-                    std::vector<RustOperandV8> &args, std::vector<std::uint8_t> &text) {
+                    std::vector<RustOperandV8> &args, std::vector<std::uint8_t> &text,
+                    NativeCallFilter filter, void *filter_data) {
     const auto &name = ins.operands[0];
     const auto &receiver = ins.operands[1];
     const auto &dst = ins.operands[2];
@@ -740,6 +749,16 @@ bool EncodeRustHost(const PackedFunctionView &fn, const Instruction &ins,
 
     const auto slots = static_cast<std::uint32_t>(fn.var_raw_types.size());
     if (ins.opcode == Opcode::kPropSet) {
+        if (filter != nullptr) {
+            NativeCallQuery query{};
+            query.is_prop_set = true;
+            query.receiver_is_self = true;
+            query.class_name = fn.object_name;
+            query.fn_name = name.string_value;
+            if (!filter(filter_data, query)) {
+                return false;
+            }
+        }
         const auto property = RustScalarOperand(name, slots, text);
         const auto value = RustValue(fn, dst, text);
         if (!property || !value) {
@@ -757,6 +776,16 @@ bool EncodeRustHost(const PackedFunctionView &fn, const Instruction &ins,
 
     // Reads use numeric metadata only.
     if (ins.opcode == Opcode::kPropGet) {
+        if (filter != nullptr) {
+            NativeCallQuery query{};
+            query.is_prop_get = true;
+            query.receiver_is_self = true;
+            query.class_name = fn.object_name;
+            query.fn_name = name.string_value;
+            if (!filter(filter_data, query)) {
+                return false;
+            }
+        }
         args.push_back(
             {kRustPropertyHash, std::bit_cast<std::int32_t>(Fnv1aLower32(name.string_value))});
     } else {
@@ -833,7 +862,7 @@ std::optional<std::vector<std::uint8_t>> CompileRustProgram(const PackedFunction
             const bool array_get = ins.opcode == Opcode::kPropGet && dst.kind == ArgKind::kLocal &&
                                    dst.local_index < fn.var_raw_types.size() &&
                                    IsArrayRawType(fn.var_raw_types[dst.local_index]);
-            if (!array_get && EncodeRustHost(fn, ins, args, text)) {
+            if (!array_get && EncodeRustHost(fn, ins, args, text, filter, filter_data)) {
                 steps.push_back({static_cast<std::uint32_t>(ins.opcode),
                                  static_cast<std::uint32_t>(arg_start),
                                  static_cast<std::uint32_t>(args.size() - arg_start)});
@@ -906,6 +935,30 @@ std::optional<std::vector<std::uint8_t>> CompileRustProgram(const PackedFunction
             }
         }
 
+        if (ins.opcode == Opcode::kArrayCreate && ins.operand_count == 2) {
+            const auto &dst = ins.operands[0];
+            std::uint64_t dst_raw = 0;
+            std::string_view elem_type_name;
+            if (dst.kind == ArgKind::kLocal && dst.local_index < fn.var_raw_types.size()) {
+                dst_raw = fn.var_raw_types[dst.local_index];
+                if (dst.local_index < fn.var_type_names.size()) {
+                    elem_type_name = fn.var_type_names[dst.local_index];
+                }
+            } else if (dst.kind == ArgKind::kMember && dst.local_index >= 2) {
+                if (const auto member_raw = GetMemberRawType(fn, dst.local_index)) {
+                    dst_raw = *member_raw;
+                }
+                const std::size_t idx = static_cast<std::size_t>(dst.local_index - 2);
+                if (idx < fn.member_type_names.size()) {
+                    elem_type_name = fn.member_type_names[idx];
+                }
+            }
+            if (dst_raw >= 16 && (dst_raw & 1ULL) == 1ULL &&
+                !EqualsIgnoreCase(elem_type_name, "Form")) {
+                return fail("typed object array creation requires VM");
+            }
+        }
+
         if (call) {
             const bool is_static = ins.opcode == Opcode::kCallStatic;
             const auto &name = ins.operands[is_static ? 1 : 0];
@@ -932,6 +985,11 @@ std::optional<std::vector<std::uint8_t>> CompileRustProgram(const PackedFunction
                 const bool sync = filter(filter_data, query);
                 if (!resumable && !sync) {
                     return fail("call requires resumable suspension");
+                }
+                if (!is_static && !sync) {
+                    // IVirtualMachine has no DispatchParentCall API; DispatchMethodCall1 on self
+                    // would resolve back to the overriding child method and recurse infinitely.
+                    return fail("non-sync parent call requires VM parent dispatch");
                 }
                 if (resumable) {
                     sync_flags[i] = sync ? 1 : 0;

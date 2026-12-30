@@ -32,6 +32,7 @@ struct NativeCallQuery {
     std::string_view class_name{};
     std::uint32_t member_index{0};
     bool receiver_is_self{false};
+    bool receiver_is_local{false};
     std::string_view fn_name{};
 };
 

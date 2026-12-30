@@ -16,6 +16,7 @@
 
 namespace {
 
+using skyrim_wasm::runtime::NativeCallQuery;
 using skyrim_wasm::runtime::PackedFunctionView;
 using skyrim_wasm::runtime::PreparedGuest;
 using skyrim_wasm::runtime::TranslateRustResumable;
@@ -28,6 +29,7 @@ constexpr std::uint64_t kTypeString = 2;
 constexpr std::uint64_t kTypeInt = 3;
 constexpr std::uint64_t kTypeFloat = 4;
 constexpr std::uint64_t kTypeBool = 5;
+constexpr std::uint64_t kTypeStringArray = 12;
 constexpr std::uint64_t kTypeIntArray = 13;
 
 class BitWriter {
@@ -1175,6 +1177,216 @@ bool TestFullPackedOpcodeCoverage() {
     return true;
 }
 
+bool TestPropertyFilterRouting() {
+    // 1. Non-auto PROPGET on self: rejected in scalar mode, suspends in resumable mode with rk=4.
+    {
+        BitWriter bw;
+        bw.write_opcode(28); // PROPGET "CurrentLocation", self, loc(0)
+        bw.write_string("CurrentLocation");
+        bw.write_member(2, 0);
+        bw.write_local(2, 0);
+        bw.write_opcode(26); // RETURN loc(0)
+        bw.write_local(2, 0);
+
+        const std::array<std::uint64_t, 1> types{kTypeObject};
+        const PackedFunctionView view{
+            bw.position(), 8, 2, 2, bw.data(), 0, types, kTypeObject, "critterspawn",
+        };
+
+        auto reject_non_auto = [](void *, const NativeCallQuery &q) -> bool {
+            return !(q.is_prop_get && q.receiver_is_self && q.fn_name == "CurrentLocation");
+        };
+        const auto scalar = TranslateRustScalar(view, reject_non_auto, nullptr);
+        if (!Check(!scalar.has_value(), "Non-auto self PROPGET must be rejected in scalar mode")) {
+            return false;
+        }
+        const auto plan = TranslateRustResumable(view, reject_non_auto, nullptr);
+        if (!Check(plan.has_value(), "Non-auto self PROPGET must translate in resumable mode")) {
+            return false;
+        }
+
+        struct SuspendLog {
+            bool saw_prop_get{false};
+            std::string fn_name;
+            std::int32_t rk{-1};
+            std::int32_t dst{-1};
+        } log{};
+
+        PreparedGuest::HostCallbacks cb{};
+        cb.user_data = &log;
+        cb.suspend_call = [](void *ud, bool is_static, std::int32_t rk, std::uint32_t, const char *,
+                             size_t, const char *fn_ptr, size_t fn_len,
+                             const PreparedGuest::NativeArg *, size_t,
+                             PreparedGuest::ScalarKind ret_kind, std::int32_t dst_local) -> bool {
+            auto *l = static_cast<SuspendLog *>(ud);
+            l->saw_prop_get = (!is_static && ret_kind == PreparedGuest::ScalarKind::Object);
+            l->fn_name.assign(fn_ptr, fn_len);
+            l->rk = rk;
+            l->dst = dst_local;
+            return true;
+        };
+
+        const PreparedGuest guest(plan->wasm);
+        std::vector<std::uint8_t> mem;
+        PreparedGuest::ScalarValue out_ret{};
+        const int32_t st1 = guest.invokeResumableStep(
+            mem, plan->state_ptr, {}, -1, nullptr, PreparedGuest::ScalarKind::Object, out_ret, &cb);
+        if (!Check(st1 == 1 && log.saw_prop_get && log.rk == 4 && log.fn_name == "CurrentLocation",
+                   "Resumable self PROPGET must suspend with receiver_kind=4")) {
+            return false;
+        }
+        const PreparedGuest::ScalarValue resumed{PreparedGuest::ScalarKind::Object, 17};
+        const int32_t st2 =
+            guest.invokeResumableStep(mem, plan->state_ptr, {}, log.dst, &resumed,
+                                      PreparedGuest::ScalarKind::Object, out_ret, &cb);
+        if (!Check(st2 == 0 && out_ret.raw_bits == 17,
+                   "Resumable self PROPGET resume value mismatch")) {
+            return false;
+        }
+
+        // Auto PROPGET on self remains in fast scalar mode.
+        auto allow_auto = [](void *, const NativeCallQuery &q) -> bool {
+            return q.is_prop_get && q.receiver_is_self && q.fn_name == "CurrentLocation";
+        };
+        const auto scalar_auto = TranslateRustScalar(view, allow_auto, nullptr);
+        if (!Check(scalar_auto.has_value(),
+                   "Auto self PROPGET must stay eligible for scalar mode")) {
+            return false;
+        }
+    }
+
+    // 2. Non-auto PROPSET on self and local object: rejected in both scalar and resumable mode.
+    {
+        BitWriter self_bw;
+        self_bw.write_opcode(29); // PROPSET "Modes", self, loc(0)
+        self_bw.write_string("Modes");
+        self_bw.write_member(2, 0);
+        self_bw.write_local(2, 0);
+        self_bw.write_opcode(26);
+        self_bw.write_none();
+
+        const std::array<std::uint64_t, 1> self_types{kTypeStringArray};
+        const PackedFunctionView self_view{
+            self_bw.position(),        8, 2, 2, self_bw.data(), 1, self_types, kTypeNone,
+            "ski_activeeffectswidget",
+        };
+        auto reject_non_auto_set = [](void *, const NativeCallQuery &q) -> bool {
+            return !(q.is_prop_set && q.fn_name == "Modes");
+        };
+        if (!Check(!TranslateRustScalar(self_view, reject_non_auto_set, nullptr).has_value() &&
+                       !TranslateRustResumable(self_view, reject_non_auto_set, nullptr).has_value(),
+                   "Non-auto self PROPSET must be rejected in scalar and resumable modes")) {
+            return false;
+        }
+        auto allow_auto_set = [](void *, const NativeCallQuery &q) -> bool {
+            return q.is_prop_set && q.receiver_is_self && q.fn_name == "Modes";
+        };
+        if (!Check(TranslateRustScalar(self_view, allow_auto_set, nullptr).has_value(),
+                   "Auto self PROPSET must remain eligible in scalar mode")) {
+            return false;
+        }
+
+        // Local object receiver passes receiver_is_local and class_name (not member_index).
+        BitWriter loc_bw;
+        loc_bw.write_opcode(29); // PROPSET "Modes", loc(0), loc(1)
+        loc_bw.write_string("Modes");
+        loc_bw.write_local(2, 0);
+        loc_bw.write_local(2, 1);
+        loc_bw.write_opcode(26);
+        loc_bw.write_none();
+
+        const std::array<std::uint64_t, 2> loc_types{kTypeObject, kTypeStringArray};
+        const std::array<std::string_view, 2> loc_names{"SKI_WidgetBase", ""};
+        const PackedFunctionView loc_view{
+            loc_bw.position(), 8,         2,        0,  loc_bw.data(), 2,
+            loc_types,         kTypeNone, "Caller", {}, loc_names,
+        };
+
+        struct QueryCheck {
+            bool saw_local{false};
+            bool allow{false};
+        } qc{};
+
+        auto check_local_set = [](void *ud, const NativeCallQuery &q) -> bool {
+            auto *c = static_cast<QueryCheck *>(ud);
+            c->saw_local = (q.is_prop_set && q.receiver_is_local && !q.receiver_is_self &&
+                            q.class_name == "SKI_WidgetBase" && q.fn_name == "Modes");
+            return c->allow;
+        };
+        if (!Check(!TranslateRustResumable(loc_view, check_local_set, &qc).has_value() &&
+                       qc.saw_local,
+                   "Non-auto local PROPSET must pass receiver_is_local and reject")) {
+            return false;
+        }
+        qc.allow = true;
+        if (!Check(TranslateRustResumable(loc_view, check_local_set, &qc).has_value(),
+                   "Auto local PROPSET must remain eligible in resumable mode")) {
+            return false;
+        }
+    }
+
+    // 3. Non-sync CALLPARENT rejected when filter is active; sync CALLPARENT stays eligible.
+    {
+        BitWriter bw;
+        bw.write_opcode(24); // CALLPARENT "OnConfigManagerReady", none
+        bw.write_bits(9, 0);
+        bw.write_string("OnConfigManagerReady");
+        bw.write_none();
+        bw.write_opcode(26);
+        bw.write_none();
+
+        const std::array<std::uint64_t, 0> types{};
+        const PackedFunctionView view{
+            bw.position(), 8, 1, 0, bw.data(), 0, types, kTypeNone, "MCM_ConfigBase",
+        };
+        auto reject_all = [](void *, const NativeCallQuery &) -> bool { return false; };
+        auto allow_parent = [](void *, const NativeCallQuery &q) -> bool {
+            return q.is_parent && q.fn_name == "OnConfigManagerReady";
+        };
+        if (!Check(!TranslateRustResumable(view, reject_all, nullptr).has_value(),
+                   "Non-sync CALLPARENT must be rejected when filter rejects it")) {
+            return false;
+        }
+        if (!Check(TranslateRustResumable(view, allow_parent, nullptr).has_value(),
+                   "Sync CALLPARENT must remain eligible in resumable mode")) {
+            return false;
+        }
+    }
+
+    // 4. Typed non-Form object ARRAY_CREATE rejected; Form[] stays eligible.
+    {
+        BitWriter bw;
+        bw.write_opcode(30); // ARRAY_CREATE loc(0), 128
+        bw.write_local(2, 0);
+        bw.write_int(128);
+        bw.write_opcode(26);
+        bw.write_none();
+
+        const std::array<std::uint64_t, 1> typed_obj_arr{0x1001ULL};
+        const std::array<std::string_view, 1> cfg_names{"SKI_ConfigBase"};
+        const std::array<std::string_view, 1> form_names{"Form"};
+        const PackedFunctionView cfg_view{
+            bw.position(),       8,  2,         0, bw.data(), 0, typed_obj_arr, kTypeNone,
+            "SKI_ConfigManager", {}, cfg_names,
+        };
+        const PackedFunctionView form_view{
+            bw.position(), 8,  2,          0, bw.data(), 0, typed_obj_arr, kTypeNone,
+            "FormHolder",  {}, form_names,
+        };
+        if (!Check(!TranslateRustScalar(cfg_view).has_value() &&
+                       !TranslateRustResumable(cfg_view).has_value(),
+                   "Typed non-Form object ARRAY_CREATE must be rejected")) {
+            return false;
+        }
+        if (!Check(TranslateRustScalar(form_view).has_value(),
+                   "Form[] ARRAY_CREATE must remain eligible")) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -1183,7 +1395,8 @@ int main() {
             !TestFloatAndCast() || !TestVoidReturnAndNoneLocal() || !TestStringsAndArrays() ||
             !TestHostCallbacks() || !TestMixedCallEligibility() || !TestResumableLoop() ||
             !TestConstReturnAndRejections() || !TestPhase1OpcodeParity() ||
-            !TestLargePackedFunctions() || !TestFullPackedOpcodeCoverage()) {
+            !TestLargePackedFunctions() || !TestFullPackedOpcodeCoverage() ||
+            !TestPropertyFilterRouting()) {
             return 1;
         }
         std::puts("Translator checks passed.");

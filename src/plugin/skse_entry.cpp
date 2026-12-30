@@ -606,6 +606,140 @@ FindSyncNativeFunction(const RE::BSScript::ObjectTypeInfo *type_info, const char
     return {};
 }
 
+RE::BSTSmartPointer<RE::BSScript::IFunction>
+FindCallableFunction(const RE::BSScript::ObjectTypeInfo *type_info,
+                     const RE::BSFixedString &state_name, const RE::BSFixedString &fn_name,
+                     bool is_static) {
+    if (type_info == nullptr) {
+        return {};
+    }
+    if (is_static) {
+        for (const auto *cur = type_info; cur != nullptr; cur = cur->GetParent()) {
+            const auto count = cur->GetNumGlobalFuncs();
+            const auto *funcs = cur->GetGlobalFuncIter();
+            if (funcs == nullptr) {
+                continue;
+            }
+            for (std::uint32_t i = 0; i < count; ++i) {
+                const auto &fn = funcs[i].func;
+                if (fn && fn->GetName() == fn_name) {
+                    return fn;
+                }
+            }
+        }
+        return {};
+    }
+    if (!state_name.empty()) {
+        for (const auto *cur = type_info; cur != nullptr; cur = cur->GetParent()) {
+            const auto state_count = cur->GetNumNamedStates();
+            const auto *states = cur->GetNamedStateIter();
+            if (states == nullptr) {
+                continue;
+            }
+            for (std::uint32_t s = 0; s < state_count; ++s) {
+                if (states[s].name != state_name) {
+                    continue;
+                }
+                const auto fn_count = states[s].GetNumFuncs();
+                const auto *funcs = states[s].GetFuncIter();
+                if (funcs == nullptr) {
+                    continue;
+                }
+                for (std::uint32_t i = 0; i < fn_count; ++i) {
+                    const auto &fn = funcs[i].func;
+                    if (fn && fn->GetName() == fn_name) {
+                        return fn;
+                    }
+                }
+            }
+        }
+    }
+    for (const auto *cur = type_info; cur != nullptr; cur = cur->GetParent()) {
+        const auto count = cur->GetNumMemberFuncs();
+        const auto *funcs = cur->GetMemberFuncIter();
+        if (funcs == nullptr) {
+            continue;
+        }
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const auto &fn = funcs[i].func;
+            if (fn && fn->GetName() == fn_name) {
+                return fn;
+            }
+        }
+    }
+    return {};
+}
+
+RE::BSScript::TypeInfo ResolveMemberDeclaredType(const RE::BSScript::Object *obj,
+                                                 std::uint32_t member_index) {
+    if (obj == nullptr || member_index < 2) {
+        return {};
+    }
+    const auto *self_type = obj->GetTypeInfo();
+    if (self_type == nullptr) {
+        return {};
+    }
+    std::vector<const RE::BSScript::ObjectTypeInfo *> chain;
+    for (const auto *cur = self_type; cur != nullptr; cur = cur->GetParent()) {
+        chain.push_back(cur);
+    }
+    std::uint32_t remaining = member_index - 2;
+    for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+        const auto *cur = *it;
+        const auto count = cur->GetNumVariables();
+        if (remaining < count) {
+            const auto *vars = cur->GetVariableIter();
+            return vars != nullptr ? vars[remaining].type : RE::BSScript::TypeInfo{};
+        }
+        remaining -= count;
+    }
+    return {};
+}
+
+// Sets `dst` to `obj` typed as `target_type` (upcasting along the inheritance chain or via
+// VM::CastObject for cross-script bound objects). Preserves `target_type` on null / failed cast.
+void SetObjectWithType(RE::BSScript::Internal::VirtualMachine *vm, RE::BSScript::Variable &dst,
+                       const RE::BSTSmartPointer<RE::BSScript::Object> &obj,
+                       const RE::BSScript::TypeInfo &target_type) {
+    if (!target_type.IsObject()) {
+        if (obj) {
+            dst.SetObject(obj);
+        } else {
+            dst.SetNone();
+        }
+        return;
+    }
+    auto *target_oti = target_type.GetTypeInfo();
+    if (target_oti == nullptr) {
+        if (obj) {
+            dst.SetObject(obj);
+        } else {
+            dst.SetNone();
+        }
+        return;
+    }
+    const auto target_raw = target_type.GetRawType();
+    if (!obj) {
+        dst.SetObject(RE::BSTSmartPointer<RE::BSScript::Object>{}, target_raw);
+        return;
+    }
+    for (const auto *cur = obj->GetTypeInfo(); cur != nullptr; cur = cur->GetParent()) {
+        if (cur == target_oti) {
+            dst.SetObject(obj, target_raw);
+            return;
+        }
+    }
+    if (vm != nullptr) {
+        RE::BSTSmartPointer<RE::BSScript::ObjectTypeInfo> target_ptr(target_oti);
+        RE::BSTSmartPointer<RE::BSScript::Object> casted;
+        if (vm->CastObject(obj, target_ptr, casted) && casted) {
+            dst.SetObject(std::move(casted), target_raw);
+            return;
+        }
+    }
+    dst.SetObject(RE::BSTSmartPointer<RE::BSScript::Object>{}, target_raw);
+}
+
 const RE::BSScript::ObjectTypeInfo *
 ResolveMemberObjectType(const RE::BSScript::ObjectTypeInfo *self_type, std::uint32_t member_index) {
     if (self_type == nullptr || member_index < 2) {
@@ -723,6 +857,33 @@ bool IsPropertyReadable(const RE::BSScript::ObjectTypeInfo *type_info, const cha
     return false;
 }
 
+bool IsAutoOrGlobalWritableProperty(const RE::BSScript::ObjectTypeInfo *type_info,
+                                    const char *prop_name) {
+    if (type_info == nullptr || prop_name == nullptr) {
+        return false;
+    }
+    const std::string_view target_name(prop_name);
+    for (const auto *cur = type_info; cur != nullptr; cur = cur->GetParent()) {
+        if (cur->GetName() != nullptr &&
+            skyrim_wasm::EqualsIgnoreAsciiCase(cur->GetName(), "GlobalVariable") &&
+            skyrim_wasm::EqualsIgnoreAsciiCase(target_name, "value")) {
+            return true;
+        }
+        const auto count = cur->GetNumProperties();
+        const auto *props = cur->GetPropertyIter();
+        if (props == nullptr) {
+            continue;
+        }
+        for (std::uint32_t i = 0; i < count; ++i) {
+            if (props[i].name.c_str() != nullptr &&
+                skyrim_wasm::EqualsIgnoreAsciiCase(props[i].name.c_str(), target_name)) {
+                return static_cast<std::int32_t>(props[i].info.autoVarIndex) >= 0;
+            }
+        }
+    }
+    return false;
+}
+
 bool IsSyncNativeEligible(const RE::BSScript::IFunction *fn) {
     if (fn == nullptr || !fn->GetIsNative()) {
         return false;
@@ -774,7 +935,7 @@ bool IsNativeCallEligible(void *user_data, const skyrim_wasm::runtime::NativeCal
 
     std::string fn_str(query.fn_name);
     RE::BSTSmartPointer<RE::BSScript::ObjectTypeInfo> type_info;
-    if (query.is_static || query.receiver_is_self) {
+    if (query.is_static || query.receiver_is_self || query.receiver_is_local) {
         const std::string class_str(query.class_name);
         if (class_str.empty() ||
             !vm->GetScriptObjectTypeNoLoad1(RE::BSFixedString(class_str.c_str()), type_info) ||
@@ -782,8 +943,9 @@ bool IsNativeCallEligible(void *user_data, const skyrim_wasm::runtime::NativeCal
             if (g_selection_config.log_skips) {
                 char msg[192]{};
                 std::snprintf(msg, sizeof(msg), "Skyrim-Wasm: native_check %s %s.%s -> no_type.\n",
-                              query.is_static ? "static" : "self", class_str.c_str(),
-                              fn_str.c_str());
+                              query.is_static ? "static"
+                                              : (query.receiver_is_local ? "local" : "self"),
+                              class_str.c_str(), fn_str.c_str());
                 WriteLog(msg);
             }
             return false;
@@ -793,7 +955,8 @@ bool IsNativeCallEligible(void *user_data, const skyrim_wasm::runtime::NativeCal
                 char msg[192]{};
                 std::snprintf(
                     msg, sizeof(msg), "Skyrim-Wasm: native_check %s %s.%s -> not_linked.\n",
-                    query.is_static ? "static" : "self", class_str.c_str(), fn_str.c_str());
+                    query.is_static ? "static" : (query.receiver_is_local ? "local" : "self"),
+                    class_str.c_str(), fn_str.c_str());
                 WriteLog(msg);
             }
             return false;
@@ -804,7 +967,11 @@ bool IsNativeCallEligible(void *user_data, const skyrim_wasm::runtime::NativeCal
                 char msg[192]{};
                 std::snprintf(msg, sizeof(msg),
                               "Skyrim-Wasm: native_check %s %s.%s -> no_parent_or_unlinked.\n",
-                              query.is_parent ? "parent" : (query.is_static ? "static" : "self"),
+                              query.is_parent
+                                  ? "parent"
+                                  : (query.is_static
+                                         ? "static"
+                                         : (query.receiver_is_local ? "local" : "self")),
                               class_str.c_str(), fn_str.c_str());
                 WriteLog(msg);
             }
@@ -822,32 +989,14 @@ bool IsNativeCallEligible(void *user_data, const skyrim_wasm::runtime::NativeCal
             return ok;
         }
         if (query.is_prop_set) {
-            if (_stricmp(class_str.c_str(), "GlobalVariable") == 0 &&
-                _stricmp(fn_str.c_str(), "value") == 0) {
-                return true;
-            }
-            const RE::BSFixedString target(fn_str.c_str());
-            for (const auto *cur = lookup_type; cur != nullptr; cur = cur->GetParent()) {
-                const auto count = cur->GetNumProperties();
-                const auto *props = cur->GetPropertyIter();
-                if (props == nullptr) {
-                    continue;
-                }
-                for (std::uint32_t i = 0; i < count; ++i) {
-                    if (props[i].name == target) {
-                        return static_cast<std::int32_t>(props[i].info.autoVarIndex) >= 0;
-                    }
-                }
-            }
-            return false;
+            return IsAutoOrGlobalWritableProperty(lookup_type, fn_str.c_str());
         }
         const auto fn = FindSyncNativeFunction(lookup_type, fn_str.c_str(), query.is_static);
-        return check_fn(query.is_parent ? "parent" : (query.is_static ? "static" : "self"),
-                        class_str.c_str(), fn_str.c_str(), fn.get());
-    }
-    if (query.is_prop_set && query.class_name.empty()) {
-        // Allow Auto property sets on local object receivers; validated at runtime.
-        return true;
+        return check_fn(
+            query.is_parent
+                ? "parent"
+                : (query.is_static ? "static" : (query.receiver_is_local ? "local" : "self")),
+            class_str.c_str(), fn_str.c_str(), fn.get());
     }
     if (self_object_name == nullptr) {
         return false;
@@ -869,6 +1018,9 @@ bool IsNativeCallEligible(void *user_data, const skyrim_wasm::runtime::NativeCal
     }
     if (query.is_prop_get) {
         return IsPropertyReadable(mem_type, fn_str.c_str());
+    }
+    if (query.is_prop_set) {
+        return IsAutoOrGlobalWritableProperty(mem_type, fn_str.c_str());
     }
     const auto fn = FindSyncNativeFunction(mem_type, fn_str.c_str(), false);
     return check_fn("mem", mem_type->GetName() != nullptr ? mem_type->GetName() : "?",
@@ -930,9 +1082,9 @@ TranslatedEntry GetOrTranslateEntry(const skyrim_wasm::ScriptFunctionView *self)
                                 std::vector<std::string_view> &out) {
         out.reserve(types.size());
         for (const auto rt : types) {
-            if (rt >= 16 && (rt & 1ULL) == 0ULL) {
+            if (rt >= 16) {
                 const auto *oti = reinterpret_cast<const RE::BSScript::ObjectTypeInfo *>(
-                    static_cast<std::uintptr_t>(rt));
+                    static_cast<std::uintptr_t>(rt & ~1ULL));
                 const char *name = (oti != nullptr) ? oti->GetName() : nullptr;
                 out.emplace_back(name != nullptr ? name : "");
             } else {
@@ -2262,11 +2414,10 @@ bool InvokeNativeFunctionSync(const G04InvocationContext *ctx, const void *self_
                 break;
             case skyrim_wasm::runtime::PreparedGuest::NativeArg::Kind::Object: {
                 auto obj = ResolveObjectPtr(static_cast<std::int32_t>(arg.raw_bits));
-                if (obj) {
-                    frame_args[i].SetObject(obj);
-                } else {
-                    frame_args[i].SetNone();
-                }
+                RE::BSFixedString param_name;
+                RE::BSScript::TypeInfo param_type;
+                native_fn->GetParam(static_cast<std::uint32_t>(i), param_name, param_type);
+                SetObjectWithType(vm, frame_args[i], obj, param_type);
                 break;
             }
             case skyrim_wasm::runtime::PreparedGuest::NativeArg::Kind::Array: {
@@ -2634,11 +2785,8 @@ bool G08ArraySetCallback(void *, std::int32_t array_handle, std::int32_t index,
         return true;
     case skyrim_wasm::runtime::PreparedGuest::ScalarKind::Object: {
         auto obj = ResolveObjectPtr(static_cast<std::int32_t>(raw_bits));
-        if (obj) {
-            elem.SetObject(obj);
-        } else {
-            elem.SetNone();
-        }
+        auto *vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+        SetObjectWithType(vm, elem, obj, arr->type_info());
         return true;
     }
     default:
@@ -3043,11 +3191,13 @@ bool G08WriteMemberObjCallback(void *, std::uint32_t member_index, std::int32_t 
         return false;
     }
     auto obj = ResolveObjectPtr(obj_handle);
-    if (obj) {
-        var->SetObject(obj);
-    } else {
-        var->SetNone();
+    auto target_type = var->GetType();
+    if (!target_type.IsObject() && t_sync_self_obj != nullptr) {
+        target_type = ResolveMemberDeclaredType(
+            static_cast<const RE::BSScript::Object *>(t_sync_self_obj), member_index);
     }
+    auto *vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+    SetObjectWithType(vm, *var, obj, target_type);
     return true;
 #else
     (void)member_index;
@@ -3217,11 +3367,8 @@ bool G08PropSetCallback(void *, std::int32_t obj_handle, const char *prop_ptr, s
                     return true;
                 case skyrim_wasm::runtime::PreparedGuest::ScalarKind::Object: {
                     auto obj = ResolveObjectPtr(static_cast<std::int32_t>(raw_bits));
-                    if (obj) {
-                        var->SetObject(obj);
-                    } else {
-                        var->SetNone();
-                    }
+                    auto *vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+                    SetObjectWithType(vm, *var, obj, props[i].info.type);
                     return true;
                 }
                 case skyrim_wasm::runtime::PreparedGuest::ScalarKind::Array: {
@@ -3398,6 +3545,20 @@ void FinishResumableStack(ResumableExecContext &rctx,
     if (attempt_return == nullptr || rctx.completed.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
+    RE::BSScript::Variable prepared_obj_ret;
+    if (rctx.return_kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::Object) {
+        const std::size_t idx = (out_return.raw_bits > 0)
+                                    ? static_cast<std::size_t>(out_return.raw_bits - 1)
+                                    : static_cast<std::size_t>(-1);
+        RE::BSTSmartPointer<RE::BSScript::Object> obj;
+        if (idx < rctx.objects.size()) {
+            obj = rctx.objects[idx];
+        }
+        const RE::BSScript::TypeInfo ret_type(
+            static_cast<RE::BSScript::TypeInfo::RawType>(rctx.return_type));
+        SetObjectWithType(reinterpret_cast<RE::BSScript::Internal::VirtualMachine *>(rctx.vm),
+                          prepared_obj_ret, obj, ret_type);
+    }
     BSSpinLockGuard vm_lock(rctx.vm);
     LeaveWaitingOnLatentLocked(rctx.vm, rctx.stack_id);
     rctx.stack->state = 0;
@@ -3409,14 +3570,7 @@ void FinishResumableStack(ResumableExecContext &rctx,
         re_ret->SetString(out_return.str_value);
     } else if (rctx.return_kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::Object) {
         auto *re_ret = reinterpret_cast<RE::BSScript::Variable *>(&rctx.stack->return_value);
-        const std::size_t idx = (out_return.raw_bits > 0)
-                                    ? static_cast<std::size_t>(out_return.raw_bits - 1)
-                                    : static_cast<std::size_t>(-1);
-        if (idx < rctx.objects.size() && rctx.objects[idx]) {
-            re_ret->SetObject(rctx.objects[idx]);
-        } else {
-            re_ret->SetNone();
-        }
+        *re_ret = prepared_obj_ret;
     } else if (rctx.return_kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::Array) {
         auto *re_ret = reinterpret_cast<RE::BSScript::Variable *>(&rctx.stack->return_value);
         const std::size_t idx = (out_return.raw_bits > 0)
@@ -3668,80 +3822,21 @@ void DispatchResumableCall(const std::shared_ptr<ResumableExecContext> &rctx) {
             AbortResumableStack(*rctx, "missing VirtualMachine");
             return;
         }
-        std::vector<RE::BSScript::Variable> arg_vars;
-        arg_vars.resize(rctx->pending.args.size());
-        for (std::size_t i = 0; i < rctx->pending.args.size(); ++i) {
-            const auto &a = rctx->pending.args[i];
-            switch (a.kind) {
-            case skyrim_wasm::runtime::PreparedGuest::NativeArg::Kind::Int: {
-                std::int32_t v = 0;
-                std::memcpy(&v, &a.raw_bits, sizeof(v));
-                arg_vars[i].SetSInt(v);
-                break;
-            }
-            case skyrim_wasm::runtime::PreparedGuest::NativeArg::Kind::Float: {
-                float v = 0.0f;
-                std::memcpy(&v, &a.raw_bits, sizeof(v));
-                arg_vars[i].SetFloat(v);
-                break;
-            }
-            case skyrim_wasm::runtime::PreparedGuest::NativeArg::Kind::Bool:
-                arg_vars[i].SetBool(a.raw_bits != 0);
-                break;
-            case skyrim_wasm::runtime::PreparedGuest::NativeArg::Kind::String:
-                arg_vars[i].SetString(a.str);
-                break;
-            case skyrim_wasm::runtime::PreparedGuest::NativeArg::Kind::Object: {
-                const std::size_t idx = (a.raw_bits > 0) ? static_cast<std::size_t>(a.raw_bits - 1)
-                                                         : static_cast<std::size_t>(-1);
-                if (idx < rctx->objects.size() && rctx->objects[idx]) {
-                    arg_vars[i].SetObject(rctx->objects[idx]);
-                } else {
-                    arg_vars[i].SetNone();
-                }
-                break;
-            }
-            case skyrim_wasm::runtime::PreparedGuest::NativeArg::Kind::Array: {
-                const auto handle = static_cast<std::int32_t>(a.raw_bits);
-                if (handle > 0) {
-                    const auto idx = static_cast<std::size_t>(handle - 1);
-                    if (idx < rctx->arrays.size() && rctx->arrays[idx]) {
-                        arg_vars[i].SetArray(rctx->arrays[idx]);
-                    } else {
-                        arg_vars[i].SetNone();
-                    }
-                } else if (handle < 0 && rctx->self_obj &&
-                           static_cast<std::uint32_t>(-handle) >= 2) {
-                    const auto *mem_var = reinterpret_cast<const RE::BSScript::Variable *>(
-                        reinterpret_cast<const std::byte *>(rctx->self_obj.get()) + 0x30 +
-                        static_cast<std::size_t>(-handle - 2) * sizeof(RE::BSScript::Variable));
-                    if (mem_var->IsArray()) {
-                        arg_vars[i].SetArray(mem_var->GetArray());
-                    } else {
-                        arg_vars[i].SetNone();
-                    }
-                } else {
-                    arg_vars[i].SetNone();
-                }
-                break;
-            }
-            default:
-                arg_vars[i].SetNone();
-                break;
-            }
-        }
-        ResumableFunctionArgs fn_args(std::move(arg_vars));
         RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> cb_ptr(
             new ResumableCallbackFunctor(rctx));
         const RE::BSFixedString fn_bs(rctx->pending.fn_name.c_str());
-        bool dispatched = false;
+        const RE::BSFixedString cls_bs(rctx->pending.is_static ? rctx->pending.class_name.c_str()
+                                                               : "");
+        const int32_t rk = rctx->pending.receiver_kind;
+        const bool is_prop_get = (!rctx->pending.is_static && (rk == 4 || rk == 5 || rk == 6));
+        RE::BSTSmartPointer<RE::BSScript::Object> target;
+        RE::BSTSmartPointer<RE::BSScript::IFunction> target_fn;
         if (rctx->pending.is_static) {
-            const RE::BSFixedString cls_bs(rctx->pending.class_name.c_str());
-            dispatched = vm->DispatchStaticCall(cls_bs, fn_bs, &fn_args, cb_ptr);
+            RE::BSTSmartPointer<RE::BSScript::ObjectTypeInfo> cls_type;
+            if (vm->GetScriptObjectType1(cls_bs, cls_type) && cls_type) {
+                target_fn = FindCallableFunction(cls_type.get(), {}, fn_bs, true);
+            }
         } else {
-            RE::BSTSmartPointer<RE::BSScript::Object> target;
-            const int32_t rk = rctx->pending.receiver_kind;
-            const bool is_prop_get = (rk == 4 || rk == 5 || rk == 6);
             if (rk == 0 || rk == 2 || rk == 4) {
                 target = rctx->self_obj;
             } else if (rk == 3 || rk == 6) {
@@ -3769,6 +3864,91 @@ void DispatchResumableCall(const std::shared_ptr<ResumableExecContext> &rctx) {
                 (*cb_ptr)(RE::BSScript::Variable());
                 return;
             }
+            if (!is_prop_get) {
+                target_fn =
+                    FindCallableFunction(target->GetTypeInfo(), target->currentState, fn_bs, false);
+            }
+        }
+
+        std::vector<RE::BSScript::Variable> arg_vars;
+        arg_vars.resize(rctx->pending.args.size());
+        for (std::size_t i = 0; i < rctx->pending.args.size(); ++i) {
+            const auto &a = rctx->pending.args[i];
+            RE::BSScript::TypeInfo param_type;
+            if (target_fn && i < target_fn->GetParamCount()) {
+                RE::BSFixedString param_name;
+                target_fn->GetParam(static_cast<std::uint32_t>(i), param_name, param_type);
+            }
+            switch (a.kind) {
+            case skyrim_wasm::runtime::PreparedGuest::NativeArg::Kind::Int: {
+                std::int32_t v = 0;
+                std::memcpy(&v, &a.raw_bits, sizeof(v));
+                arg_vars[i].SetSInt(v);
+                break;
+            }
+            case skyrim_wasm::runtime::PreparedGuest::NativeArg::Kind::Float: {
+                float v = 0.0f;
+                std::memcpy(&v, &a.raw_bits, sizeof(v));
+                arg_vars[i].SetFloat(v);
+                break;
+            }
+            case skyrim_wasm::runtime::PreparedGuest::NativeArg::Kind::Bool:
+                arg_vars[i].SetBool(a.raw_bits != 0);
+                break;
+            case skyrim_wasm::runtime::PreparedGuest::NativeArg::Kind::String:
+                arg_vars[i].SetString(a.str);
+                break;
+            case skyrim_wasm::runtime::PreparedGuest::NativeArg::Kind::Object: {
+                const std::size_t idx = (a.raw_bits > 0) ? static_cast<std::size_t>(a.raw_bits - 1)
+                                                         : static_cast<std::size_t>(-1);
+                RE::BSTSmartPointer<RE::BSScript::Object> obj;
+                if (idx < rctx->objects.size()) {
+                    obj = rctx->objects[idx];
+                }
+                SetObjectWithType(vm, arg_vars[i], obj, param_type);
+                break;
+            }
+            case skyrim_wasm::runtime::PreparedGuest::NativeArg::Kind::Array: {
+                const auto handle = static_cast<std::int32_t>(a.raw_bits);
+                if (handle > 0) {
+                    const auto idx = static_cast<std::size_t>(handle - 1);
+                    if (idx < rctx->arrays.size() && rctx->arrays[idx]) {
+                        arg_vars[i].SetArray(rctx->arrays[idx]);
+                    } else {
+                        arg_vars[i].SetNone();
+                    }
+                } else if (handle < 0 && rctx->self_obj &&
+                           static_cast<std::uint32_t>(-handle) >= 2) {
+                    const auto *mem_var = reinterpret_cast<const RE::BSScript::Variable *>(
+                        reinterpret_cast<const std::byte *>(rctx->self_obj.get()) + 0x30 +
+                        static_cast<std::size_t>(-handle - 2) * sizeof(RE::BSScript::Variable));
+                    if (mem_var->IsArray()) {
+                        // Copy directly instead of calling SetArray(mem_var->GetArray()):
+                        // CommonLibSSE-NG's Variable::SetArray dereferences the array pointer
+                        // unconditionally, which crashes when a member array holds None.
+                        arg_vars[i] = *mem_var;
+                    } else {
+                        arg_vars[i].SetNone();
+                    }
+                } else {
+                    arg_vars[i].SetNone();
+                }
+                break;
+            }
+            default:
+                if (param_type.IsObject()) {
+                    SetObjectWithType(vm, arg_vars[i], {}, param_type);
+                } else {
+                    arg_vars[i].SetNone();
+                }
+                break;
+            }
+        }
+        ResumableFunctionArgs fn_args(std::move(arg_vars));
+        bool dispatched = false;
+        if (rctx->pending.is_static) {
+            dispatched = vm->DispatchStaticCall(cls_bs, fn_bs, &fn_args, cb_ptr);
+        } else {
             auto dispatch_method_on_target = [&](const RE::BSFixedString &method_name) -> bool {
                 // A resumable function invoked inside OnInit executes while self_obj->initialized
                 // is still 0. OpenPapyrus stalls child kNormal stacks on kObjectInit unless
@@ -3802,13 +3982,6 @@ void DispatchResumableCall(const std::shared_ptr<ResumableExecContext> &rctx) {
                     (*cb_ptr)(*prop_var);
                     return;
                 }
-                {
-                    RE::BSScript::Variable prop_out;
-                    if (vm->GetPropertyValue(target, rctx->pending.fn_name.c_str(), prop_out)) {
-                        (*cb_ptr)(prop_out);
-                        return;
-                    }
-                }
                 const auto *ti = target->GetTypeInfo();
                 while (ti != nullptr) {
                     const auto pcount = ti->GetNumProperties();
@@ -3829,8 +4002,32 @@ void DispatchResumableCall(const std::shared_ptr<ResumableExecContext> &rctx) {
                                     return;
                                 }
                                 if (const auto *getter = props[pi].info.getFunction.get()) {
-                                    dispatched = dispatch_method_on_target(getter->GetName());
+                                    // CommonLibSSE-NG v3.7.0 declares GetPropertyValue's 3rd
+                                    // parameter as Variable&, but Skyrim SE/AE and OpenPapyrus
+                                    // 1.1.4 take BSTSmartPointer<IStackCallbackFunctor>& at
+                                    // IVirtualMachine vtable slot 0x21 (0x23 on VR).
+                                    if (rctx->self_obj != nullptr &&
+                                        target.get() == rctx->self_obj.get() &&
+                                        target->constructed != 0 && target->initialized == 0) {
+                                        target->initialized = 1;
+                                        rctx->restore_uninitialized.store(
+                                            true, std::memory_order_release);
+                                    }
+                                    using GetPropertyValueAsyncFn = bool (*)(
+                                        RE::BSScript::IVirtualMachine *,
+                                        RE::BSTSmartPointer<RE::BSScript::Object> &, const char *,
+                                        RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> &);
+                                    auto *ivm = static_cast<RE::BSScript::IVirtualMachine *>(vm);
+                                    auto **vtable = *reinterpret_cast<void ***>(ivm);
+                                    const std::size_t vtable_slot =
+                                        REL::Module::IsVR() ? 0x23U : 0x21U;
+                                    const auto get_prop_async =
+                                        reinterpret_cast<GetPropertyValueAsyncFn>(
+                                            vtable[vtable_slot]);
+                                    dispatched = get_prop_async(
+                                        ivm, target, rctx->pending.fn_name.c_str(), cb_ptr);
                                     if (!dispatched) {
+                                        RestoreSelfUninitializedIfNeeded(*rctx);
                                         char log_buf[256]{};
                                         std::snprintf(log_buf, sizeof(log_buf),
                                                       "Skyrim-Wasm: prop_get dispatch failed "
@@ -4344,11 +4541,15 @@ std::uint32_t HookedScriptFunctionCall(skyrim_wasm::ScriptFunctionView *self,
                                 (out_return.raw_bits > 0)
                                     ? static_cast<std::size_t>(out_return.raw_bits - 1)
                                     : static_cast<std::size_t>(-1);
-                            if (idx < rctx->objects.size() && rctx->objects[idx]) {
-                                re_ret->SetObject(rctx->objects[idx]);
-                            } else {
-                                re_ret->SetNone();
+                            RE::BSTSmartPointer<RE::BSScript::Object> obj;
+                            if (idx < rctx->objects.size()) {
+                                obj = rctx->objects[idx];
                             }
+                            const RE::BSScript::TypeInfo ret_type(
+                                static_cast<RE::BSScript::TypeInfo::RawType>(self->return_type));
+                            SetObjectWithType(
+                                reinterpret_cast<RE::BSScript::Internal::VirtualMachine *>(vm),
+                                *re_ret, obj, ret_type);
                         } else if (return_kind ==
                                    skyrim_wasm::runtime::PreparedGuest::ScalarKind::Array) {
                             auto *re_ret =
@@ -4496,11 +4697,11 @@ std::uint32_t HookedScriptFunctionCall(skyrim_wasm::ScriptFunctionView *self,
                             reinterpret_cast<RE::BSScript::Variable *>(&stack->return_value);
                         auto obj =
                             ResolveObjectPtr(static_cast<std::int32_t>(timed.value.raw_bits));
-                        if (obj) {
-                            re_ret->SetObject(obj);
-                        } else {
-                            re_ret->SetNone();
-                        }
+                        const RE::BSScript::TypeInfo ret_type(
+                            static_cast<RE::BSScript::TypeInfo::RawType>(self->return_type));
+                        SetObjectWithType(
+                            reinterpret_cast<RE::BSScript::Internal::VirtualMachine *>(vm), *re_ret,
+                            obj, ret_type);
 #endif
                     } else if (return_kind ==
                                skyrim_wasm::runtime::PreparedGuest::ScalarKind::Array) {
