@@ -50,14 +50,18 @@ target("windows-replay")
         })
         os.mkdir("build/windows")
 
-        os.vrunv("zig", {
+        local args = {
             "c++", "-target", "x86_64-windows-gnu", "-O2", "-std=c++20",
             "-Isrc/runtime", "tools/replay.cpp", "src/runtime/guest_call.cpp",
             "target/x86_64-pc-windows-gnu/release/libskyrim_ffi.a",
-            "-lws2_32", "-luserenv", "-lbcrypt", "-lntdll", "-ladvapi32",
-            "-ldbghelp", "-lsynchronization",
-            "-o", "build/windows/replay.exe"
-        })
+            "-lws2_32", "-luserenv", "-lbcrypt", "-lntdll", "-ladvapi32", "-ldbghelp",
+        }
+        if os.isfile("/usr/x86_64-w64-mingw32/lib/libsynchronization.a") then
+            table.insert(args, "/usr/x86_64-w64-mingw32/lib/libsynchronization.a")
+        end
+        table.insert(args, "-o")
+        table.insert(args, "build/windows/replay.exe")
+        os.vrunv("zig", args)
     end)
 
 target("translator-tests")
@@ -121,15 +125,20 @@ target("windows-plugin")
             "--features", "runtime", "--target", "x86_64-pc-windows-gnu"
         })
         os.mkdir("build/windows")
-        os.vrunv("zig", {
+        local args = {
             "c++", "-target", "x86_64-windows-gnu", "-O2", "-std=c++20",
             "-Isrc/runtime", "-shared", "src/plugin/skse_entry.cpp",
             "src/runtime/guest_call.cpp", "src/runtime/pex_translator.cpp",
             "target/x86_64-pc-windows-gnu/release/libskyrim_ffi.a",
             "-lws2_32", "-luserenv", "-lbcrypt", "-lntdll", "-ladvapi32",
-            "-ldbghelp", "-lsynchronization", "-lshell32", "-lole32",
-            "-o", "build/windows/Skyrim-Wasm.dll"
-        })
+            "-ldbghelp", "-lshell32", "-lole32",
+        }
+        if os.isfile("/usr/x86_64-w64-mingw32/lib/libsynchronization.a") then
+            table.insert(args, "/usr/x86_64-w64-mingw32/lib/libsynchronization.a")
+        end
+        table.insert(args, "-o")
+        table.insert(args, "build/windows/Skyrim-Wasm.dll")
+        os.vrunv("zig", args)
     end)
 
 if is_plat("windows") then
