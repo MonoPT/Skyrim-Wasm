@@ -135,8 +135,7 @@ function Test-Formatting {
     Invoke-ProjectTool "$bin/ruff" @('check', 'tools', 'tests')
     Invoke-ProjectTool "$bin/clang-format" (@('--dry-run', '--Werror') + $nativeSources + $nativeHeaders)
     Invoke-ProjectTool "$bin/clang-tidy" ($portableNativeSources + @(
-        '--header-filter=(guest_call|pex_translator|rust_bridge|rust_runtime|selection)\.h$', '--', '-std=c++20', '-DSKYRIM_RUST_COMPILER', '-Isrc/runtime',
-        '-isystem', ".tools/wasmtime-$platform/include"
+        '--header-filter=(guest_call|pex_translator|rust_bridge|rust_runtime|selection)\.h$', '--', '-std=c++20', '-Isrc/runtime'
     ))
 }
 
@@ -218,7 +217,7 @@ function Prepare-RustProbe {
         (Join-Path $plugins 'skyrim-wasm-guest.wasm')
     )
 
-    foreach ($file in @('Skyrim-Wasm.dll', 'wasmtime.dll', 'Skyrim-Wasm.ini', 'skyrim-wasm-guest.wasm')) {
+    foreach ($file in @('Skyrim-Wasm.dll', 'Skyrim-Wasm.ini', 'skyrim-wasm-guest.wasm')) {
         if (!(Test-Path -LiteralPath (Join-Path $plugins $file) -PathType Leaf)) {
             throw "Missing probe component $file"
         }
@@ -263,7 +262,7 @@ function Prepare-RustValidation {
     }
 
     Copy-Item -LiteralPath $env:SR25_QUEST -Destination "$data/PhaseEBaselineManual.esp"
-    Invoke-ProjectTool xmake @('config', '-y', '-m', 'release', '-o', 'build', '--plat=windows', '--arch=x64', '--toolchain=msvc', '--rust_probe=n')
+    Invoke-ProjectTool xmake @('config', '-y', '-m', 'release', '-o', 'build', '--plat=windows', '--arch=x64', '--toolchain=msvc')
     Invoke-ProjectTool xmake @('build', 'rust-validation-plugin')
     Invoke-ProjectTool xmake @('install', '-o', $data, 'rust-validation-plugin')
     Copy-Item tests/rust-probe/Skyrim-Wasm.ini $plugins
@@ -274,7 +273,7 @@ function Prepare-RustValidation {
     )
 
     $files = Get-ChildItem -LiteralPath $data -File -Recurse
-    if ($files.Count -ne 13 -or $files.Name -contains 'Debug.pex') {
+    if ($files.Count -ne 11 -or $files.Name -contains 'Debug.pex') {
         throw 'Unexpected validation kit contents.'
     }
 
@@ -356,7 +355,7 @@ switch ($command) {
             "import pathlib, wasmtime; pathlib.Path('dist/SKSE/Plugins/skyrim-wasm-guest.wasm').write_bytes(wasmtime.wat2wasm(pathlib.Path('tests/fixtures/fixed_return.wat').read_text()))"
         )
 
-        foreach ($required in @('dist/SKSE/Plugins/Skyrim-Wasm.dll', 'dist/SKSE/Plugins/wasmtime.dll', 'dist/SKSE/Plugins/skyrim-wasm-guest.wasm')) {
+        foreach ($required in @('dist/SKSE/Plugins/Skyrim-Wasm.dll', 'dist/SKSE/Plugins/skyrim-wasm-guest.wasm')) {
             if (!(Test-Path -LiteralPath $required -PathType Leaf)) {
                 throw "Expected staged file $required was not created."
             }

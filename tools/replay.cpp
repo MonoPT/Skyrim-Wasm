@@ -8,24 +8,7 @@
 #include <string>
 #include <vector>
 
-#include <wasmtime.h>
-
 namespace {
-
-void check(wasmtime_error_t *error) {
-    if (!error) {
-        return;
-    }
-
-    wasm_name_t message;
-    wasmtime_error_message(error, &message);
-    std::string detail(message.data, message.size);
-
-    wasm_name_delete(&message);
-    wasmtime_error_delete(error);
-
-    throw std::runtime_error(detail);
-}
 
 std::vector<uint8_t> readModule(const char *path) {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
@@ -45,24 +28,18 @@ std::vector<uint8_t> readModule(const char *path) {
     return bytes;
 }
 
+// Pre-encoded core Wasm module:
+// (module (func (export "run") (param i32) (result i32) local.get 0 i32.const 1 i32.add))
 std::vector<uint8_t> smokeModule() {
-    const std::string source = R"(
-        (module
-            (func (export "run") (param i32) (result i32)
-                local.get 0
-                i32.const 1
-                i32.add
-            )
-        )
-    )";
-
-    wasm_byte_vec_t binary;
-    check(wasmtime_wat2wasm(source.data(), source.size(), &binary));
-
-    std::vector<uint8_t> bytes(binary.data, binary.data + binary.size);
-    wasm_byte_vec_delete(&binary);
-
-    return bytes;
+    return {
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // magic + version 1
+        0x01, 0x06, 0x01, 0x60, 0x01, 0x7F, 0x01, 0x7F, // type 0: (i32) -> (i32)
+        0x03, 0x02, 0x01, 0x00,                         // func 0: type 0
+        0x07, 0x07, 0x01, 0x03, 'r',  'u',  'n',  0x00,
+        0x00, // export "run" -> func 0
+        0x0A, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x41,
+        0x01, 0x6A, 0x0B, // local.get 0; i32.const 1; i32.add; end
+    };
 }
 
 void replay(const std::vector<uint8_t> &bytes, std::istream &cases) {

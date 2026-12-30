@@ -20,7 +20,7 @@ Doctor reports tools on PATH and the uv version. The build is the compiler and l
 
 If setup fails, read the first tool error. A checksum mismatch requires checking the source and cached archive before replacing anything. Never accept a new digest solely because a download changed.
 
-The [Python lock](../../tools/requirements.txt) pins wheels for both platforms. [Native hashes](../research/phase-d/artifacts.sha256) select Wasmtime C API 48.0.11. The Python experiments use wasmtime 48.0.0. The [installer](../../tools/dependencies.py) verifies WABT 1.0.39 for wasm-objdump. Keep the two runtime versions distinct in reports. Build products, the environment and downloads stay in ignored directories. No global installation is required for these dependencies.
+The [Python lock](../../tools/requirements.txt) pins wheels for both platforms. The Rust runtime (`crates/wasm-runtime`) statically links Wasmtime 48.0.11. The Python experiments use wasmtime 48.0.0. The [installer](../../tools/dependencies.py) verifies WABT 1.0.39 for wasm-objdump. Keep the two runtime versions distinct in reports. Build products, the environment and downloads stay in ignored directories. No global installation is required for these dependencies.
 
 ## Everyday workflow
 
@@ -49,7 +49,7 @@ The benchmark writes build/fixtures/timing.csv. It excludes compilation, discard
 
 ## Optional compilers
 
-Run `just cross` with Zig 0.14.1 on Linux to produce build/windows/replay.exe and wasmtime.dll. Keep them together. This builds the test runner with the GNU Windows ABI. It cannot replace the MSVC toolchain needed to validate a real plugin.
+Run `just cross` with Zig 0.14.1 and the `x86_64-pc-windows-gnu` Rust target on Linux to produce `build/windows/replay.exe` and `build/windows/Skyrim-Wasm.dll` with Wasmtime statically linked. This builds with the GNU Windows ABI and cannot replace the MSVC toolchain needed to validate a real plugin.
 
 For `just compile-papyrus`, set CAPRICA to the absolute path of [Caprica 0.3.0](https://github.com/Orvid/Caprica/releases/tag/v0.3.0/). Use Wine on Linux, optionally setting WINE to a launcher path. See the [tested binary digest and Wine requirements](../research/phase-e/README.md#reproduce-the-cloud-run). Each run writes seven files to a fresh `build/caprica/` subdirectory: `Probe.pex`, `Negate.pex`, `CompareInt.pex`, `ValueBase.pex`, `ValueChild.pex`, `PhaseEControl.pex` and `PhaseECaller.pex`. The recipe checks the instructions in all seven files, including the Phase E call targets and how the callers use their results. The recipe prints the output directory so you can inspect `PhaseECaller.pex` with `just inspect-pex`. No files are installed in Skyrim.
 
@@ -120,7 +120,7 @@ existing reports and required when supplying the DLL.
 
 ## Distribution
 
-On Windows, `just dist` builds the MSVC x64 plugin and clears `dist/`. Xmake installs `Skyrim-Wasm.dll` and `wasmtime.dll` into `dist/SKSE/Plugins/`. The recipe compiles [fixed_return.wat](../../tests/fixtures/fixed_return.wat) into `skyrim-wasm-guest.wasm`. Its exported function returns 41.
+On Windows, `just dist` builds the MSVC x64 plugin and clears `dist/`. Xmake installs `Skyrim-Wasm.dll` (with the Rust compiler and Wasmtime 48.0.11 statically linked; no `wasmtime.dll` is needed) into `dist/SKSE/Plugins/`. The recipe compiles [fixed_return.wat](../../tests/fixtures/fixed_return.wat) into `skyrim-wasm-guest.wasm`. Its exported function returns 41.
 
 Set `SKYRIM_WASM_MO2_MOD` to the destination mod folder before running `just deploy`. The recipe rebuilds the package and overwrites matching files in the mod's `SKSE/Plugins/` directory. Keep OpenPapyrus installed as a separate mod. Install the [optional Rust guest](../../guests/rust-example/README.md) separately.
 
@@ -153,9 +153,9 @@ the exports and calls the loader and PostLoad callback with a mock SKSE interfac
 
 ## Shared Rust compiler on rust-port
 
-Use Rust 2024 (Cargo and rustfmt, Rust 1.95 or newer). Run `cargo test --workspace --locked` from the root. The guest example retains its separate workspace. After normal setup, run `xmake build rust-bridge-tests` and `xmake test "rust-bridge-tests/*"` to compare a synthetic packed function with the existing C++ translator under Wasmtime.
+Use Rust 2024 (Cargo and rustfmt, Rust 1.95 or newer). Run `cargo test --workspace --locked` from the root. The guest example retains its separate workspace. After normal setup, run `xmake test "translator-tests/*" "rust-bridge-tests/*" "rust-runtime-tests/*"` to verify the OpenPapyrus packed-stream decoder, Rust compiler, and Rust-owned Wasmtime runtime end-to-end.
 
-See the [deferred Rust probe](rust-probe.md) for a dedicated Windows build, Papyrus caller and log checks. Normal builds keep the C++ backend. The existing `--rust_probe=y` switch remains available for manual development builds.
+See the [deferred Rust probe](rust-probe.md) for the standalone probe kit and log checker. Both the standard plugin (`skyrim-wasm-plugin`) and the probe/validation targets now compile and execute exclusively through Rust (`skyrim-ffi` + `wasm-runtime`).
 
 The [compiler interface](../../src/runtime/rust_bridge.h) borrows separate caller-owned input and output buffers for one call. V3 passes the parameter count and scalar result type separately, reusing the V2 buffer layouts. Float operands carry raw IEEE 754 bits. V2 retains its single Int parameter and Int result. C++ resolves packed jump addresses and passes up to 256 decoded instructions with up to 256 slots. Rust validates the same program representation used by the PEX path. A positive result is the module length in the 32 KiB output buffer. Negative results distinguish unsupported input, ABI errors and internal failure. V1 remains limited to single arithmetic expressions. No VM pointers, Rust heap allocations or exceptions cross the interface. Unsupported bodies stay on the original path.
 
@@ -181,9 +181,9 @@ The [resumable guest](../../crates/papyrus-wasm/src/program/resume.rs) exports `
 
 The typed bridge also carries read-only method IDs and property hashes. The Rust emitter requests [host imports](../../crates/papyrus-wasm/src/imports.rs) only for the selected operations. For the [supported subset](../compatibility/opcodes.md), the host supplies the current receiver at run time. PEX property declarations are still unsupported. The reader can translate reads and writes on inherited scalar properties. The opt-in in-game probe is intentionally limited to arithmetic.
 
-### Rust-owned runtime test
+### Rust-owned runtime
 
-Run `cargo test --locked -p wasm-runtime` for the [Rust host](../../crates/wasm-runtime/tests/lifecycle.rs) and `xmake test "rust-runtime-tests/*"` for the [C++ host](../../tests/rust_runtime.cpp). Both run under `just check`. The first build compiles Wasmtime 48.0.11 with Cranelift and requires Rust 1.95 or newer. Xmake builds the Rust library with Cargo's `runtime` feature in the development profile. The release compiler and normal plugin keep their existing linkage.
+Run `cargo test --locked -p wasm-runtime` for the [Rust host tests](../../crates/wasm-runtime/tests/host_execution.rs) and [lifecycle tests](../../crates/wasm-runtime/tests/lifecycle.rs), and `xmake test "rust-runtime-tests/*"` for the [C++ session host](../../tests/rust_runtime.cpp). Both run under `just check`. The first build compiles Wasmtime 48.0.11 with Cranelift and requires Rust 1.95 or newer. Xmake builds `skyrim-ffi` with Cargo's `--release --features runtime` flag and links it statically into `replay`, all native test binaries, and `Skyrim-Wasm.dll`. No external `wasmtime.dll` or `libwasmtime.so` is required.
 
 The two tests compile the same synthetic calculation. The guest multiplies 16 by 3, requests a five-second wait, then adds 7. The hosts simulate the completion immediately. Both expect 55. The C++ test calls the [runtime ABI](../../src/runtime/rust_runtime.h) directly. Rust owns the engine, module, store and fuel. No C Wasmtime library is needed by this executable. On Linux, inspect `ldd build/bin/rust-runtime-tests` and `cargo tree --locked -p skyrim-ffi --features runtime --depth 2` to check linkage.
 

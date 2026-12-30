@@ -8,7 +8,7 @@ Use the [development setup](setup.md#experimental-skse-loader), MSVC x64 Rust, C
 
 Run `just prepare-rust-probe`. The dedicated target builds in `build/probe-bin`. Each kit gets a fresh directory under `build/rust-probe` with a SHA-256 manifest. The recipe never installs to a game or mod manager, changes the ordinary plugin's compiler selection or launches a process in Skyrim.
 
-Review the six files under the kit's `Data` directory. Expect two PEX files in Scripts (RustPortCaller and RustPortProbe), plus Skyrim-Wasm.dll, wasmtime.dll, Skyrim-Wasm.ini and skyrim-wasm-guest.wasm in SKSE/Plugins. Only the contents of Data belong in the temporary mod. The Debug declaration in source is for compilation only. Never install Debug.pex. Preserve the manifest, Git revision and runtime versions.
+Review the five files under the kit's `Data` directory. Expect two PEX files in Scripts (RustPortCaller and RustPortProbe), plus Skyrim-Wasm.dll, Skyrim-Wasm.ini and skyrim-wasm-guest.wasm in SKSE/Plugins (Wasmtime is statically linked into Skyrim-Wasm.dll). Only the contents of Data belong in the temporary mod. The Debug declaration in source is for compilation only. Never install Debug.pex. Preserve the manifest, Git revision and runtime versions.
 
 ## Later live check
 

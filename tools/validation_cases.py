@@ -1,10 +1,10 @@
-"""Generate three copies of one fixture and a single manual quest caller."""
+"""Generate VM and Rust copies of one fixture and a single manual quest caller."""
 
 import sys
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[1] / "tests" / "validation"
-SCRIPTS = {"VM": "BatchVM", "CPP": "BatchCpp", "RUST": "BatchRust"}
+SCRIPTS = {"VM": "BatchVM", "RUST": "BatchRust"}
 QUEST = "PhaseEBaselineQuest"
 
 # Keep repeated calls separate so missing or extra completions are detectable.

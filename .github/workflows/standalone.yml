@@ -53,6 +53,7 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
+          rustup target add x86_64-pc-windows-gnu
           sudo snap install zig --classic --beta
           just cross
 

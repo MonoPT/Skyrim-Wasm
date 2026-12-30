@@ -1,8 +1,8 @@
 # Skyrim-Wasm
 
-Build and test standalone Papyrus-to-WebAssembly experiments on x64 Linux or Windows. The experimental Windows SKSE plugin uses the [pinned OpenPapyrus 1.1.4 fork](docs/development/setup.md#experimental-skse-loader) and Wasmtime. See the [Batch 2.5 Rust validation report](docs/compatibility/rust-port-validation-2026-12-30.md) for live AE 1.6.1170 + OpenPapyrus 1.1.4.0 findings and the [heavy-modlist test](docs/compatibility/heavy-modlist-2026-12-18.md) for an earlier build.
+Build and test standalone Papyrus-to-WebAssembly experiments on x64 Linux or Windows. The experimental Windows SKSE plugin uses the [pinned OpenPapyrus 1.1.4 fork](docs/development/setup.md#experimental-skse-loader) with a Rust-only Papyrus-to-Wasm compiler (`papyrus-wasm` / `skyrim-ffi`) and a Rust-owned Wasmtime 48.0.11 runtime (`wasm-runtime`) statically linked into `Skyrim-Wasm.dll` (no separate `wasmtime.dll`). C++ is limited to SKSE, CommonLibSSE-NG, OpenPapyrus hooks, and the thin FFI/packed-stream decoder bridge. See the [Batch 2.5 Rust validation report](docs/compatibility/rust-port-validation-2026-12-30.md) for live AE 1.6.1170 + OpenPapyrus 1.1.4.0 findings and the [heavy-modlist test](docs/compatibility/heavy-modlist-2026-12-18.md) for an earlier build.
 
-Read the [alignment audit](docs/development/alignment-audit.md) before testing in-game. Integer comparisons can disagree at signed boundaries, and a guest initialization failure can leave selection rules unapplied.
+Read the [alignment audit](docs/development/alignment-audit.md) before testing in-game. A guest initialization failure can leave selection rules unapplied.
 
 ## Quick start
 
@@ -45,4 +45,4 @@ See the [experimental loader build instructions](docs/development/setup.md#exper
 
 Skyrim-Wasm uses the [GNU General Public License, version 3](LICENSE).
 
-The experimental Rust workspace compiles functions using Int, Float, Bool, String and arrays of those types. It supports arithmetic, branches, selected self getters and self property reads and writes. Standalone resumable modules support object handles, state requests and host-selected suspension. An [isolated runtime test](docs/development/setup.md#rust-owned-runtime-test) runs a wait from C++ and Rust with a Rust-owned Wasmtime store. Run `cargo test --workspace --locked` without Skyrim. See [supported instructions](docs/compatibility/opcodes.md) and the [port plan](docs/proposals/shared-rust.md).
+The Rust workspace (`papyrus-ir`, `papyrus-pex`, `papyrus-wasm`, `wasm-runtime`, `skyrim-ffi`) compiles and executes Papyrus functions using Int, Float, Bool, String, Object, None and arrays of those types. It supports arithmetic, wrapping signed comparisons, branches, scalar/string/object/array members, self getters, property reads/writes, synchronous native calls and resumable suspension. Run `cargo test --workspace --locked` without Skyrim. See [supported instructions](docs/compatibility/opcodes.md) and the [port plan](docs/proposals/shared-rust.md).

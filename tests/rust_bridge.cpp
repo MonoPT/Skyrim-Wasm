@@ -18,17 +18,20 @@ static int CheckArithmetic(std::uint8_t opcode, int expected) {
     const std::array<std::uint64_t, 2> types{3, 3};
     PackedFunctionView view{33, 8, 1, 0, &stream, 1, types};
     const auto rust = TranslateRustScalar(view);
-    const auto reference = TranslatePackedFunction(view);
 
-    if (!rust || !reference || skyrim_compile_add_v1(0, -7).status != 1) {
+    if (!rust || skyrim_compile_add_v1(0, -7).status != 1) {
         return 1;
     }
 
     PreparedGuest guest(*rust);
-    PreparedGuest original(*reference);
 
     for (int input : {0, 49, -10, std::numeric_limits<int>::min()}) {
-        if (guest.invoke(input) != original.invoke(input)) {
+        const auto u = static_cast<std::uint32_t>(input);
+        const auto k = static_cast<std::uint32_t>(-7);
+        const auto expected_val = static_cast<int>(opcode == 1   ? (u + k)
+                                                   : opcode == 3 ? (u - k)
+                                                                 : (u * k));
+        if (guest.invoke(input) != expected_val) {
             return 2;
         }
     }
@@ -316,7 +319,53 @@ bool CheckScalarMembers() {
            float_result.value.raw_bits == expected_bits;
 }
 
+static bool CheckNoneSlotAndVoidReturn() {
+    auto input = std::make_unique<RustProgramV6>();
+    auto output = std::make_unique<RustOutputV2>();
+    auto text = std::make_unique<RustTextV4>();
+
+    // ::nonevar local (slot 0, type 0) used as call destination in a void function (result_type 0).
+    input->slot_count = 1;
+    input->types[0] = 0;
+    input->step_count = 2;
+    const char cls[] = "Utility";
+    const char fn[] = "Wait";
+    std::memcpy(text->bytes, cls, sizeof(cls));
+    std::memcpy(text->bytes + sizeof(cls), fn, sizeof(fn));
+    text->length = static_cast<std::uint32_t>(sizeof(cls) + sizeof(fn));
+
+    input->steps[0].opcode = 25;
+    input->steps[0].count = 4;
+    input->steps[0].args[0] = {2, 0};
+    input->steps[0].args[1] = {2, static_cast<std::int32_t>(sizeof(cls))};
+    input->steps[0].args[2] = {6, 0};
+    input->steps[0].args[3] = {4, 0x3dcccccd}; // 0.1f
+
+    input->steps[1].opcode = 26;
+    input->steps[1].count = 1;
+    input->steps[1].args[0] = {0, 0};
+
+    RustCallPolicyV7 policy{};
+    const auto len =
+        skyrim_compile_resumable_v7(7, input.get(), output.get(), 0, 0, text.get(), &policy);
+    if (len <= 0) {
+        return false;
+    }
+
+    // Parameter slot with type 0 must still be rejected.
+    if (skyrim_compile_resumable_v7(7, input.get(), output.get(), 1, 0, text.get(), &policy) !=
+        -1) {
+        return false;
+    }
+
+    return true;
+}
+
 int main() {
+    if (!CheckNoneSlotAndVoidReturn()) {
+        return 9;
+    }
+
     if (!CheckScalarMembers()) {
         return 8;
     }

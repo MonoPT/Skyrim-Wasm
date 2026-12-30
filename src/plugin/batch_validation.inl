@@ -24,7 +24,7 @@ bool IsBatchFixture(const skyrim_wasm::CallMetadata &call) {
         return EqualsAnyIgnoreCase(call.function, quest_names);
     }
 
-    constexpr std::string_view batch_scripts[] = {"BatchVM", "BatchCpp", "BatchRust"};
+    constexpr std::string_view batch_scripts[] = {"BatchVM", "BatchRust"};
     if (!call.global || !EqualsAnyIgnoreCase(call.script, batch_scripts)) {
         return false;
     }
@@ -49,7 +49,6 @@ TranslatedEntry CompileBatchFixture(const skyrim_wasm::ScriptFunctionView *self,
                                     const skyrim_wasm::runtime::PackedFunctionView &packed,
                                     const skyrim_wasm::FunctionCacheKey &key) {
     using namespace skyrim_wasm::runtime;
-    const bool rust = !skyrim_wasm::EqualsIgnoreAsciiCase(packed.object_name, "BatchCpp");
     const std::string_view name = self->name;
     constexpr std::string_view suspend_names[] = {
         "WaitLoop",     "Nested",          "BatchState",    "ObjectList",
@@ -62,10 +61,8 @@ TranslatedEntry CompileBatchFixture(const skyrim_wasm::ScriptFunctionView *self,
 
     try {
         if (suspend) {
-            // Both hosts dispatch generic calls through the VM. Never lower
-            // Utility.Wait to a synchronous native call.
-            auto plan =
-                rust ? TranslateRustResumable(packed) : TranslateResumableFunction(packed, &reason);
+            // Dispatch generic calls through the VM. Never lower Utility.Wait to sync native.
+            auto plan = TranslateRustResumable(packed, nullptr, nullptr, &reason);
 
             if (plan) {
                 entry.guest = std::make_shared<PreparedGuest>(plan->wasm);
@@ -73,8 +70,7 @@ TranslatedEntry CompileBatchFixture(const skyrim_wasm::ScriptFunctionView *self,
                 entry.resumable_state_ptr = plan->state_ptr;
             }
         } else {
-            auto bytes =
-                rust ? TranslateRustScalar(packed) : TranslatePackedFunction(packed, &reason);
+            auto bytes = TranslateRustScalar(packed, nullptr, nullptr, &reason);
 
             if (bytes) {
                 entry.guest = std::make_shared<PreparedGuest>(*bytes);
@@ -95,7 +91,7 @@ TranslatedEntry CompileBatchFixture(const skyrim_wasm::ScriptFunctionView *self,
         return {};
     }
 
-    BatchLog(self->object_name, self->name, rust ? "RUST" : "CPP", ns);
+    BatchLog(self->object_name, self->name, "RUST", ns);
     LogMemoryUsage(self->object_name, static_cast<std::int32_t>(self->parameter_count));
 
     entry.checked = true;
