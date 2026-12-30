@@ -997,6 +997,184 @@ bool TestLargePackedFunctions() {
                  "Large packed loop result mismatch");
 }
 
+bool TestFullPackedOpcodeCoverage() {
+    // 1. NOP (0), IMOD (9) zero-guard & INT_MIN % -1, INEG (11) INT_MIN wrap, JMPT (21).
+    {
+        BitWriter bw;
+        bw.write_opcode(0);  // NOP
+        bw.write_opcode(13); // ASSIGN out(2), 55
+        bw.write_local(2, 2);
+        bw.write_int(55);
+        bw.write_opcode(9); // IMOD out(2), a(0), b(1)
+        bw.write_local(2, 2);
+        bw.write_local(2, 0);
+        bw.write_local(2, 1);
+        bw.write_opcode(11); // INEG out(2), out(2)
+        bw.write_local(2, 2);
+        bw.write_local(2, 2);
+        bw.write_opcode(21); // JMPT out(2) -> ret_out
+        bw.write_local(2, 2);
+        const std::uint32_t patch = bw.position();
+        bw.write_bits(8, 0);
+        bw.write_opcode(26); // RETURN 777 when out == 0
+        bw.write_int(777);
+        bw.patch_bits(patch, 8, bw.position());
+        bw.write_opcode(26);
+        bw.write_local(2, 2);
+
+        const std::array<std::uint64_t, 3> types{kTypeInt, kTypeInt, kTypeInt};
+        const auto wasm =
+            TranslateRustScalar({bw.position(), 8, 2, 0, bw.data(), 2, types, kTypeInt});
+        if (!Check(wasm.has_value(), "NOP/IMOD/INEG/JMPT packed stream should translate")) {
+            return false;
+        }
+        const PreparedGuest guest(*wasm);
+        // b == 0 leaves 55, INEG -> -55 (truthy -> JMPT taken -> returns -55).
+        const std::array<PreparedGuest::ScalarValue, 2> div0{IntArg(12), IntArg(0)};
+        if (!Check(
+                static_cast<std::int32_t>(
+                    guest.invokeScalarTimed(div0, PreparedGuest::ScalarKind::Int).value.raw_bits) ==
+                    -55,
+                "Packed IMOD by 0 / INEG / JMPT mismatch")) {
+            return false;
+        }
+        // INT_MIN % -1 == 0 -> INEG 0 == 0 -> JMPT not taken -> returns 777.
+        const std::array<PreparedGuest::ScalarValue, 2> min_rem{
+            IntArg(std::numeric_limits<std::int32_t>::min()), IntArg(-1)};
+        if (!Check(static_cast<std::int32_t>(
+                       guest.invokeScalarTimed(min_rem, PreparedGuest::ScalarKind::Int)
+                           .value.raw_bits) == 777,
+                   "Packed INT_MIN % -1 mismatch")) {
+            return false;
+        }
+    }
+
+    // 2. FDIV (8) FLOAT_MINIMUM guard, Float CMP_EQ/LT/GTE (15/16/19) tolerance + NaN, NOT (10).
+    {
+        BitWriter bw;
+        bw.write_opcode(13); // ASSIGN out(2), 42.0f
+        bw.write_local(2, 2);
+        bw.write_float(42.0f);
+        bw.write_opcode(8); // FDIV out(2), a(0), b(1)
+        bw.write_local(2, 2);
+        bw.write_local(2, 0);
+        bw.write_local(2, 1);
+        bw.write_opcode(26);
+        bw.write_local(2, 2);
+
+        const std::array<std::uint64_t, 3> types{kTypeFloat, kTypeFloat, kTypeFloat};
+        const auto wasm =
+            TranslateRustScalar({bw.position(), 8, 2, 0, bw.data(), 2, types, kTypeFloat});
+        if (!Check(wasm.has_value(), "Packed FDIV should translate")) {
+            return false;
+        }
+        const PreparedGuest guest(*wasm);
+        const std::array<PreparedGuest::ScalarValue, 2> tiny{FloatArg(1.0f), FloatArg(0.00005f)};
+        const std::array<PreparedGuest::ScalarValue, 2> nan_div{
+            FloatArg(1.0f), FloatArg(std::numeric_limits<float>::quiet_NaN())};
+        const std::array<PreparedGuest::ScalarValue, 2> ok_div{FloatArg(1.0f), FloatArg(0.0001f)};
+        const float r_tiny = std::bit_cast<float>(
+            guest.invokeScalarTimed(tiny, PreparedGuest::ScalarKind::Float).value.raw_bits);
+        const float r_nan = std::bit_cast<float>(
+            guest.invokeScalarTimed(nan_div, PreparedGuest::ScalarKind::Float).value.raw_bits);
+        const float r_ok = std::bit_cast<float>(
+            guest.invokeScalarTimed(ok_div, PreparedGuest::ScalarKind::Float).value.raw_bits);
+        if (!Check(std::fabs(r_tiny - 42.0f) < 1e-4f && std::fabs(r_nan - 42.0f) < 1e-4f &&
+                       std::fabs(r_ok - 10000.0f) < 1.0f,
+                   "Packed FDIV guard mismatch")) {
+            return false;
+        }
+    }
+
+    // 3. Packed NOT (10) on Float: 0.00005f and NaN are falsy -> NOT returns 1; 0.0001f -> 0.
+    {
+        BitWriter bw;
+        bw.write_opcode(10); // NOT cond(1), x(0)
+        bw.write_local(2, 1);
+        bw.write_local(2, 0);
+        bw.write_opcode(26);
+        bw.write_local(2, 1);
+
+        const std::array<std::uint64_t, 2> types{kTypeFloat, kTypeBool};
+        const auto wasm =
+            TranslateRustScalar({bw.position(), 8, 2, 0, bw.data(), 1, types, kTypeBool});
+        if (!Check(wasm.has_value(), "Packed Float NOT should translate")) {
+            return false;
+        }
+        const PreparedGuest guest(*wasm);
+        const std::array<PreparedGuest::ScalarValue, 1> tiny{FloatArg(0.00005f)};
+        const std::array<PreparedGuest::ScalarValue, 1> nan_arg{
+            FloatArg(std::numeric_limits<float>::quiet_NaN())};
+        const std::array<PreparedGuest::ScalarValue, 1> truthy{FloatArg(0.0001f)};
+        if (!Check(guest.invokeScalarTimed(tiny, PreparedGuest::ScalarKind::Bool).value.raw_bits ==
+                           1 &&
+                       guest.invokeScalarTimed(nan_arg, PreparedGuest::ScalarKind::Bool)
+                               .value.raw_bits == 1 &&
+                       guest.invokeScalarTimed(truthy, PreparedGuest::ScalarKind::Bool)
+                               .value.raw_bits == 0,
+                   "Packed Float NOT truthiness mismatch")) {
+            return false;
+        }
+    }
+
+    // 4. Packed Object[] ARRAY_SETELEMENT (33) + ARRAY_RFINDELEMENT (35) with None literal.
+    {
+        constexpr std::uint64_t kTypeObjectArray = 11;
+        BitWriter bw;
+        bw.write_opcode(33); // ARRAY_SETELEMENT arr(0), 2, None
+        bw.write_local(2, 0);
+        bw.write_int(2);
+        bw.write_none();
+        bw.write_opcode(35); // ARRAY_RFINDELEMENT arr(0), out(1), None, -1
+        bw.write_local(2, 0);
+        bw.write_local(2, 1);
+        bw.write_none();
+        bw.write_int(-1);
+        bw.write_opcode(26);
+        bw.write_local(2, 1);
+
+        const std::array<std::uint64_t, 2> types{kTypeObjectArray, kTypeInt};
+        const auto wasm =
+            TranslateRustScalar({bw.position(), 8, 2, 0, bw.data(), 1, types, kTypeInt});
+        if (!Check(wasm.has_value(), "Packed Object[] None set/rfind should translate")) {
+            return false;
+        }
+
+        struct ArrLog {
+            bool set_ok{false};
+            bool rfind_ok{false};
+        } log{};
+
+        PreparedGuest::HostCallbacks cb{};
+        cb.user_data = &log;
+        cb.array_set = [](void *ud, std::int32_t h, std::int32_t idx,
+                          PreparedGuest::ScalarKind kind, std::uint32_t bits) -> bool {
+            static_cast<ArrLog *>(ud)->set_ok =
+                (h == 7 && idx == 2 && kind == PreparedGuest::ScalarKind::Object && bits == 0);
+            return true;
+        };
+        cb.array_find = [](void *ud, std::int32_t h, PreparedGuest::ScalarKind kind,
+                           std::uint32_t bits, std::int32_t start, bool rev,
+                           std::int32_t *out) -> bool {
+            static_cast<ArrLog *>(ud)->rfind_ok =
+                (h == 7 && kind == PreparedGuest::ScalarKind::Object && bits == 0 && start == -1 &&
+                 rev);
+            *out = 2;
+            return true;
+        };
+        const PreparedGuest guest(*wasm);
+        const std::array<PreparedGuest::ScalarValue, 1> args{
+            PreparedGuest::ScalarValue{PreparedGuest::ScalarKind::Array, 7}};
+        const auto res = guest.invokeScalarTimed(args, PreparedGuest::ScalarKind::Int, &cb);
+        if (!Check(log.set_ok && log.rfind_ok && res.value.raw_bits == 2,
+                   "Packed Object[] None set/rfind mismatch")) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -1005,7 +1183,7 @@ int main() {
             !TestFloatAndCast() || !TestVoidReturnAndNoneLocal() || !TestStringsAndArrays() ||
             !TestHostCallbacks() || !TestMixedCallEligibility() || !TestResumableLoop() ||
             !TestConstReturnAndRejections() || !TestPhase1OpcodeParity() ||
-            !TestLargePackedFunctions()) {
+            !TestLargePackedFunctions() || !TestFullPackedOpcodeCoverage()) {
             return 1;
         }
         std::puts("Translator checks passed.");

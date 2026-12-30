@@ -541,6 +541,67 @@ class GuestStrings(unittest.TestCase):
         self.assertEqual(run(store, 0), 0)
         self.assertEqual(run(store, 0x04000003), 1)
 
+    def test_object_cast_array_eq_and_reserved_members_from_pex(self):
+        # Object -> Object CAST emits 3-arg target type name ("Actor") and calls host_obj_cast.
+        cast_pex = script(
+            bytes([14]) + local(5) + local(4),
+            bytes([26]) + local(5),
+            parameter=21,
+            accumulator=21,
+            result=21,
+        )
+        store, module = host_module(cast_pex)
+        seen_types = []
+
+        def obj_cast(caller, handle, ptr, size):
+            mem = caller.get("memory")
+            seen_types.append((handle, bytes(mem.read(caller, ptr, ptr + size))))
+            return 99 if handle == 7 else 0
+
+        fn = wasmtime.Func(store, module.imports[0].type, obj_cast, access_caller=True)
+        run = wasmtime.Instance(store, module, [fn]).exports(store)["run"]
+        self.assertEqual(run(store, 7), 99)
+        self.assertEqual(run(store, 3), 0)
+        self.assertEqual(seen_types, [(7, b"Actor"), (3, b"Actor")])
+
+        # Array CMP_EQ emits host_array_eq and Array NOT emits host_array_length > 0.
+        arr_pex = script(
+            bytes([15]) + local(7) + local(4) + local(10),
+            bytes([22]) + local(7) + integer(2),
+            bytes([26]) + bytes([5, 1]),
+            bytes([10]) + local(7) + local(4),
+            bytes([26]) + local(7),
+            parameter=17,
+            extra_params=(17,),
+            result=8,
+        )
+        store, module = host_module(arr_pex)
+        run = bind(
+            store,
+            module,
+            {
+                "host_array_eq": lambda a, b: int(a == b),
+                "host_array_length": lambda h: 0 if h <= 1 else 3,
+            },
+        )
+        self.assertEqual(run(store, 5, 5), 1)
+        self.assertEqual(run(store, 1, 2), 1)  # not equal -> NOT(empty array) == 1
+        self.assertEqual(run(store, 2, 3), 0)  # not equal -> NOT(non-empty array) == 0
+
+        # Reading `self` (mem 0) in PEX calls host_read_member_obj(0).
+        self_pex = script(
+            bytes([13]) + local(5) + local(14),
+            bytes([26]) + local(5),
+            accumulator=21,
+            result=21,
+            parent=b"Quest",
+        )
+        store, module = host_module(self_pex)
+        run = bind(
+            store, module, {"host_read_member_obj": lambda idx: 55 if idx == 0 else 0}
+        )
+        self.assertEqual(run(store, 0), 55)
+
     def test_rejects_bad_strings_and_receivers(self):
         write = bytes([29]) + local(13)
         for instruction, name, parent in [
