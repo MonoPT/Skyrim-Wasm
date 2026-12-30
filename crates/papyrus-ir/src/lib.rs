@@ -29,8 +29,30 @@ pub enum SlotType {
     Bool,
 }
 
+/// Read-only calls on the active object. A form ID is obtained at execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelfMethod {
+    QuestStage,
+    StageDone,
+    QuestCompleted,
+    GlobalValue,
+    PositionZ,
+}
+
+impl SelfMethod {
+    pub fn result(self) -> SlotType {
+        match self {
+            Self::QuestStage => SlotType::Int,
+            Self::StageDone | Self::QuestCompleted => SlotType::Bool,
+            Self::GlobalValue | Self::PositionZ => SlotType::Float,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operand {
+    Method(SelfMethod),
+    PropertyHash(u32),
     Local(u32),
     Int(i32),
     FloatBits(u32),
@@ -112,6 +134,7 @@ impl Program {
 
     pub fn kind(&self, value: &Operand) -> Option<SlotType> {
         match value {
+            Operand::Method(_) | Operand::PropertyHash(_) => None,
             Operand::Local(index) => self.slots.get(*index as usize).copied(),
             Operand::FloatBits(_) => Some(SlotType::Float),
             Operand::Int(_) => Some(SlotType::Int),
@@ -148,6 +171,14 @@ impl Program {
             }
             (20, [Int(index)]) => target(*index),
             (21 | 22, [condition, Int(index)]) => self.kind(condition).is_some() && target(*index),
+            (23, [Operand::Method(method), dest @ Local(_), args @ ..]) => {
+                self.kind(dest) == Some(method.result())
+                    && match method {
+                        SelfMethod::StageDone => matches!(args, [stage] if integer(stage)),
+                        _ => args.is_empty(),
+                    }
+            }
+            (28, [Operand::PropertyHash(_), dest @ Local(_)]) => self.kind(dest).is_some(),
             (26, [value]) => self.kind(value) == Some(self.result),
             _ => false,
         }

@@ -10,6 +10,13 @@ CONFIG = "Skyrim-Wasm: loaded Skyrim-Wasm.ini (enabled=1, allow=1, deny=0)."
 
 def verify(plugin, papyrus):
     lines = plugin.splitlines()
+    failures = (
+        "unsupported RustPortProbe body",
+        "failed for RustPortProbe.Run",
+        "skipped RustPortProbe.Run",
+    )
+    if any(marker in plugin for marker in failures):
+        raise ValueError("Probe fell back, was skipped or failed")
     if lines.count(CONFIG) != 1 or lines.count(SELECTION) != 1:
         raise ValueError("Expected one probe configuration and one Rust selection")
 

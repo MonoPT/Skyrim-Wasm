@@ -6,6 +6,10 @@ The inspector recognizes all 36 Skyrim opcode layouts. The C++ translator (`src/
 
 The experimental [Rust compiler](../../crates/papyrus-wasm/src/program.rs) accepts Int, Float and Bool parameters, locals and return values. Within this scalar subset it supports opcodes 0–22 and RETURN (26). These include signed integer and float arithmetic, NOT, same-type ASSIGN, scalar CAST, comparisons and jumps. Equality uses an absolute Float difference of at most 0.0001. Ordering uses the signed difference with the same tolerance. Float division skips the destination write when the absolute divisor is below 0.0001 or NaN. Bool supports equality only. Only local destinations and literal or local sources are accepted. Programs end in an explicit RETURN. Jump targets must be instruction indices inside the function. At most 256 instructions and 256 slots including all parameters are accepted. This bounds compilation work. Loops still need an execution budget from the host.
 
+The Rust backend also supports two read-only host operations. CALLMETHOD (23) is limited to `self` on known classes. PEX uses the declared parent and the packed adapter uses the resolved function object name. Supported reads are Quest.GetStage/GetCurrentStageID, Quest.IsStageDone/GetStageDone, Quest.IsCompleted, GlobalVariable.GetValue and ObjectReference or Actor.GetPositionZ. PROPGET (28) accepts scalar properties on `self` using the active instance and the host's lowercase FNV-1a hash. Both require a local destination. The module imports only the callbacks it needs from `env`. The loader must supply those callbacks.
+
+These paths have standalone evidence only. The Windows Rust probe remains restricted to RustPortProbe.Run. Arbitrary native calls, other receivers, property writes, strings, arrays and resumable functions remain outside the Rust subset.
+
 The [PEX tests](../../tests/test_rust_port.py) execute synthetic functions under Wasmtime with fuel. The packed adapter is tested separately. The table below describes the wider C++ coverage.
 
 | ID | Opcode | Fixed | Translation boundary |

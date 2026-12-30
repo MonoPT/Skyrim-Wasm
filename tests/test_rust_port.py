@@ -8,6 +8,8 @@ import unittest
 
 import wasmtime
 
+from tools.check_rust_probe import CASES
+
 
 def words(*values):
     return struct.pack(f">{len(values)}H", *values)
@@ -25,7 +27,15 @@ def local(index):
     return bytes([1]) + words(index)
 
 
-def script(*instructions, parameter=3, result=3, accumulator=3, extra_params=()):
+def script(
+    *instructions,
+    parameter=3,
+    result=3,
+    accumulator=3,
+    extra_params=(),
+    parent=None,
+    member=b"GetStage",
+):
     names = [
         b"Probe",
         b"",
@@ -39,11 +49,16 @@ def script(*instructions, parameter=3, result=3, accumulator=3, extra_params=())
         b"Float",
         b"scale",
         b"enabled",
+        parent or b"",
+        member,
+        b"self",
     ]
     header = bytes.fromhex("fa57c0de03020001") + bytes(14) + words(len(names))
     strings = b"".join(words(len(name)) + name for name in names)
-    # One object, unnamed state, one global function.
-    obj = words(1, 1, 0, 0, 1, 0, 0, 1, 1, 1, 2, result, 1, 0, 0) + bytes([1])
+    # One object and one function in the unnamed state.
+    obj = words(12, 1, 0, 0, 1, 0, 0, 1, 1, 1, 2, result, 1, 0, 0) + bytes(
+        [int(parent is None)]
+    )
     obj += words(1 + len(extra_params), 4, parameter)
     for index, kind in enumerate(extra_params, start=10):
         obj += words(index, kind)
@@ -76,6 +91,7 @@ def compile_pex(data):
                 "--",
                 str(path),
             ],
+            stderr=subprocess.PIPE,
             timeout=120,
         )
 
@@ -93,6 +109,17 @@ def execute(data, inputs):
 
 
 class RustPortTests(unittest.TestCase):
+    def test_deferred_probe_arithmetic_offline(self):
+        # Synthetic equivalent of RustPortProbe.Run. No game logs are produced.
+        data = script(
+            bytes([1]) + local(5) + local(4) + integer(7),
+            bytes([26]) + local(5),
+        )
+        self.assertEqual(
+            execute(data, [value for value, _ in CASES]),
+            [expected for _, expected in CASES],
+        )
+
     def test_sum_loop(self):
         n, acc, i, cond = map(local, range(4, 8))
         data = script(
@@ -230,3 +257,131 @@ class RustPortTests(unittest.TestCase):
         )
         inputs = [(1.25, -2, 1), (10.0, 3, 0), (0.25, 4, 1)]
         self.assertEqual(execute(data, inputs), [-2.5, 0.0, 1.0])
+
+
+def host_module(data):
+    engine = wasmtime.Engine()
+    return wasmtime.Store(engine), wasmtime.Module(engine, compile_pex(data))
+
+
+def bind(store, module, callbacks):
+    functions = [
+        wasmtime.Func(store, item.type, callbacks[item.name]) for item in module.imports
+    ]
+    return wasmtime.Instance(store, module, functions).exports(store)["run"]
+
+
+class HostReads(unittest.TestCase):
+    def test_stage_calls_resolve_self_each_time(self):
+        call = bytes([23]) + local(13) + local(14) + local(7) + integer(1) + local(4)
+        data = script(
+            call,
+            call,
+            bytes([26]) + local(7),
+            result=8,
+            parent=b"Quest",
+            member=b"IsStageDone",
+        )
+        store, module = host_module(data)
+        self.assertEqual(
+            [(i.module, i.name) for i in module.imports],
+            [("env", "host_self_form_id"), ("env", "host_is_quest_stage_done")],
+        )
+        events = []
+
+        def stage(form, index):
+            events.append((form, index))
+            return int(index == 20)
+
+        run = bind(
+            store,
+            module,
+            {"host_self_form_id": lambda: 42, "host_is_quest_stage_done": stage},
+        )
+        self.assertEqual(run(store, 20), 1)
+        self.assertEqual(events, [(42, 20), (42, 20)])
+        with self.assertRaises(wasmtime.WasmtimeError):
+            wasmtime.Instance(store, module, [])
+
+    def test_read_only_methods(self):
+        for parent, member, callback, kind, value in [
+            (b"Quest", b"GetCurrentStageID", "host_get_quest_stage", 3, 10),
+            (b"Quest", b"IsCompleted", "host_is_quest_completed", 8, 1),
+            (b"GlobalVariable", b"GetValue", "host_read_global_f32", 9, 3.25),
+            (b"Actor", b"GetPositionZ", "host_get_ref_pos_z", 9, -18.5),
+        ]:
+            with self.subTest(member=member):
+                call = bytes([23]) + local(13) + local(14) + local(5) + integer(0)
+                data = script(
+                    call,
+                    bytes([26]) + local(5),
+                    parent=parent,
+                    member=member,
+                    result=kind,
+                    accumulator=kind,
+                )
+                store, module = host_module(data)
+                run = bind(
+                    store,
+                    module,
+                    {
+                        "host_self_form_id": lambda: 99,
+                        callback: lambda form: value if form == 99 else 0,
+                    },
+                )
+                self.assertEqual(run(store, 1), value)
+
+    def test_properties_use_active_instance_and_lowercase_hash(self):
+        expected = 2166136261
+        for byte in b"myintprop":
+            expected = ((expected ^ byte) * 16777619) & 0xFFFFFFFF
+
+        for kind, callback, value in [
+            (3, "host_prop_get_i32", 5),
+            (8, "host_prop_get_i32", 1),
+            (9, "host_prop_get_f32", 2.5),
+        ]:
+            with self.subTest(kind=kind):
+                get = bytes([28]) + local(13) + local(14) + local(5)
+                data = script(
+                    get,
+                    bytes([26]) + local(5),
+                    parent=b"Quest",
+                    member=b"MyIntProp",
+                    result=kind,
+                    accumulator=kind,
+                )
+                store, module = host_module(data)
+                reads = []
+
+                def read(form, prop):
+                    reads.append((form, prop & 0xFFFFFFFF))
+                    return value
+
+                run = bind(store, module, {callback: read})
+                self.assertEqual(run(store, 1), value)
+                self.assertEqual(reads, [(0, expected)])
+
+    def test_rejects_unbound_or_unsupported_calls(self):
+        for parent, method, receiver, count in [
+            (None, b"GetStage", 14, 0),
+            (b"Actor", b"GetStage", 14, 0),
+            (b"Quest", b"Start", 14, 0),
+            (b"Quest", b"GetStage", 4, 0),
+            (b"Quest", b"GetStage", 14, 1),
+        ]:
+            call = (
+                bytes([23])
+                + local(13)
+                + local(receiver)
+                + local(5)
+                + integer(count)
+                + integer(0) * count
+            )
+            data = script(call, bytes([26]) + local(5), parent=parent, member=method)
+            with (
+                self.subTest(method=method),
+                self.assertRaises(subprocess.CalledProcessError) as error,
+            ):
+                compile_pex(data)
+            self.assertIn(b"Unsupported", error.exception.stderr)

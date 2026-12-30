@@ -1,8 +1,12 @@
+use crate::imports::{Host, Imports};
 use papyrus_ir::{Operand, Program, SlotType, Step};
 use wasm_encoder::{BlockType, Function, Instruction as Op, ValType};
 
 fn load(f: &mut Function, value: Operand) {
     let op = match value {
+        Operand::Method(_) | Operand::PropertyHash(_) => {
+            unreachable!("host metadata is not a scalar")
+        }
         Operand::Local(index) => Op::LocalGet(index),
         Operand::FloatBits(bits) => Op::F32Const(f32::from_bits(bits).into()),
         Operand::Int(value) => Op::I32Const(value),
@@ -130,12 +134,33 @@ fn store_binary(f: &mut Function, opcode: u8, dst: u32, lhs: Operand, rhs: Opera
     f.instruction(&Op::LocalSet(dst));
 }
 
-fn emit(f: &mut Function, program: &Program, step: &Step, depth: u32) {
+fn emit(f: &mut Function, imports: &mut Imports, program: &Program, step: &Step, depth: u32) {
     let pc = program.slot_count();
     let kind = |value| program.kind(value).expect("validated slot");
     use Operand::{Int, Local};
     match (step.opcode, step.args.as_slice()) {
         (0, []) => {}
+        (23, [Operand::Method(method), Local(dst), args @ ..]) => {
+            f.instruction(&Op::Call(imports.require(Host::SelfForm)));
+            for arg in args {
+                load(f, *arg);
+            }
+
+            f.instruction(&Op::Call(imports.require(Host::Method(*method))));
+            f.instruction(&Op::LocalSet(*dst));
+        }
+        (28, [Operand::PropertyHash(hash), dest @ Local(dst)]) => {
+            let host = match kind(dest) {
+                SlotType::Float => Host::PropertyFloat,
+                SlotType::Int | SlotType::Bool => Host::PropertyInt,
+            };
+
+            // The property ABI uses form ID zero to select the active instance.
+            f.instruction(&Op::I32Const(0));
+            f.instruction(&Op::I32Const(*hash as i32));
+            f.instruction(&Op::Call(imports.require(host)));
+            f.instruction(&Op::LocalSet(*dst));
+        }
         (opcode, [Local(dst), lhs, rhs]) => {
             if kind(lhs) == SlotType::Float {
                 store_float(f, opcode, *dst, *lhs, *rhs);
@@ -200,6 +225,7 @@ fn emit(f: &mut Function, program: &Program, step: &Step, depth: u32) {
 /// A branch selects an instruction through the loop's table. Consecutive
 /// instructions fall through without dispatching. Straight-line bodies omit it.
 pub fn compile_program(program: &Program) -> Vec<u8> {
+    let mut imports = Imports::default();
     let steps = program.steps();
     let dispatch = steps.iter().any(|s| matches!(s.opcode, 20..=22));
     let pc = program.slot_count();
@@ -234,7 +260,7 @@ pub fn compile_program(program: &Program) -> Vec<u8> {
             f.instruction(&Op::End);
         }
 
-        emit(&mut f, program, step, count - ip as u32 - 1);
+        emit(&mut f, &mut imports, program, step, count - ip as u32 - 1);
     }
 
     if dispatch {
@@ -242,5 +268,5 @@ pub fn compile_program(program: &Program) -> Vec<u8> {
         f.instruction(&Op::Unreachable);
     }
 
-    super::finish(f, &params, wasm_type(program.result()))
+    super::finish(f, &params, wasm_type(program.result()), imports)
 }

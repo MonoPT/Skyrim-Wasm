@@ -3385,6 +3385,92 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedInternal(const PackedFun
 }
 
 #ifdef SKYRIM_RUST_COMPILER
+namespace {
+std::optional<RustOperandV2> RustScalarOperand(const Operand &arg, std::uint32_t slot_count) {
+    const auto kind = static_cast<std::uint32_t>(arg.kind);
+    switch (arg.kind) {
+    case ArgKind::kLocal:
+        if (arg.local_index >= slot_count) {
+            return std::nullopt;
+        }
+        return RustOperandV2{kind, static_cast<std::int32_t>(arg.local_index)};
+    case ArgKind::kInt:
+        return RustOperandV2{kind, arg.int_value};
+    case ArgKind::kFloat:
+        return RustOperandV2{kind, std::bit_cast<std::int32_t>(arg.float_bits)};
+    case ArgKind::kBool:
+        return RustOperandV2{kind, arg.bool_value ? 1 : 0};
+    default:
+        return std::nullopt;
+    }
+}
+
+std::optional<RustSelfMethod> ResolveRustMethod(std::string_view type, std::string_view name) {
+    if (EqualsIgnoreCase(type, "Quest")) {
+        if (EqualsIgnoreCase(name, "GetStage") || EqualsIgnoreCase(name, "GetCurrentStageID")) {
+            return RustSelfMethod::QuestStage;
+        }
+        if (EqualsIgnoreCase(name, "IsStageDone") || EqualsIgnoreCase(name, "GetStageDone")) {
+            return RustSelfMethod::StageDone;
+        }
+        if (EqualsIgnoreCase(name, "IsCompleted")) {
+            return RustSelfMethod::QuestCompleted;
+        }
+    }
+
+    if (EqualsIgnoreCase(type, "GlobalVariable") && EqualsIgnoreCase(name, "GetValue")) {
+        return RustSelfMethod::GlobalValue;
+    }
+
+    if ((EqualsIgnoreCase(type, "Actor") || EqualsIgnoreCase(type, "ObjectReference")) &&
+        EqualsIgnoreCase(name, "GetPositionZ")) {
+        return RustSelfMethod::PositionZ;
+    }
+
+    return std::nullopt;
+}
+
+bool EncodeRustRead(const PackedFunctionView &fn, const Instruction &ins, RustStepV2 &step) {
+    const auto &name = ins.operands[0];
+    const auto &receiver = ins.operands[1];
+    const auto &dst = ins.operands[2];
+    const bool self = (receiver.kind == ArgKind::kMember && receiver.local_index == 0) ||
+                      (receiver.kind == ArgKind::kString && receiver.string_value != nullptr &&
+                       EqualsIgnoreCase(receiver.string_value, "self"));
+    if (!self || name.kind != ArgKind::kString || name.string_value == nullptr ||
+        !*name.string_value || dst.kind != ArgKind::kLocal ||
+        dst.local_index >= fn.var_raw_types.size() || ins.call_args.size() > 1) {
+        return false;
+    }
+
+    // Only numeric operation IDs and hashes cross the ABI. Never pass VM strings.
+    if (ins.opcode == Opcode::kPropGet) {
+        step.args[0] = {kRustPropertyHash,
+                        std::bit_cast<std::int32_t>(Fnv1aLower32(name.string_value))};
+    } else {
+        const auto method = ResolveRustMethod(fn.object_name, name.string_value);
+        if (!method) {
+            return false;
+        }
+        step.args[0] = {kRustMethod, static_cast<std::int32_t>(*method)};
+    }
+
+    step.args[1] = {static_cast<std::uint32_t>(ArgKind::kLocal),
+                    static_cast<std::int32_t>(dst.local_index)};
+    step.count = 2;
+    if (!ins.call_args.empty()) {
+        const auto arg = RustScalarOperand(ins.call_args.front(),
+                                           static_cast<std::uint32_t>(fn.var_raw_types.size()));
+        if (!arg) {
+            return false;
+        }
+        step.args[step.count++] = *arg;
+    }
+
+    return true;
+}
+} // namespace
+
 std::optional<std::vector<std::uint8_t>> TranslateRustScalar(const PackedFunctionView &fn) {
     if (fn.param_count > fn.var_raw_types.size() || fn.var_raw_types.size() > 256 ||
         !IsSupportedScalarType(fn.return_raw_type)) {
@@ -3416,29 +3502,19 @@ std::optional<std::vector<std::uint8_t>> TranslateRustScalar(const PackedFunctio
             return std::nullopt;
         }
 
-        for (std::uint32_t j = 0; j < ins.operand_count; ++j) {
-            const auto &arg = ins.operands[j];
-            auto &out = step.args[step.count++];
-            out.kind = static_cast<std::uint32_t>(arg.kind);
-            switch (arg.kind) {
-            case ArgKind::kLocal:
-                if (arg.local_index >= input.slot_count) {
-                    return std::nullopt;
-                }
-                out.value = static_cast<std::int32_t>(arg.local_index);
-                break;
-            case ArgKind::kInt:
-                out.value = arg.int_value;
-                break;
-            case ArgKind::kFloat:
-                out.value = std::bit_cast<std::int32_t>(arg.float_bits);
-                break;
-            case ArgKind::kBool:
-                out.value = arg.bool_value ? 1 : 0;
-                break;
-            default:
+        if (ins.opcode == Opcode::kCallMethod || ins.opcode == Opcode::kPropGet) {
+            if (!EncodeRustRead(fn, ins, step)) {
                 return std::nullopt;
             }
+            continue;
+        }
+
+        for (std::uint32_t j = 0; j < ins.operand_count; ++j) {
+            const auto arg = RustScalarOperand(ins.operands[j], input.slot_count);
+            if (!arg) {
+                return std::nullopt;
+            }
+            step.args[step.count++] = *arg;
         }
 
         if (ins.opcode == Opcode::kJmp || ins.opcode == Opcode::kJmpT ||

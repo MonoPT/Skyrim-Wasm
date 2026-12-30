@@ -1232,8 +1232,9 @@ bool TestSelfCallMethodRoutes() {
         bw.write_opcode(26);
         bw.write_local(2, 1);
         const std::array<std::uint64_t, 2> types{kTypeInt, kTypeBool};
-        const auto wasm = TranslatePackedFunction(
-            {bw.position(), 10, 2, 2, bw.data(), 1, types, kTypeBool, "Quest"}, &reason);
+        const PackedFunctionView view{bw.position(), 10,        2,      2, bw.data(), 1,
+                                      types,         kTypeBool, "Quest"};
+        const auto wasm = TranslatePackedFunction(view, &reason);
         if (!Check(wasm.has_value(), "Quest.GetStageDone should translate")) {
             return false;
         }
@@ -1242,6 +1243,21 @@ bool TestSelfCallMethodRoutes() {
         const PreparedGuest::ScalarValue s10{PreparedGuest::ScalarKind::Int, 10};
         const auto r20 = guest.invokeScalarTimed({&s20, 1}, PreparedGuest::ScalarKind::Bool, &cb);
         const auto r10 = guest.invokeScalarTimed({&s10, 1}, PreparedGuest::ScalarKind::Bool, &cb);
+#ifdef SKYRIM_RUST_COMPILER
+        const auto rust = skyrim_wasm::runtime::TranslateRustScalar(view);
+        if (!Check(rust.has_value(), "Rust Quest.IsStageDone should translate")) {
+            return false;
+        }
+        const PreparedGuest compiled(*rust);
+        for (const auto &stage : {s10, s20}) {
+            const auto result =
+                compiled.invokeScalarTimed({&stage, 1}, PreparedGuest::ScalarKind::Bool, &cb);
+            if (!Check(result.value.raw_bits == (stage.raw_bits == 20 ? 1U : 0U),
+                       "Rust stage mismatch")) {
+                return false;
+            }
+        }
+#endif
         if (!Check(r20.value.raw_bits == 1 && r10.value.raw_bits == 0,
                    "Quest.GetStageDone result mismatch")) {
             return false;
@@ -1379,6 +1395,33 @@ bool TestScalarMembersAndPropGet() {
         *out = (form_id == 0x1111U);
         return form_id == 0x1111U;
     };
+
+#ifdef SKYRIM_RUST_COMPILER
+    {
+        BitWriter prop;
+        prop.write_opcode(28);
+        prop.write_string(kPropStr);
+        prop.write_member(2, 0);
+        prop.write_local(1, 0);
+        prop.write_opcode(26);
+        prop.write_local(1, 0);
+        const std::array<std::uint64_t, 1> types{kTypeInt};
+        const PackedFunctionView view{prop.position(), 8, 1, 2, prop.data(), 0, types};
+        const auto rust = skyrim_wasm::runtime::TranslateRustScalar(view);
+        const auto reference = TranslatePackedFunction(view);
+        if (!Check(rust && reference, "Rust scalar property read should translate")) {
+            return false;
+        }
+
+        for (const auto *bytes : {&*rust, &*reference}) {
+            const PreparedGuest guest(*bytes);
+            const auto result = guest.invokeScalarTimed({}, PreparedGuest::ScalarKind::Int, &cb);
+            if (!Check(result.value.raw_bits == 5, "Self property result mismatch")) {
+                return false;
+            }
+        }
+    }
+#endif
 
     // ASSIGN mem(2), param(0); PROPGET "MyIntProp", mem(0), loc(1); CALLMETHOD "Start", mem(4),
     // loc(2); IADD loc(1), mem(2), loc(1); RETURN loc(1)

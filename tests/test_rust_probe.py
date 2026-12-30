@@ -29,6 +29,9 @@ class ProbeLogTests(unittest.TestCase):
             PLUGIN.replace("35|42", "35|41"),
             PLUGIN.split("SWASM_RUST")[0],
             PLUGIN + PLUGIN,
+            PLUGIN + "Skyrim-Wasm: unsupported RustPortProbe body, keeping C++ module.",
+            PLUGIN
+            + "Skyrim-Wasm: G08 execution failed for RustPortProbe.Run (aborting)",
         ]:
             with self.subTest(log=log), self.assertRaises(ValueError):
                 verify(log, CALLER)

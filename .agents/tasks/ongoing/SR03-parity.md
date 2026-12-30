@@ -36,3 +36,7 @@ Typed PEX and Wasm signatures now support multiple parameters and scalar results
 V3 bridge passes parameter count, result type and raw float bits. Packed mixed signatures matched C++ on the float arithmetic and Bool comparison fixtures. Checked invalid types, argument counts, versions and null buffers. Linux just check passed (8 Rust, 5 Xmake and 26 Python tests). Synthetic coverage reaches 24 opcode shapes within the scalar subset. Windows, Skyrim traces, host calls and resumable execution remain open. Next add host call lowering.
 
 2026-12-30. User requests continuing Batch 2 with in-game testing deferred. Prepare an isolated caller, Rust execution evidence, verifier and reproducible Windows build. No deployment, launch or live capture. Next extend read-only host calls.
+
+Standalone host slice. Added CALLMETHOD for selected self getters and PROPGET for scalar self properties. Both native targets and 13 disk compiler tests passed. Confirmed missing imports, wrong receivers, mutating calls and incorrect argument counts are rejected. Live testing is deferred.
+
+Linux just check passed with 8 Rust, 5 Xmake and 34 Python tests. The synthetic arithmetic probe returned 42, 0 and 7. Checker rejects explicit fallback even with otherwise correct results. Rust coverage reaches 26 opcode shapes within the documented subset. Windows build and in-game validation are deferred. Next work is property writes and the string ABI.

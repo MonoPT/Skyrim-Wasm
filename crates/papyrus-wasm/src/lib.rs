@@ -1,3 +1,5 @@
+mod imports;
+use imports::Imports;
 use papyrus_ir::IntBody;
 use wasm_encoder::{
     CodeSection, ExportKind, ExportSection, Function, FunctionSection, Instruction, Module,
@@ -16,18 +18,24 @@ pub fn compile(body: IntBody) -> Vec<u8> {
     function.instruction(&Instruction::LocalGet(0));
     function.instruction(&Instruction::I32Const(constant));
     function.instruction(&operation);
-    finish(function, &[ValType::I32], ValType::I32)
+    finish(function, &[ValType::I32], ValType::I32, Imports::default())
 }
 
-fn finish(mut function: Function, params: &[ValType], result: ValType) -> Vec<u8> {
+fn finish(
+    mut function: Function,
+    params: &[ValType],
+    result: ValType,
+    imports: Imports,
+) -> Vec<u8> {
     let mut types = TypeSection::new();
     types.ty().function(params.iter().copied(), [result]);
 
+    let imports = imports.encode(&mut types);
     let mut functions = FunctionSection::new();
     functions.function(0);
 
     let mut exports = ExportSection::new();
-    exports.export("run", ExportKind::Func, 0);
+    exports.export("run", ExportKind::Func, imports.len());
 
     function.instruction(&Instruction::End);
     let mut code = CodeSection::new();
@@ -35,6 +43,10 @@ fn finish(mut function: Function, params: &[ValType], result: ValType) -> Vec<u8
 
     let mut module = Module::new();
     module.section(&types);
+    if !imports.is_empty() {
+        module.section(&imports);
+    }
+
     module.section(&functions);
     module.section(&exports);
     module.section(&code);

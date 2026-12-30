@@ -50,6 +50,17 @@ static_assert(sizeof(RustOutputV2) == 32768);
 extern "C" std::int32_t skyrim_compile_program_v2(std::uint32_t version, const RustProgramV2 *input,
                                                   RustOutputV2 *output);
 
+// V3 host metadata tags are separate from packed scalar operand kinds.
+inline constexpr std::uint32_t kRustMethod = 16;
+inline constexpr std::uint32_t kRustPropertyHash = 17;
+enum class RustSelfMethod : std::int32_t {
+    QuestStage = 1,
+    StageDone = 2,
+    QuestCompleted = 3,
+    GlobalValue = 4,
+    PositionZ = 5,
+};
+
 // V3 reuses the bounded V2 buffers. Parameters occupy the first slots.
 // Float operands carry raw IEEE 754 bits. Status and ownership rules are unchanged.
 extern "C" std::int32_t skyrim_compile_program_v3(std::uint32_t version, const RustProgramV2 *input,

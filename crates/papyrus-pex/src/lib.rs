@@ -6,7 +6,7 @@
 //! keep the scalar script envelope and use local errors instead of color-eyre.
 use std::collections::BTreeSet;
 
-use papyrus_ir::IntBody;
+use papyrus_ir::{IntBody, Operand, SelfMethod};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -74,6 +74,42 @@ fn slot_type(name: &[u8]) -> Result<papyrus_ir::SlotType> {
     }
 }
 
+fn self_method(parent: &[u8], method: &[u8]) -> Result<SelfMethod> {
+    match (
+        parent.to_ascii_lowercase().as_slice(),
+        method.to_ascii_lowercase().as_slice(),
+    ) {
+        (b"quest", b"getstage" | b"getcurrentstageid") => Ok(SelfMethod::QuestStage),
+        (b"quest", b"isstagedone" | b"getstagedone") => Ok(SelfMethod::StageDone),
+        (b"quest", b"iscompleted") => Ok(SelfMethod::QuestCompleted),
+        (b"globalvariable", b"getvalue") => Ok(SelfMethod::GlobalValue),
+        (b"actor" | b"objectreference", b"getpositionz") => Ok(SelfMethod::PositionZ),
+        _ => Err(Error::Unsupported),
+    }
+}
+
+fn property_hash(name: &[u8]) -> u32 {
+    // Match the native host's case-insensitive FNV-1a property lookup.
+    name.iter().fold(2166136261, |hash, byte| {
+        (hash ^ u32::from(byte.to_ascii_lowercase())).wrapping_mul(16777619)
+    })
+}
+
+fn scalar(value: &Value<'_>, names: &std::collections::HashMap<Vec<u8>, u32>) -> Result<Operand> {
+    match value {
+        Value::Identifier(name) => {
+            let slot = names
+                .get(&name.to_ascii_lowercase())
+                .ok_or(Error::Invalid)?;
+            Ok(Operand::Local(*slot))
+        }
+        Value::Float(value) => Ok(Operand::FloatBits(value.to_bits())),
+        Value::Integer(value) => Ok(Operand::Int(*value)),
+        Value::Bool(value) => Ok(Operand::Bool(*value)),
+        _ => Err(Error::Unsupported),
+    }
+}
+
 /// Read one scalar function and resolve local names before emission.
 pub fn parse_program(bytes: &[u8]) -> Result<papyrus_ir::Program> {
     use papyrus_ir::{MAX_INSTRUCTIONS, MAX_SLOTS, Operand, Program, Step};
@@ -105,25 +141,45 @@ pub fn parse_program(bytes: &[u8]) -> Result<papyrus_ir::Program> {
     for (ip, instruction) in function.instructions.iter().enumerate() {
         let opcode = instruction.opcode;
         let mut args = Vec::new();
-        for (index, value) in instruction.args.iter().enumerate() {
-            if matches!(opcode, 20..=22) && index + 1 == instruction.args.len() {
-                let target = jump_target(ip, value)?;
-                args.push(Operand::Int(target as i32));
-                continue;
+        let operands = if matches!(opcode, 23 | 28) {
+            let [
+                Value::Identifier(name),
+                Value::Identifier(receiver),
+                destination,
+            ] = instruction.args.as_slice()
+            else {
+                return Err(Error::Unsupported);
+            };
+
+            // Global functions have no active receiver.
+            if function.flags & 1 != 0
+                || !receiver.eq_ignore_ascii_case(b"self")
+                || name.is_empty()
+                || name.contains(&0)
+                || instruction.varargs.len() > 1
+            {
+                return Err(Error::Unsupported);
             }
 
-            args.push(match value {
-                Value::Identifier(name) => {
-                    let slot = names
-                        .get(&name.to_ascii_lowercase())
-                        .ok_or(Error::Invalid)?;
-                    Operand::Local(*slot)
-                }
-                Value::Float(value) => Operand::FloatBits(value.to_bits()),
-                Value::Integer(value) => Operand::Int(*value),
-                Value::Bool(value) => Operand::Bool(*value),
-                _ => return Err(Error::Unsupported),
-            });
+            let operation = if opcode == 23 {
+                Operand::Method(self_method(function.parent, name)?)
+            } else {
+                Operand::PropertyHash(property_hash(name))
+            };
+            args.push(operation);
+            args.push(scalar(destination, &names)?);
+            &instruction.varargs
+        } else {
+            &instruction.args
+        };
+
+        for (index, value) in operands.iter().enumerate() {
+            if matches!(opcode, 20..=22) && index + 1 == operands.len() {
+                let target = jump_target(ip, value)?;
+                args.push(Operand::Int(target as i32));
+            } else {
+                args.push(scalar(value, &names)?);
+            }
         }
 
         steps.push(Step { opcode, args });
@@ -162,6 +218,7 @@ struct Instruction<'a> {
 
 #[derive(Debug, Clone, PartialEq)]
 struct Function<'a> {
+    parent: &'a [u8],
     name: &'a [u8],
     return_type: &'a [u8],
     flags: u8,
@@ -305,7 +362,11 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn parse_function<'a>(reader: &mut Reader<'a>, name: &'a [u8]) -> Result<Function<'a>> {
+fn parse_function<'a>(
+    reader: &mut Reader<'a>,
+    name: &'a [u8],
+    parent: &'a [u8],
+) -> Result<Function<'a>> {
     let return_type = reader.name()?;
     reader.name()?;
     reader.take(4)?;
@@ -347,6 +408,7 @@ fn parse_function<'a>(reader: &mut Reader<'a>, name: &'a [u8]) -> Result<Functio
         });
     }
     Ok(Function {
+        parent,
         name,
         return_type,
         flags,
@@ -399,7 +461,7 @@ fn read_function(bytes: &[u8]) -> Result<Function<'_>> {
 
     // Follow Mudcrab's structural reads rather than trusting serialized size.
     reader.take(4)?;
-    reader.name()?; // parent
+    let parent = reader.name()?;
     reader.name()?; // documentation
     reader.take(4)?;
 
@@ -418,7 +480,7 @@ fn read_function(bytes: &[u8]) -> Result<Function<'_>> {
         return Err(Error::Invalid);
     }
 
-    let function = parse_function(&mut reader, name)?;
+    let function = parse_function(&mut reader, name, parent)?;
     if !reader.bytes.is_empty() {
         return Err(Error::Invalid);
     }

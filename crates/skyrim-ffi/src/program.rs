@@ -1,4 +1,4 @@
-use papyrus_ir::{MAX_INSTRUCTIONS, MAX_SLOTS, Operand, Program, SlotType, Step};
+use papyrus_ir::{MAX_INSTRUCTIONS, MAX_SLOTS, Operand, Program, SelfMethod, SlotType, Step};
 
 #[repr(C)]
 struct RawOperand {
@@ -58,6 +58,16 @@ fn decode(input: &RawProgram, signature: Option<(u32, u8)>) -> Option<Program> {
                 (4, bits) if signature.is_some() => Operand::FloatBits(bits as u32),
                 (5, value @ 0..=1) => Operand::Bool(value != 0),
                 (6, index) => Operand::Local(u32::try_from(index).ok()?),
+                // Numeric host metadata from rust_bridge.h. V2 has no host calls.
+                (16, method) if signature.is_some() => Operand::Method(match method {
+                    1 => SelfMethod::QuestStage,
+                    2 => SelfMethod::StageDone,
+                    3 => SelfMethod::QuestCompleted,
+                    4 => SelfMethod::GlobalValue,
+                    5 => SelfMethod::PositionZ,
+                    _ => return None,
+                }),
+                (17, hash) if signature.is_some() => Operand::PropertyHash(hash as u32),
                 _ => return None,
             });
         }
