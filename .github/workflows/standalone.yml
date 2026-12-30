@@ -15,7 +15,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, windows-2022]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 35
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -36,6 +36,10 @@ jobs:
         with:
           xmake-version: '3.0.1'
 
+      - name: Select a Rust toolchain compatible with Wasmtime
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt
+          rustup override set stable
       - run: just doctor
       - run: just setup
       - run: just check

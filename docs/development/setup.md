@@ -5,7 +5,7 @@ Use this path to change and test developer tools without Skyrim. It does not bui
 ## Prerequisites
 
 - Windows x64 with the Visual Studio C++ x64 tools, or x86-64 Linux with GCC/G++ and standard build tools. On Windows, the build recipe selects Windows x64 and MSVC explicitly, including when launched from Git Bash. A Visual Studio developer shell is not required.
-- Git, just (tested 1.59.0), Xmake 3.0+ (tested 3.0.1), [uv](https://docs.astral.sh/uv/getting-started/installation/) and Rust 1.85+ with Cargo and rustfmt. Python and pip do not need to be on PATH.
+- Git, just (tested 1.59.0), Xmake 3.0+ (tested 3.0.1), [uv](https://docs.astral.sh/uv/getting-started/installation/) and Rust 1.95+ with Cargo and rustfmt. Python and pip do not need to be on PATH.
 - PowerShell 7 or the repository launcher. Windows bootstrap uses Windows PowerShell 5.1 and requires local scripts to be allowed. Linux bootstrap uses sh, curl, tar, gzip, GNU coreutils and [PowerShell runtime dependencies](https://learn.microsoft.com/powershell/scripting/install/install-powershell-on-linux). The launchers verify the pinned archive before installation.
 
 Run at the repository root.
@@ -149,7 +149,7 @@ the exports and calls the loader and PostLoad callback with a mock SKSE interfac
 
 ## Shared Rust compiler on rust-port
 
-Use Rust 2024 (Cargo and rustfmt, Rust 1.85 or newer). Run `cargo test --workspace --locked` from the root. The guest example retains its separate workspace. After normal setup, run `xmake build rust-bridge-tests` and `xmake test "rust-bridge-tests/*"` to compare a synthetic packed function with the existing C++ translator under Wasmtime.
+Use Rust 2024 (Cargo and rustfmt, Rust 1.95 or newer). Run `cargo test --workspace --locked` from the root. The guest example retains its separate workspace. After normal setup, run `xmake build rust-bridge-tests` and `xmake test "rust-bridge-tests/*"` to compare a synthetic packed function with the existing C++ translator under Wasmtime.
 
 See the [deferred Rust probe](rust-probe.md) for a dedicated Windows build, Papyrus caller and log checks. Normal builds keep the C++ backend. The existing `--rust_probe=y` switch remains available for manual development builds.
 

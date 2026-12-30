@@ -6,7 +6,7 @@ Read the [alignment audit](docs/development/alignment-audit.md) before testing i
 
 ## Quick start
 
-Install Git, [just](https://just.systems/), [Xmake](https://xmake.io/) 3.0+, [uv](https://docs.astral.sh/uv/), a C++20 compiler and Rust 1.85+ with Cargo and rustfmt. On Windows, install the Visual Studio C++ x64 tools; Xmake locates them at build time. Setup uses uv to create a Python 3.12 virtual environment. The launcher uses PowerShell 7 or downloads a verified local copy.
+Install Git, [just](https://just.systems/), [Xmake](https://xmake.io/) 3.0+, [uv](https://docs.astral.sh/uv/), a C++20 compiler and Rust 1.95+ with Cargo and rustfmt. On Windows, install the Visual Studio C++ x64 tools; Xmake locates them at build time. Setup uses uv to create a Python 3.12 virtual environment. The launcher uses PowerShell 7 or downloads a verified local copy.
 
 ```sh
 just doctor
