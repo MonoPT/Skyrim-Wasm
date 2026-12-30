@@ -1,4 +1,6 @@
-use papyrus_ir::{MAX_INSTRUCTIONS, MAX_SLOTS, Operand, Program, SelfMethod, SlotType, Step};
+use papyrus_ir::{
+    Literals, MAX_INSTRUCTIONS, MAX_SLOTS, Operand, Program, SelfMethod, SlotType, Step, TEXT_LIMIT,
+};
 
 #[repr(C)]
 struct RawOperand {
@@ -29,8 +31,16 @@ pub struct Output {
 const _: () = assert!(size_of::<RawStep>() == 32);
 const _: () = assert!(size_of::<RawProgram>() == 8456);
 
-fn slot_type(kind: u8) -> Option<SlotType> {
+#[repr(C)]
+pub struct RawText {
+    length: u32,
+    bytes: [u8; TEXT_LIMIT],
+}
+const _: () = assert!(size_of::<RawText>() == 16388);
+
+fn slot_type(kind: u8, strings: bool) -> Option<SlotType> {
     match kind {
+        2 if strings => Some(SlotType::String),
         3 => Some(SlotType::Int),
         4 => Some(SlotType::Float),
         5 => Some(SlotType::Bool),
@@ -38,14 +48,23 @@ fn slot_type(kind: u8) -> Option<SlotType> {
     }
 }
 
-fn decode(input: &RawProgram, signature: Option<(u32, u8)>) -> Option<Program> {
+fn decode(
+    input: &RawProgram,
+    signature: Option<(u32, u8)>,
+    text: Option<&RawText>,
+) -> Option<Program> {
+    let mut literals = Literals::default();
+    let bytes = match text {
+        Some(pool) => pool.bytes.get(..pool.length as usize)?,
+        None => &[],
+    };
     let mut slots = Vec::new();
     for &kind in input.types.get(..input.slot_count as usize)? {
         if signature.is_none() && kind == 4 {
             return None;
         }
 
-        slots.push(slot_type(kind)?);
+        slots.push(slot_type(kind, text.is_some())?);
     }
 
     let mut steps = Vec::new();
@@ -54,6 +73,15 @@ fn decode(input: &RawProgram, signature: Option<(u32, u8)>) -> Option<Program> {
         let mut args = Vec::new();
         for arg in raw.args.get(..raw.count as usize)? {
             args.push(match (arg.kind, arg.value) {
+                (2, offset) => {
+                    let start = usize::try_from(offset).ok()?;
+                    if start != 0 && *bytes.get(start - 1)? != 0 {
+                        return None;
+                    }
+                    let tail = bytes.get(start..)?;
+                    let length = tail.iter().position(|&byte| byte == 0)?;
+                    literals.append(&tail[..length])?
+                }
                 (3, value) => Operand::Int(value),
                 (4, bits) if signature.is_some() => Operand::FloatBits(bits as u32),
                 (5, value @ 0..=1) => Operand::Bool(value != 0),
@@ -76,7 +104,13 @@ fn decode(input: &RawProgram, signature: Option<(u32, u8)>) -> Option<Program> {
     }
 
     match signature {
-        Some((count, result)) => Program::typed(slots, count as usize, slot_type(result)?, steps),
+        Some((count, result)) => Program::with_literals(
+            slots,
+            count as usize,
+            slot_type(result, text.is_some())?,
+            steps,
+            literals,
+        ),
         None => Program::new(slots, steps),
     }
 }
@@ -95,7 +129,7 @@ pub unsafe extern "C" fn skyrim_compile_program_v2(
     }
 
     // SAFETY: the caller provides the buffers described above.
-    unsafe { compile_into(input, output, None) }
+    unsafe { compile_into(input, output, None, None) }
 }
 
 /// # Safety
@@ -114,13 +148,40 @@ pub unsafe extern "C" fn skyrim_compile_program_v3(
     }
 
     // SAFETY: the caller provides the buffers described above.
-    unsafe { compile_into(input, output, Some((parameter_count, result_type))) }
+    unsafe { compile_into(input, output, Some((parameter_count, result_type)), None) }
+}
+
+/// # Safety
+/// V3 buffer rules also apply to the additional read-only literal buffer.
+/// All offsets are relative to its byte array. No pointer survives the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn skyrim_compile_program_v4(
+    version: u32,
+    input: *const RawProgram,
+    output: *mut Output,
+    parameter_count: u32,
+    result_type: u8,
+    text: *const RawText,
+) -> i32 {
+    if version != 4 || text.is_null() {
+        return -2;
+    }
+    // SAFETY: the caller provides initialized, disjoint buffers for this call.
+    unsafe {
+        compile_into(
+            input,
+            output,
+            Some((parameter_count, result_type)),
+            Some(&*text),
+        )
+    }
 }
 
 unsafe fn compile_into(
     input: *const RawProgram,
     output: *mut Output,
     signature: Option<(u32, u8)>,
+    text: Option<&RawText>,
 ) -> i32 {
     if input.is_null() || output.is_null() {
         return -2;
@@ -129,7 +190,7 @@ unsafe fn compile_into(
     // SAFETY: the C++ owner supplies a fully initialized input for this call.
     let input = unsafe { &*input };
     let compiled = std::panic::catch_unwind(|| {
-        decode(input, signature).map(|program| papyrus_wasm::compile_program(&program))
+        decode(input, signature, text).map(|program| papyrus_wasm::compile_program(&program))
     });
 
     let module = match compiled {

@@ -3386,9 +3386,23 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedInternal(const PackedFun
 
 #ifdef SKYRIM_RUST_COMPILER
 namespace {
-std::optional<RustOperandV2> RustScalarOperand(const Operand &arg, std::uint32_t slot_count) {
+std::optional<RustOperandV2> RustScalarOperand(const Operand &arg, std::uint32_t slot_count,
+                                               RustTextV4 &text) {
     const auto kind = static_cast<std::uint32_t>(arg.kind);
     switch (arg.kind) {
+    case ArgKind::kString: {
+        if (!arg.string_value) {
+            return std::nullopt;
+        }
+        const std::string_view value(arg.string_value);
+        if (value.size() > 4096 || value.size() + 1 > sizeof(text.bytes) - text.length) {
+            return std::nullopt;
+        }
+        const auto offset = text.length;
+        std::memcpy(text.bytes + offset, arg.string_value, value.size() + 1);
+        text.length += static_cast<std::uint32_t>(value.size() + 1);
+        return RustOperandV2{kind, static_cast<std::int32_t>(offset)};
+    }
     case ArgKind::kLocal:
         if (arg.local_index >= slot_count) {
             return std::nullopt;
@@ -3430,7 +3444,8 @@ std::optional<RustSelfMethod> ResolveRustMethod(std::string_view type, std::stri
     return std::nullopt;
 }
 
-bool EncodeRustRead(const PackedFunctionView &fn, const Instruction &ins, RustStepV2 &step) {
+bool EncodeRustHost(const PackedFunctionView &fn, const Instruction &ins, RustStepV2 &step,
+                    RustTextV4 &text) {
     const auto &name = ins.operands[0];
     const auto &receiver = ins.operands[1];
     const auto &dst = ins.operands[2];
@@ -3438,12 +3453,29 @@ bool EncodeRustRead(const PackedFunctionView &fn, const Instruction &ins, RustSt
                       (receiver.kind == ArgKind::kString && receiver.string_value != nullptr &&
                        EqualsIgnoreCase(receiver.string_value, "self"));
     if (!self || name.kind != ArgKind::kString || name.string_value == nullptr ||
-        !*name.string_value || dst.kind != ArgKind::kLocal ||
-        dst.local_index >= fn.var_raw_types.size() || ins.call_args.size() > 1) {
+        !*name.string_value) {
         return false;
     }
 
-    // Only numeric operation IDs and hashes cross the ABI. Never pass VM strings.
+    const auto slots = static_cast<std::uint32_t>(fn.var_raw_types.size());
+    if (ins.opcode == Opcode::kPropSet) {
+        const auto property = RustScalarOperand(name, slots, text);
+        const auto value = RustScalarOperand(dst, slots, text);
+        if (!property || !value) {
+            return false;
+        }
+        step.args[0] = *property;
+        step.args[1] = *value;
+        step.count = 2;
+        return true;
+    }
+
+    if (dst.kind != ArgKind::kLocal || dst.local_index >= fn.var_raw_types.size() ||
+        ins.call_args.size() > 1) {
+        return false;
+    }
+
+    // Reads use numeric metadata only.
     if (ins.opcode == Opcode::kPropGet) {
         step.args[0] = {kRustPropertyHash,
                         std::bit_cast<std::int32_t>(Fnv1aLower32(name.string_value))};
@@ -3459,8 +3491,7 @@ bool EncodeRustRead(const PackedFunctionView &fn, const Instruction &ins, RustSt
                     static_cast<std::int32_t>(dst.local_index)};
     step.count = 2;
     if (!ins.call_args.empty()) {
-        const auto arg = RustScalarOperand(ins.call_args.front(),
-                                           static_cast<std::uint32_t>(fn.var_raw_types.size()));
+        const auto arg = RustScalarOperand(ins.call_args.front(), slots, text);
         if (!arg) {
             return false;
         }
@@ -3473,15 +3504,16 @@ bool EncodeRustRead(const PackedFunctionView &fn, const Instruction &ins, RustSt
 
 std::optional<std::vector<std::uint8_t>> TranslateRustScalar(const PackedFunctionView &fn) {
     if (fn.param_count > fn.var_raw_types.size() || fn.var_raw_types.size() > 256 ||
-        !IsSupportedScalarType(fn.return_raw_type)) {
+        (!IsSupportedScalarType(fn.return_raw_type) && fn.return_raw_type != kRawTypeString)) {
         return std::nullopt;
     }
 
+    auto text = std::make_unique<RustTextV4>();
     RustProgramV2 input{};
     input.slot_count = static_cast<std::uint32_t>(fn.var_raw_types.size());
     for (std::size_t i = 0; i < fn.var_raw_types.size(); ++i) {
         const auto type = fn.var_raw_types[i];
-        if (!IsSupportedScalarType(type)) {
+        if (!IsSupportedScalarType(type) && type != kRawTypeString) {
             return std::nullopt;
         }
 
@@ -3502,15 +3534,16 @@ std::optional<std::vector<std::uint8_t>> TranslateRustScalar(const PackedFunctio
             return std::nullopt;
         }
 
-        if (ins.opcode == Opcode::kCallMethod || ins.opcode == Opcode::kPropGet) {
-            if (!EncodeRustRead(fn, ins, step)) {
+        if (ins.opcode == Opcode::kCallMethod || ins.opcode == Opcode::kPropGet ||
+            ins.opcode == Opcode::kPropSet) {
+            if (!EncodeRustHost(fn, ins, step, *text)) {
                 return std::nullopt;
             }
             continue;
         }
 
         for (std::uint32_t j = 0; j < ins.operand_count; ++j) {
-            const auto arg = RustScalarOperand(ins.operands[j], input.slot_count);
+            const auto arg = RustScalarOperand(ins.operands[j], input.slot_count, *text);
             if (!arg) {
                 return std::nullopt;
             }
@@ -3526,8 +3559,9 @@ std::optional<std::vector<std::uint8_t>> TranslateRustScalar(const PackedFunctio
     }
 
     auto output = std::make_unique<RustOutputV2>();
-    const auto length = skyrim_compile_program_v3(3, &input, output.get(), fn.param_count,
-                                                  static_cast<std::uint8_t>(fn.return_raw_type));
+    const auto length =
+        skyrim_compile_program_v4(4, &input, output.get(), fn.param_count,
+                                  static_cast<std::uint8_t>(fn.return_raw_type), text.get());
     if (length == -1) {
         return std::nullopt;
     }

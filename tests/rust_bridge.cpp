@@ -99,7 +99,49 @@ static bool CheckTypedSignature() {
     return skyrim_compile_program_v3(3, &input, &output, 1, 4) > 0;
 }
 
+static bool CheckStringBounds() {
+    RustProgramV2 input{};
+    RustOutputV2 output{};
+    RustTextV4 text{};
+    output.bytes[0] = 123;
+    input.step_count = 1;
+    auto &step = input.steps[0];
+    step.opcode = 26;
+    step.count = 1;
+    step.args[0] = {2, 0};
+    const auto compile = [&]() {
+        return skyrim_compile_program_v4(4, &input, &output, 0, 2, &text);
+    };
+    if (skyrim_compile_program_v4(3, &input, &output, 0, 2, &text) != -2 ||
+        skyrim_compile_program_v4(4, &input, &output, 0, 2, nullptr) != -2 ||
+        skyrim_compile_program_v3(3, &input, &output, 0, 2) != -1 || compile() != -1) {
+        return false;
+    }
+    text.length = sizeof(text.bytes) + 1;
+    if (compile() != -1) {
+        return false;
+    }
+    text.length = 1;
+    text.bytes[0] = 'x';
+    if (compile() != -1) {
+        return false;
+    }
+    text.length = 2;
+    for (const auto offset : {-1, 1, 2}) {
+        step.args[0].value = offset;
+        if (compile() != -1) {
+            return false;
+        }
+    }
+    step.args[0].value = 0;
+    return output.bytes[0] == 123 && compile() > 0;
+}
+
 int main() {
+    if (!CheckStringBounds()) {
+        return 5;
+    }
+
     if (!CheckTypedSignature()) {
         return 4;
     }

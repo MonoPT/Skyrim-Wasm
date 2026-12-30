@@ -67,3 +67,17 @@ extern "C" std::int32_t skyrim_compile_program_v3(std::uint32_t version, const R
                                                   RustOutputV2 *output,
                                                   std::uint32_t parameter_count,
                                                   std::uint8_t result_type);
+
+// V4 adds a caller-owned buffer borrowed only during compilation. Kind 2
+// operands are byte offsets to NUL-terminated copies within the used prefix.
+struct RustTextV4 {
+    std::uint32_t length;
+    std::uint8_t bytes[16384];
+};
+
+static_assert(sizeof(RustTextV4) == 16388);
+
+extern "C" std::int32_t skyrim_compile_program_v4(std::uint32_t version, const RustProgramV2 *input,
+                                                  RustOutputV2 *output,
+                                                  std::uint32_t parameter_count,
+                                                  std::uint8_t result_type, const RustTextV4 *text);

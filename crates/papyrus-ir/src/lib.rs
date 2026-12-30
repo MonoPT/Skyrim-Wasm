@@ -244,3 +244,20 @@ impl Program {
         }
     }
 }
+
+#[test]
+fn literal_pool_bounds_and_handles() {
+    let mut literals = Literals::default();
+    assert!(literals.append(&[1; 4097]).is_none());
+    assert!(literals.append(b"a\0b").is_none());
+    for _ in 0..4 {
+        assert!(literals.append(&[1; 4095]).is_some());
+    }
+    assert!(literals.append(b"").is_none());
+
+    let forged = Step {
+        opcode: 26,
+        args: vec![Operand::Text((TEXT_BASE << 16) | 4094)],
+    };
+    assert!(Program::with_literals(vec![], 0, SlotType::String, vec![forged], literals).is_none());
+}

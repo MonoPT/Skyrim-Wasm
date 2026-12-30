@@ -8,7 +8,9 @@ The experimental [Rust compiler](../../crates/papyrus-wasm/src/program.rs) accep
 
 The Rust backend also supports two read-only host operations. CALLMETHOD (23) is limited to `self` on known classes. PEX uses the declared parent and the packed adapter uses the resolved function object name. Supported reads are Quest.GetStage/GetCurrentStageID, Quest.IsStageDone/GetStageDone, Quest.IsCompleted, GlobalVariable.GetValue and ObjectReference or Actor.GetPositionZ. PROPGET (28) accepts scalar properties on `self` using the active instance and the host's lowercase FNV-1a hash. Both require a local destination. The module imports only the callbacks it needs from `env`. The loader must supply those callbacks.
 
-These paths have standalone evidence only. The Windows Rust probe remains restricted to RustPortProbe.Run. Arbitrary native calls, other receivers, property writes, strings, arrays and resumable functions remain outside the Rust subset.
+String parameters, locals, literals and results support same-type assignment, equality, STRCAT (27) and self properties. Equality and concatenation use the host's string functions. String casts, ordering and truth tests are unsupported. PROPSET (29) accepts Int, Float, Bool and String values on `self`. It passes receiver -1 and the original name to `host_prop_set`. A host failure traps. Replaying a function after a write could duplicate side effects.
+
+These paths have standalone evidence only. The Windows Rust probe remains restricted to RustPortProbe.Run. Arbitrary native calls, other receivers, arrays and resumable functions remain outside the Rust subset.
 
 The [PEX tests](../../tests/test_rust_port.py) execute synthetic functions under Wasmtime with fuel. The packed adapter is tested separately. The table below describes the wider C++ coverage.
 

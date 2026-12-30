@@ -33,7 +33,7 @@ Keep SKSE, OpenPapyrus, Bevy and mlua out of the compiler. Each converted script
 Have Xmake invoke Cargo for the matching Windows x64 MSVC profile and link the Rust static library into the existing plugin DLL. This avoids shipping a second DLL and requires rebuilding the plugin when Rust changes. Verify CRT settings and exported symbols. Keep the existing Wasmtime C API during compiler migration so the first build needs only one runtime.
 
 1. C++ checks the C ABI version and submits a bounded, borrowed instruction array. Use fixed-width fields, explicit lengths and C layouts. Keep C++ containers and Rust references private.
-2. Rust validates the input, copies any data it retains and returns a status plus an opaque result handle. C++ reads module bytes or diagnostics, then releases the handle through Rust on every exit path. Use a scoped C++ owner.
+2. The [implemented bridge](../development/setup.md) borrows both input and output for one call. Rust validates the decoded function and writes Wasm to a caller-owned buffer. It returns the byte count or a negative status. V4 passes copied literals and property names in a bounded third buffer. No VM string pointer crosses the bridge.
 3. Contain panics and exceptions on their originating side. Distinguish unsupported input from malformed data and internal errors. Preserve existing selection and error behavior. Never replay a call after observable effects.
 4. Initially run comparisons offline. Enable the Rust path in the plugin for a controlled fixture before expanding eligibility. Keep the current translator as a comparison target until each replacement passes.
 

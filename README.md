@@ -44,4 +44,4 @@ See the [experimental loader build instructions](docs/development/setup.md#exper
 
 Skyrim-Wasm uses the [GNU General Public License, version 3](LICENSE).
 
-The experimental Rust workspace compiles Int, Float and Bool functions with locals, arithmetic, branches and selected read-only host calls to core Wasm. Run `cargo test --workspace --locked` without Skyrim. See [supported instructions](docs/compatibility/opcodes.md) and the [port plan](docs/proposals/shared-rust.md).
+The experimental Rust workspace compiles Int, Float, Bool and String functions with locals, arithmetic, branches, selected self getters and self property reads and writes to core Wasm. Run `cargo test --workspace --locked` without Skyrim. See [supported instructions](docs/compatibility/opcodes.md) and the [port plan](docs/proposals/shared-rust.md).

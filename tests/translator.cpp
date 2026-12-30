@@ -2018,6 +2018,49 @@ bool TestStringParamsAndReturn() {
     arg.kind = PreparedGuest::ScalarKind::String;
     arg.str_value = "Dovahkiin";
     const auto res = guest.invokeScalarTimed({&arg, 1}, PreparedGuest::ScalarKind::String);
+#ifdef SKYRIM_RUST_COMPILER
+    BitWriter setter;
+    setter.write_opcode(27);
+    setter.write_local(1, 1);
+    setter.write_string("hi:");
+    setter.write_local(1, 0);
+    setter.write_opcode(29);
+    setter.write_string("Label");
+    setter.write_member(2, 0);
+    setter.write_local(1, 1);
+    setter.write_opcode(26);
+    setter.write_local(1, 1);
+    const PackedFunctionView view{setter.position(), 8, 1, 2, setter.data(), 1, types, kTypeString};
+    const auto rust = skyrim_wasm::runtime::TranslateRustScalar(view);
+    const auto reference = TranslatePackedFunction(view);
+    if (!Check(rust && reference, "String property setter should translate")) {
+        return false;
+    }
+
+    for (const auto *bytes : {&*rust, &*reference}) {
+        std::vector<std::string> writes;
+        PreparedGuest::HostCallbacks callbacks{};
+        callbacks.user_data = &writes;
+        callbacks.prop_set = [](void *user, std::int32_t receiver, const char *name,
+                                std::size_t length, PreparedGuest::ScalarKind kind, std::uint32_t,
+                                const char *value, std::size_t size) -> bool {
+            if (receiver != -1 || std::string_view(name, length) != "Label" ||
+                kind != PreparedGuest::ScalarKind::String || !value) {
+                return false;
+            }
+            static_cast<std::vector<std::string> *>(user)->emplace_back(value, size);
+            return true;
+        };
+        const PreparedGuest compiled(*bytes);
+        const auto result =
+            compiled.invokeScalarTimed({&arg, 1}, PreparedGuest::ScalarKind::String, &callbacks);
+        if (!Check(result.value.str_value == res.value.str_value && writes.size() == 1 &&
+                       writes.front() == res.value.str_value,
+                   "String property setter mismatch")) {
+            return false;
+        }
+    }
+#endif
     return Check(res.value.str_value == "hi:Dovahkiin", "String param/return mismatch");
 }
 
