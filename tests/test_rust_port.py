@@ -25,7 +25,7 @@ def local(index):
     return bytes([1]) + words(index)
 
 
-def script(*instructions, parameter=3, result=3, accumulator=3):
+def script(*instructions, parameter=3, result=3, accumulator=3, extra_params=()):
     names = [
         b"Probe",
         b"",
@@ -37,12 +37,17 @@ def script(*instructions, parameter=3, result=3, accumulator=3):
         b"cond",
         b"Bool",
         b"Float",
+        b"scale",
+        b"enabled",
     ]
     header = bytes.fromhex("fa57c0de03020001") + bytes(14) + words(len(names))
     strings = b"".join(words(len(name)) + name for name in names)
     # One object, unnamed state, one global function.
     obj = words(1, 1, 0, 0, 1, 0, 0, 1, 1, 1, 2, result, 1, 0, 0) + bytes([1])
-    obj += words(1, 4, parameter, 3, 5, accumulator, 6, 3, 7, 8, len(instructions))
+    obj += words(1 + len(extra_params), 4, parameter)
+    for index, kind in enumerate(extra_params, start=10):
+        obj += words(index, kind)
+    obj += words(3, 5, accumulator, 6, 3, 7, 8, len(instructions))
     obj += b"".join(instructions)
     return (
         header
@@ -83,7 +88,8 @@ def execute(data, inputs):
     store.set_fuel(500000)
     module = wasmtime.Module(engine, compile_pex(data))
     run = wasmtime.Instance(store, module, []).exports(store)["run"]
-    return [run(store, value) for value in inputs]
+    arguments = [value if isinstance(value, tuple) else (value,) for value in inputs]
+    return [run(store, *args) for args in arguments]
 
 
 class RustPortTests(unittest.TestCase):
@@ -209,3 +215,18 @@ class RustPortTests(unittest.TestCase):
             result=9,
         )
         self.assertEqual(execute(branch, [-0.0, 0.1, float("nan")]), [0, 1, 1])
+
+    def test_mixed_signature_and_int_to_float_cast(self):
+        value, acc, scale, enabled = local(4), local(5), local(10), local(11)
+        data = script(
+            bytes([22]) + enabled + integer(3),
+            bytes([14]) + acc + scale,
+            bytes([6]) + acc + value + acc,
+            bytes([26]) + acc,
+            parameter=9,
+            result=9,
+            accumulator=9,
+            extra_params=(3, 8),
+        )
+        inputs = [(1.25, -2, 1), (10.0, 3, 0), (0.25, 4, 1)]
+        self.assertEqual(execute(data, inputs), [-2.5, 0.0, 1.0])

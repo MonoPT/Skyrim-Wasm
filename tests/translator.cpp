@@ -440,11 +440,27 @@ bool TestFloatArithmeticAndMultiArg() {
 
     const std::array<std::uint64_t, 5> types{kTypeFloat, kTypeFloat, kTypeInt, kTypeFloat,
                                              kTypeFloat};
-    const auto wasm =
-        TranslatePackedFunction({bw.position(), 8, 3, 0, bw.data(), 3, types, kTypeFloat});
+    const PackedFunctionView view{bw.position(), 8, 3, 0, bw.data(), 3, types, kTypeFloat};
+    const auto wasm = TranslatePackedFunction(view);
     if (!Check(wasm.has_value(), "Float multi-arg should translate")) {
         return false;
     }
+
+#ifdef SKYRIM_RUST_COMPILER
+    const auto rust = skyrim_wasm::runtime::TranslateRustScalar(view);
+    if (!Check(rust.has_value(), "Rust Float signature rejected")) {
+        return false;
+    }
+
+    for (float divisor :
+         {2.0f, 0.0001f, -0.0001f, 0.00001f, -0.0f, std::numeric_limits<float>::quiet_NaN()}) {
+        const std::array<wasmtime_val_t, 3> args{F32Val(3.5f), F32Val(divisor), I32Val(1)};
+        if (!Check(InvokeWasm(*rust, args).of.f32 == InvokeWasm(*wasm, args).of.f32,
+                   "Rust Float arithmetic or division guard differs from C++")) {
+            return false;
+        }
+    }
+#endif
 
     auto call = [&](float a, float b, std::int32_t s) {
         const std::array<wasmtime_val_t, 3> args{F32Val(a), F32Val(b), I32Val(s)};
@@ -517,11 +533,28 @@ bool TestNotAndCmpEq() {
 
     const std::array<std::uint64_t, 7> types{kTypeInt,  kTypeInt,  kTypeFloat, kTypeFloat,
                                              kTypeBool, kTypeBool, kTypeBool};
-    const auto wasm =
-        TranslatePackedFunction({clean.position(), 10, 3, 0, clean.data(), 5, types, kTypeBool});
+    const PackedFunctionView view{clean.position(), 10, 3, 0, clean.data(), 5, types, kTypeBool};
+    const auto wasm = TranslatePackedFunction(view);
     if (!Check(wasm.has_value(), "NOT and CMP_EQ should translate")) {
         return false;
     }
+
+#ifdef SKYRIM_RUST_COMPILER
+    const auto rust = skyrim_wasm::runtime::TranslateRustScalar(view);
+    if (!Check(rust.has_value(), "Rust mixed Bool signature rejected")) {
+        return false;
+    }
+
+    for (float value :
+         {0.0f, -0.0f, 0.00005f, 0.0001f, 0.001f, 1.0f, std::numeric_limits<float>::quiet_NaN()}) {
+        const std::array<wasmtime_val_t, 5> args{I32Val(5), I32Val(5), F32Val(value), F32Val(0),
+                                                 I32Val(1)};
+        if (!Check(InvokeWasm(*rust, args).of.i32 == InvokeWasm(*wasm, args).of.i32,
+                   "Rust mixed Bool result differs from C++")) {
+            return false;
+        }
+    }
+#endif
 
     auto call = [&](std::int32_t a, std::int32_t b, float f1, float f2, bool flag) {
         const std::array<wasmtime_val_t, 5> args{I32Val(a), I32Val(b), F32Val(f1), F32Val(f2),

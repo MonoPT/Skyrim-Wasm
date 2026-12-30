@@ -102,3 +102,13 @@ fn rejects_bad_types_and_unknown_slots() {
     let missing_return = with_body(1, &[0]);
     assert_eq!(parse_program(&missing_return), Err(Error::Unsupported));
 }
+
+#[test]
+fn float_opcodes_require_float_slots() {
+    assert_eq!(parse_program(&fixture(2)), Err(Error::Unsupported));
+
+    let mut bytes = fixture(1);
+    let literal_tag = bytes.len() - 9;
+    bytes[literal_tag] = 4;
+    assert_eq!(parse_program(&bytes), Err(Error::Unsupported));
+}

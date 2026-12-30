@@ -32,3 +32,5 @@ Shared Program validation and Wasm emission now cover typed slots, integer arith
 Integrated the decoder and control-flow checks in lib.rs. All five PEX tests passed. No source-specific module references remain.
 
 Typed PEX and Wasm signatures now support multiple parameters and scalar results. All seven Rust tests and eight disk PEX tests passed. Checked float threshold comparisons, skipped division writes, NaN, signed zero, saturating casts and early branches. Next connect typed packed calls.
+
+V3 bridge passes parameter count, result type and raw float bits. Packed mixed signatures matched C++ on the float arithmetic and Bool comparison fixtures. Checked invalid types, argument counts, versions and null buffers. Linux just check passed (8 Rust, 5 Xmake and 26 Python tests). Synthetic coverage reaches 24 opcode shapes within the scalar subset. Windows, Skyrim traces, host calls and resumable execution remain open. Next add host call lowering.

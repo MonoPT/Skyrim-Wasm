@@ -134,12 +134,12 @@ impl Program {
             (10, [dest @ Local(_), a]) => {
                 self.kind(dest) == Some(SlotType::Bool) && self.kind(a).is_some()
             }
-            (12, [dest @ Local(_), a]) => float(dest) && float(a),
-            (14, [dest @ Local(_), a]) => self.kind(dest).is_some() && self.kind(a).is_some(),
             (11, [dest @ Local(_), a]) => integer(dest) && integer(a),
+            (12, [dest @ Local(_), a]) => float(dest) && float(a),
             (13, [dest @ Local(_), a]) => {
                 self.kind(dest).is_some() && self.kind(dest) == self.kind(a)
             }
+            (14, [dest @ Local(_), a]) => self.kind(dest).is_some() && self.kind(a).is_some(),
             (15..=19, [dest @ Local(_), a, b]) => {
                 self.kind(dest) == Some(SlotType::Bool)
                     && self.kind(a).is_some()

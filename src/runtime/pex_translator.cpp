@@ -3386,8 +3386,8 @@ std::optional<std::vector<std::uint8_t>> TranslatePackedInternal(const PackedFun
 
 #ifdef SKYRIM_RUST_COMPILER
 std::optional<std::vector<std::uint8_t>> TranslateRustScalar(const PackedFunctionView &fn) {
-    if (fn.param_count != 1 || fn.return_raw_type != kRawTypeInt || fn.var_raw_types.empty() ||
-        fn.var_raw_types.size() > 256 || fn.var_raw_types.front() != kRawTypeInt) {
+    if (fn.param_count > fn.var_raw_types.size() || fn.var_raw_types.size() > 256 ||
+        !IsSupportedScalarType(fn.return_raw_type)) {
         return std::nullopt;
     }
 
@@ -3395,7 +3395,7 @@ std::optional<std::vector<std::uint8_t>> TranslateRustScalar(const PackedFunctio
     input.slot_count = static_cast<std::uint32_t>(fn.var_raw_types.size());
     for (std::size_t i = 0; i < fn.var_raw_types.size(); ++i) {
         const auto type = fn.var_raw_types[i];
-        if (type != kRawTypeInt && type != kRawTypeBool) {
+        if (!IsSupportedScalarType(type)) {
             return std::nullopt;
         }
 
@@ -3430,6 +3430,9 @@ std::optional<std::vector<std::uint8_t>> TranslateRustScalar(const PackedFunctio
             case ArgKind::kInt:
                 out.value = arg.int_value;
                 break;
+            case ArgKind::kFloat:
+                out.value = std::bit_cast<std::int32_t>(arg.float_bits);
+                break;
             case ArgKind::kBool:
                 out.value = arg.bool_value ? 1 : 0;
                 break;
@@ -3447,7 +3450,8 @@ std::optional<std::vector<std::uint8_t>> TranslateRustScalar(const PackedFunctio
     }
 
     auto output = std::make_unique<RustOutputV2>();
-    const auto length = skyrim_compile_program_v2(2, &input, output.get());
+    const auto length = skyrim_compile_program_v3(3, &input, output.get(), fn.param_count,
+                                                  static_cast<std::uint8_t>(fn.return_raw_type));
     if (length == -1) {
         return std::nullopt;
     }

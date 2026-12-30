@@ -75,7 +75,35 @@ static bool CheckProgramBounds() {
     return skyrim_compile_program_v2(2, &input, &output) == -1 && output.bytes[0] == 123;
 }
 
+static bool CheckTypedSignature() {
+    RustProgramV2 input{};
+    RustOutputV2 output{};
+    output.bytes[0] = 123;
+    input.slot_count = 1;
+    input.types[0] = 4;
+    input.step_count = 1;
+    input.steps[0].opcode = 26;
+    input.steps[0].count = 1;
+    input.steps[0].args[0] = {6, 0};
+
+    if (skyrim_compile_program_v3(2, &input, &output, 1, 4) != -2 ||
+        skyrim_compile_program_v3(3, nullptr, &output, 1, 4) != -2 ||
+        skyrim_compile_program_v3(3, &input, nullptr, 1, 4) != -2 ||
+        skyrim_compile_program_v3(3, &input, &output, 2, 4) != -1 ||
+        skyrim_compile_program_v3(3, &input, &output, 1, 3) != -1 ||
+        skyrim_compile_program_v3(3, &input, &output, 1, 0) != -1 ||
+        skyrim_compile_program_v2(2, &input, &output) != -1 || output.bytes[0] != 123) {
+        return false;
+    }
+
+    return skyrim_compile_program_v3(3, &input, &output, 1, 4) > 0;
+}
+
 int main() {
+    if (!CheckTypedSignature()) {
+        return 4;
+    }
+
     if (!CheckProgramBounds()) {
         return 3;
     }

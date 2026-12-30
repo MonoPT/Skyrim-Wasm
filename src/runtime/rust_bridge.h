@@ -49,3 +49,10 @@ static_assert(sizeof(RustOutputV2) == 32768);
 
 extern "C" std::int32_t skyrim_compile_program_v2(std::uint32_t version, const RustProgramV2 *input,
                                                   RustOutputV2 *output);
+
+// V3 reuses the bounded V2 buffers. Parameters occupy the first slots.
+// Float operands carry raw IEEE 754 bits. Status and ownership rules are unchanged.
+extern "C" std::int32_t skyrim_compile_program_v3(std::uint32_t version, const RustProgramV2 *input,
+                                                  RustOutputV2 *output,
+                                                  std::uint32_t parameter_count,
+                                                  std::uint8_t result_type);

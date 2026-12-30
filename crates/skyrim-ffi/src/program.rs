@@ -29,14 +29,23 @@ pub struct Output {
 const _: () = assert!(size_of::<RawStep>() == 32);
 const _: () = assert!(size_of::<RawProgram>() == 8456);
 
-fn decode(input: &RawProgram) -> Option<Program> {
+fn slot_type(kind: u8) -> Option<SlotType> {
+    match kind {
+        3 => Some(SlotType::Int),
+        4 => Some(SlotType::Float),
+        5 => Some(SlotType::Bool),
+        _ => None,
+    }
+}
+
+fn decode(input: &RawProgram, signature: Option<(u32, u8)>) -> Option<Program> {
     let mut slots = Vec::new();
-    for kind in input.types.get(..input.slot_count as usize)? {
-        slots.push(match kind {
-            3 => SlotType::Int,
-            5 => SlotType::Bool,
-            _ => return None,
-        });
+    for &kind in input.types.get(..input.slot_count as usize)? {
+        if signature.is_none() && kind == 4 {
+            return None;
+        }
+
+        slots.push(slot_type(kind)?);
     }
 
     let mut steps = Vec::new();
@@ -46,6 +55,7 @@ fn decode(input: &RawProgram) -> Option<Program> {
         for arg in raw.args.get(..raw.count as usize)? {
             args.push(match (arg.kind, arg.value) {
                 (3, value) => Operand::Int(value),
+                (4, bits) if signature.is_some() => Operand::FloatBits(bits as u32),
                 (5, value @ 0..=1) => Operand::Bool(value != 0),
                 (6, index) => Operand::Local(u32::try_from(index).ok()?),
                 _ => return None,
@@ -55,7 +65,10 @@ fn decode(input: &RawProgram) -> Option<Program> {
         steps.push(Step { opcode, args });
     }
 
-    Program::new(slots, steps)
+    match signature {
+        Some((count, result)) => Program::typed(slots, count as usize, slot_type(result)?, steps),
+        None => Program::new(slots, steps),
+    }
 }
 
 /// # Safety
@@ -67,14 +80,46 @@ pub unsafe extern "C" fn skyrim_compile_program_v2(
     input: *const RawProgram,
     output: *mut Output,
 ) -> i32 {
-    if version != 2 || input.is_null() || output.is_null() {
+    if version != 2 {
+        return -2;
+    }
+
+    // SAFETY: the caller provides the buffers described above.
+    unsafe { compile_into(input, output, None) }
+}
+
+/// # Safety
+/// Same ownership and layout as V2. Slot types start with the parameters.
+/// Float operands carry raw IEEE 754 bits in the signed value field.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn skyrim_compile_program_v3(
+    version: u32,
+    input: *const RawProgram,
+    output: *mut Output,
+    parameter_count: u32,
+    result_type: u8,
+) -> i32 {
+    if version != 3 {
+        return -2;
+    }
+
+    // SAFETY: the caller provides the buffers described above.
+    unsafe { compile_into(input, output, Some((parameter_count, result_type))) }
+}
+
+unsafe fn compile_into(
+    input: *const RawProgram,
+    output: *mut Output,
+    signature: Option<(u32, u8)>,
+) -> i32 {
+    if input.is_null() || output.is_null() {
         return -2;
     }
 
     // SAFETY: the C++ owner supplies a fully initialized input for this call.
     let input = unsafe { &*input };
     let compiled = std::panic::catch_unwind(|| {
-        decode(input).map(|program| papyrus_wasm::compile_program(&program))
+        decode(input, signature).map(|program| papyrus_wasm::compile_program(&program))
     });
 
     let module = match compiled {
