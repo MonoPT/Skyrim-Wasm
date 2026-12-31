@@ -1,6 +1,6 @@
 # Skyrim 3.2 instruction coverage
 
-30 December 2026 · [Batch 2.5 Rust validation](rust-port-validation-2026-12-30.md) · [Heavy-modlist report](heavy-modlist-2026-12-18.md) · [R22–R25 findings](../research/phase-f/README.md) · [Inspector](../../tools/pex_info.py) · [Rust compiler](../../crates/papyrus-wasm/src/program.rs) · [Packed decoder bridge](../../src/runtime/pex_translator.cpp) · [Phase B compiler](../research/phase-b/compiler.py)
+31 December 2026 · [OSR decision](../architecture/decisions/0002-osr-deoptimization.md) · [Batch 2.5 Rust validation](rust-port-validation-2026-12-30.md) · [Heavy-modlist report](heavy-modlist-2026-12-18.md) · [R22–R25 findings](../research/phase-f/README.md) · [Inspector](../../tools/pex_info.py) · [Rust compiler](../../crates/papyrus-wasm/src/program.rs) · [Packed decoder bridge](../../src/runtime/pex_translator.cpp) · [Phase B compiler](../research/phase-b/compiler.py)
 
 The inspector recognizes all 36 Skyrim opcode layouts. Skyrim-Wasm now compiles Papyrus exclusively in Rust (`crates/papyrus-wasm` via `crates/skyrim-ffi`) and executes generated modules through the Rust-owned Wasmtime 48.0.11 runtime (`crates/wasm-runtime`). The C++ bridge (`src/runtime/pex_translator.cpp`) decodes OpenPapyrus's packed instruction stream and forwards validated instructions to Rust, while `src/plugin/skse_entry.cpp` handles SKSE, CommonLibSSE-NG, and OpenPapyrus VM hooks. Each row gives the number of fixed operands. Calls also have a tagged argument count and argument values. Reading an instruction does not prove execution matches Skyrim.
 
@@ -47,14 +47,14 @@ The [PEX tests](../../tests/test_rust_port.py) execute synthetic functions under
 | 20 | JMP | 1 | `loop` + `br_table` CFG dispatch |
 | 21 | JMPT | 2 | Branch if truthy (`Variable::IsTruthyValue()` across all slot types and `None`) |
 | 22 | JMPF | 2 | Branch if falsy (`Variable::IsTruthyValue()` across all slot types and `None`) |
-| 23 | CALLMETHOD | 3 | Fast paths, sync native VM fallback, or resumable `DispatchMethodCall1` suspension (supports negative-handle member array args) |
-| 24 | CALLPARENT | 2 | Sync native VM fallback against parent `ObjectTypeInfo`, or resumable suspension |
-| 25 | CALLSTATIC | 3 | Sync native VM fallback, or resumable `DispatchStaticCall` suspension |
+| 23 | CALLMETHOD | 3 | Fast paths, sync native VM fallback, or single-stack OSR deoptimization at the suspending call's bit offset |
+| 24 | CALLPARENT | 2 | Sync native VM fallback against parent `ObjectTypeInfo`, or single-stack OSR deoptimization |
+| 25 | CALLSTATIC | 3 | Sync native VM fallback, or single-stack OSR deoptimization |
 | 26 | RETURN | 1 | Final, early, or synthesized trailing `RETURN` (`Int`, `Float`, `Bool`, `String` including literals, `Object`, `Array`, `None`) |
 | 27 | STRCAT | 3 | Guest linear-memory string concatenation (`(ptr << 16) | len`) |
-| 28 | PROPGET | 3 | Sync `self` auto-properties / `AutoReadOnly` / `RETURN mem(k)` getters; resumable `PROPGET` (`receiver_kind` `4`/`5`/`6`) for member/local receivers, `Array` returns, `GlobalVariable.value`, and `PropertyInfo::getFunction` |
-| 29 | PROPSET | 3 | Auto-property writes (`Int`, `Float`, `Bool`, `String`, `Object`, `Array`, `None`) on `self`, local, or member objects, plus `GlobalVariable.value` |
-| 30 | ARRAY_CREATE | 2 | VM array allocation (`Int[]`, `Float[]`, `Bool[]`, `String[]`) |
+| 28 | PROPGET | 3 | Sync `self` auto-properties / `AutoReadOnly` / `RETURN mem(k)` getters; OSR deoptimization for non-auto getters, member/local receivers, and `Array` returns |
+| 29 | PROPSET | 3 | Auto-property writes (`Int`, `Float`, `Bool`, `String`, `Object`, `Array`, `None`) on `self`, local, or member objects, plus `GlobalVariable.value`; non-auto setters stay on OpenPapyrus |
+| 30 | ARRAY_CREATE | 2 | VM array allocation (`Int[]`, `Float[]`, `Bool[]`, `String[]`, `Form[]`); typed non-`Form` object arrays stay on OpenPapyrus |
 | 31 | ARRAY_LENGTH | 2 | Array length read (`loc` or `mem(k)` array; returns `0` on `None`) |
 | 32 | ARRAY_GETELEMENT | 3 | Bounds-checked element read (`Int`, `Float`, `Bool`, `String`) |
 | 33 | ARRAY_SETELEMENT | 3 | Bounds-checked element write (`Int`, `Float`, `Bool`, `String`) |
@@ -65,7 +65,7 @@ The [opcode order](https://github.com/Orvid/Caprica/blob/e4dee0860914d75e770d3f9
 
 [G07 and G08](../research/phase-e/README.md) cover different scopes. G07 replayed 2,326 cases for `Probe.Sum` and `Probe.Affine`. G08 exercised selected scalar functions, including mixed numeric parameters, guarded division, cache separation and early-return fallback. These cases do not prove every opcode or boundary value matches Skyrim.
 
-In-game testing on AE 1.6.1170 with OpenPapyrus AE 1.1.0 reached **0 skips** on both the small test setup (`48` translated) and a 1,512-plugin load order (`454` translated: `114` sync + `340` resumable). See the [heavy-modlist report](heavy-modlist-2026-12-18.md) for the remaining runtime errors.
+In-game testing on AE 1.6.1170 with OpenPapyrus AE 1.1.4 (2026-12-31, 115-plugin load order with SkyUI/MCM, USSEP, RaceMenu, Survival Mode, and benchmarks) verified **0** Wasm aborts, **0** Papyrus argument/type errors, and **0** `Attempting to save callback that cannot be saved` errors across Save and Load with [single-stack OSR deoptimization](../architecture/decisions/0002-osr-deoptimization.md). Earlier testing on OpenPapyrus AE 1.1.0 is archived in the [heavy-modlist report](heavy-modlist-2026-12-18.md).
 
 Note on division guards: OpenPapyrus logs a VM error and skips `StoreVariable` on `IDIV`/`IMOD` by zero and on `FDIV` when `!(std::fabs(rhs) >= 0.0001f)`. The standalone WASM translator mirrors skipping the destination write without emitting VM error logs, and guards `INT32_MIN / -1` to prevent a WebAssembly trap. Float comparisons use OpenPapyrus's `FLOAT_MINIMUM` (`0.0001f`) tolerance.
 
