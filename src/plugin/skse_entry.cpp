@@ -131,6 +131,7 @@ struct TranslatedEntry {
     std::shared_ptr<const skyrim_wasm::runtime::PreparedGuest> guest;
     std::uint32_t resumable_state_ptr{1028};
     bool rust_probe{false};
+    std::vector<std::uint32_t> step_bit_offsets;
 };
 
 std::unordered_map<skyrim_wasm::FunctionCacheKey, TranslatedEntry,
@@ -600,70 +601,6 @@ FindSyncNativeFunction(const RE::BSScript::ObjectTypeInfo *type_info, const char
                 if (fn && fn->GetName() == target) {
                     return fn;
                 }
-            }
-        }
-    }
-    return {};
-}
-
-RE::BSTSmartPointer<RE::BSScript::IFunction>
-FindCallableFunction(const RE::BSScript::ObjectTypeInfo *type_info,
-                     const RE::BSFixedString &state_name, const RE::BSFixedString &fn_name,
-                     bool is_static) {
-    if (type_info == nullptr) {
-        return {};
-    }
-    if (is_static) {
-        for (const auto *cur = type_info; cur != nullptr; cur = cur->GetParent()) {
-            const auto count = cur->GetNumGlobalFuncs();
-            const auto *funcs = cur->GetGlobalFuncIter();
-            if (funcs == nullptr) {
-                continue;
-            }
-            for (std::uint32_t i = 0; i < count; ++i) {
-                const auto &fn = funcs[i].func;
-                if (fn && fn->GetName() == fn_name) {
-                    return fn;
-                }
-            }
-        }
-        return {};
-    }
-    if (!state_name.empty()) {
-        for (const auto *cur = type_info; cur != nullptr; cur = cur->GetParent()) {
-            const auto state_count = cur->GetNumNamedStates();
-            const auto *states = cur->GetNamedStateIter();
-            if (states == nullptr) {
-                continue;
-            }
-            for (std::uint32_t s = 0; s < state_count; ++s) {
-                if (states[s].name != state_name) {
-                    continue;
-                }
-                const auto fn_count = states[s].GetNumFuncs();
-                const auto *funcs = states[s].GetFuncIter();
-                if (funcs == nullptr) {
-                    continue;
-                }
-                for (std::uint32_t i = 0; i < fn_count; ++i) {
-                    const auto &fn = funcs[i].func;
-                    if (fn && fn->GetName() == fn_name) {
-                        return fn;
-                    }
-                }
-            }
-        }
-    }
-    for (const auto *cur = type_info; cur != nullptr; cur = cur->GetParent()) {
-        const auto count = cur->GetNumMemberFuncs();
-        const auto *funcs = cur->GetMemberFuncIter();
-        if (funcs == nullptr) {
-            continue;
-        }
-        for (std::uint32_t i = 0; i < count; ++i) {
-            const auto &fn = funcs[i].func;
-            if (fn && fn->GetName() == fn_name) {
-                return fn;
             }
         }
     }
@@ -1144,12 +1081,17 @@ TranslatedEntry GetOrTranslateEntry(const skyrim_wasm::ScriptFunctionView *self)
         } catch (const std::exception &err) {
             resumable_reason = err.what();
         }
-        if (resumable.has_value()) {
+        if (resumable.has_value() && !resumable->first_step_suspends) {
             try {
                 auto compiled_resumable =
                     std::make_shared<skyrim_wasm::runtime::PreparedGuest>(resumable->wasm);
                 TranslatedEntry entry{
-                    true, true, compiled_resumable, resumable->state_ptr, false,
+                    true,
+                    true,
+                    compiled_resumable,
+                    resumable->state_ptr,
+                    false,
+                    std::move(resumable->step_bit_offsets),
                 };
                 {
                     std::lock_guard<std::mutex> lock(g_cache_mutex);
@@ -1161,7 +1103,7 @@ TranslatedEntry GetOrTranslateEntry(const skyrim_wasm::ScriptFunctionView *self)
                 }
                 char msg[256]{};
                 std::snprintf(msg, sizeof(msg),
-                              "Skyrim-Wasm: G08/Resumable translated and cached %s.%s (%zu bytes, "
+                              "Skyrim-Wasm: G08/OSR translated and cached %s.%s (%zu bytes, "
                               "hash=%016llx).\n",
                               self->object_name != nullptr ? self->object_name : "?",
                               self->name != nullptr ? self->name : "?", resumable->wasm.size(),
@@ -1171,11 +1113,13 @@ TranslatedEntry GetOrTranslateEntry(const skyrim_wasm::ScriptFunctionView *self)
             } catch (const std::exception &err) {
                 char msg[384]{};
                 std::snprintf(msg, sizeof(msg),
-                              "Skyrim-Wasm: G08/Resumable compile failed for %s.%s: %s\n",
+                              "Skyrim-Wasm: G08/OSR compile failed for %s.%s: %s\n",
                               self->object_name != nullptr ? self->object_name : "?",
                               self->name != nullptr ? self->name : "?", err.what());
                 WriteLog(msg);
             }
+        } else if (resumable.has_value() && resumable->first_step_suspends) {
+            resumable_reason = "first step suspends (direct VM)";
         }
 
         std::lock_guard<std::mutex> lock(g_cache_mutex);
@@ -3453,614 +3397,148 @@ skyrim_wasm::runtime::PreparedGuest::HostCallbacks BuildG08HostCallbacks() noexc
     return cb;
 }
 
-struct ResumablePendingCall {
-    bool active{false};
-    bool is_static{false};
-    std::int32_t receiver_kind{0};
-    std::uint32_t member_or_obj{0};
-    std::string class_name;
-    std::string fn_name;
+thread_local bool t_osr_suspended = false;
 
-    struct ArgVal {
-        skyrim_wasm::runtime::PreparedGuest::NativeArg::Kind kind{};
-        std::uint32_t raw_bits{0};
-        std::string str;
-    };
-
-    std::vector<ArgVal> args;
-    skyrim_wasm::runtime::PreparedGuest::ScalarKind ret_kind{
-        skyrim_wasm::runtime::PreparedGuest::ScalarKind::None};
-    std::int32_t dst_local{-1};
-};
-
-struct ResumableExecContext {
-    std::shared_ptr<const skyrim_wasm::runtime::PreparedGuest> guest;
-    std::string script_name;
-    std::string fn_name;
-    void *vm{nullptr};
-    skyrim_wasm::StackView *stack{nullptr};
-    std::uint32_t stack_id{0};
-    std::uint64_t return_type{0};
-    skyrim_wasm::runtime::PreparedGuest::ScalarKind return_kind{
-        skyrim_wasm::runtime::PreparedGuest::ScalarKind::None};
-    std::uint64_t epoch{0};
-    std::uint32_t self_form_id{0};
-    const void *self_obj_raw{nullptr};
-    std::uint32_t state_ptr{1028};
-    std::vector<std::uint8_t> memory_snapshot;
-    std::vector<skyrim_wasm::runtime::PreparedGuest::ScalarValue> initial_args;
-#if defined(SKYRIM_WASM_USE_COMMONLIB)
-    RE::BSTSmartPointer<RE::BSScript::Stack> stack_ref;
-    RE::BSTSmartPointer<RE::BSScript::Object> self_obj;
-    std::vector<RE::BSTSmartPointer<RE::BSScript::Array>> arrays;
-    std::vector<RE::BSTSmartPointer<RE::BSScript::Object>> objects;
-#endif
-    ResumablePendingCall pending;
-    G04InvocationContext sync_ctx;
-    std::atomic<bool> completed{false};
-    std::atomic<bool> restore_uninitialized{false};
-};
-
-thread_local ResumableExecContext *t_sync_resumable_ctx = nullptr;
-
-bool G08SuspendCallCallback(void *, bool is_static, std::int32_t receiver_kind,
-                            std::uint32_t member_or_obj, const char *class_ptr, size_t class_len,
-                            const char *fn_ptr, size_t fn_len,
-                            const skyrim_wasm::runtime::PreparedGuest::NativeArg *args_ptr,
-                            size_t args_len,
-                            skyrim_wasm::runtime::PreparedGuest::ScalarKind ret_kind,
-                            std::int32_t dst_local) {
-    if (t_sync_resumable_ctx == nullptr) {
-        return false;
-    }
-    const std::span<const skyrim_wasm::runtime::PreparedGuest::NativeArg> args(args_ptr, args_len);
-    auto &p = t_sync_resumable_ctx->pending;
-    p.active = true;
-    p.is_static = is_static;
-    p.receiver_kind = receiver_kind;
-    p.member_or_obj = member_or_obj;
-    p.class_name.assign(class_ptr != nullptr ? class_ptr : "", class_len);
-    p.fn_name.assign(fn_ptr != nullptr ? fn_ptr : "", fn_len);
-    p.args.clear();
-    p.args.reserve(args.size());
-    for (const auto &a : args) {
-        ResumablePendingCall::ArgVal av{};
-        av.kind = a.kind;
-        av.raw_bits = a.raw_bits;
-        if (a.kind == skyrim_wasm::runtime::PreparedGuest::NativeArg::Kind::String &&
-            a.str_ptr != nullptr && a.str_len > 0) {
-            av.str.assign(a.str_ptr, a.str_len);
-        }
-        p.args.push_back(std::move(av));
-    }
-    p.ret_kind = ret_kind;
-    p.dst_local = dst_local;
+bool G08OsrSuspendCallback(void *, bool, std::int32_t, std::uint32_t, const char *, size_t,
+                           const char *, size_t,
+                           const skyrim_wasm::runtime::PreparedGuest::NativeArg *, size_t,
+                           skyrim_wasm::runtime::PreparedGuest::ScalarKind, std::int32_t) {
+    t_osr_suspended = true;
     return true;
 }
 
+void WriteG08ReturnValue(void *vm, skyrim_wasm::StackView *stack, std::uint64_t return_type,
+                         skyrim_wasm::runtime::PreparedGuest::ScalarKind return_kind,
+                         const skyrim_wasm::runtime::PreparedGuest::ScalarValue &ret_val) {
+    if (return_kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::None) {
+        stack->return_value.raw_type = 0;
+        stack->return_value.raw_value = 0;
+    } else if (return_kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::String) {
 #if defined(SKYRIM_WASM_USE_COMMONLIB)
-void FinishResumableStack(ResumableExecContext &rctx,
-                          const skyrim_wasm::runtime::PreparedGuest::ScalarValue &out_return) {
-    const auto attempt_return = g_attempt_function_return.load(std::memory_order_acquire);
-    if (attempt_return == nullptr || rctx.completed.exchange(true, std::memory_order_acq_rel)) {
-        return;
-    }
-    RE::BSScript::Variable prepared_obj_ret;
-    if (rctx.return_kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::Object) {
-        const std::size_t idx = (out_return.raw_bits > 0)
-                                    ? static_cast<std::size_t>(out_return.raw_bits - 1)
-                                    : static_cast<std::size_t>(-1);
-        RE::BSTSmartPointer<RE::BSScript::Object> obj;
-        if (idx < rctx.objects.size()) {
-            obj = rctx.objects[idx];
-        }
-        const RE::BSScript::TypeInfo ret_type(
-            static_cast<RE::BSScript::TypeInfo::RawType>(rctx.return_type));
-        SetObjectWithType(reinterpret_cast<RE::BSScript::Internal::VirtualMachine *>(rctx.vm),
-                          prepared_obj_ret, obj, ret_type);
-    }
-    BSSpinLockGuard vm_lock(rctx.vm);
-    LeaveWaitingOnLatentLocked(rctx.vm, rctx.stack_id);
-    rctx.stack->state = 0;
-    if (rctx.return_kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::None) {
-        rctx.stack->return_value.raw_type = 0;
-        rctx.stack->return_value.raw_value = 0;
-    } else if (rctx.return_kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::String) {
-        auto *re_ret = reinterpret_cast<RE::BSScript::Variable *>(&rctx.stack->return_value);
-        re_ret->SetString(out_return.str_value);
-    } else if (rctx.return_kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::Object) {
-        auto *re_ret = reinterpret_cast<RE::BSScript::Variable *>(&rctx.stack->return_value);
-        *re_ret = prepared_obj_ret;
-    } else if (rctx.return_kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::Array) {
-        auto *re_ret = reinterpret_cast<RE::BSScript::Variable *>(&rctx.stack->return_value);
-        const std::size_t idx = (out_return.raw_bits > 0)
-                                    ? static_cast<std::size_t>(out_return.raw_bits - 1)
-                                    : static_cast<std::size_t>(-1);
-        if (idx < rctx.arrays.size() && rctx.arrays[idx]) {
-            re_ret->SetArray(rctx.arrays[idx]);
-        } else {
-            re_ret->SetNone();
-        }
-    } else {
-        rctx.stack->return_value.raw_type = rctx.return_type;
-        rctx.stack->return_value.raw_value =
-            (rctx.return_kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::Bool)
-                ? (out_return.raw_bits != 0 ? 1ULL : 0ULL)
-                : static_cast<std::uint64_t>(out_return.raw_bits);
-    }
-    StackSmartPtr smart{rctx.stack};
-#ifdef SKYRIM_BATCH_VALIDATION
-    BatchLog(rctx.script_name.c_str(), rctx.fn_name.c_str(), "DONE");
+        auto *re_ret = reinterpret_cast<RE::BSScript::Variable *>(&stack->return_value);
+        re_ret->SetString(ret_val.str_value);
 #endif
-    attempt_return(rctx.vm, &smart, true, false, true);
+    } else if (return_kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::Object) {
+#if defined(SKYRIM_WASM_USE_COMMONLIB)
+        auto *re_ret = reinterpret_cast<RE::BSScript::Variable *>(&stack->return_value);
+        auto obj = ResolveObjectPtr(static_cast<std::int32_t>(ret_val.raw_bits));
+        const RE::BSScript::TypeInfo ret_type(
+            static_cast<RE::BSScript::TypeInfo::RawType>(return_type));
+        SetObjectWithType(reinterpret_cast<RE::BSScript::Internal::VirtualMachine *>(vm), *re_ret,
+                          obj, ret_type);
+#else
+        (void)vm;
+#endif
+    } else if (return_kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::Array) {
+#if defined(SKYRIM_WASM_USE_COMMONLIB)
+        auto *re_ret = reinterpret_cast<RE::BSScript::Variable *>(&stack->return_value);
+        auto arr = ResolveArrayPtr(static_cast<std::int32_t>(ret_val.raw_bits));
+        if (arr) {
+            re_ret->SetArray(std::move(arr));
+        } else {
+            const RE::BSScript::TypeInfo ret_type(
+                static_cast<RE::BSScript::TypeInfo::RawType>(return_type));
+            *re_ret = RE::BSScript::Variable(ret_type);
+        }
+#endif
+    } else {
+        stack->return_value.raw_type = return_type;
+        stack->return_value.raw_value =
+            (return_kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::Bool)
+                ? (ret_val.raw_bits != 0 ? 1ULL : 0ULL)
+                : static_cast<std::uint64_t>(ret_val.raw_bits);
+    }
 }
 
-void RestoreSelfUninitializedIfNeeded(ResumableExecContext &rctx) {
-    if (!rctx.restore_uninitialized.exchange(false, std::memory_order_acq_rel)) {
-        return;
+#if defined(SKYRIM_WASM_USE_COMMONLIB)
+bool MaterializeOsrFrame(const skyrim_wasm::ScriptFunctionView *self, const TranslatedEntry &entry,
+                         const std::vector<std::uint8_t> &memory_snapshot,
+                         RE::BSScript::StackFrame *re_frame, std::uint32_t frame_page,
+                         RE::BSScript::Internal::VirtualMachine *re_vm) {
+    if (self == nullptr || self->desc_entries == nullptr || re_frame == nullptr) {
+        return false;
     }
-
-    if (rctx.self_obj != nullptr && rctx.epoch == g_world_epoch.load(std::memory_order_acquire)) {
-        rctx.self_obj->initialized = 0;
-    }
-}
-
-void AbortResumableStack(ResumableExecContext &rctx, const char *reason) {
-    RestoreSelfUninitializedIfNeeded(rctx);
-    char msg[256]{};
-    std::snprintf(msg, sizeof(msg), "Skyrim-Wasm: Resumable %s.%s aborted (stackID=%u): %s\n",
-                  rctx.script_name.c_str(), rctx.fn_name.c_str(), rctx.stack_id,
-                  reason != nullptr ? reason : "error");
-    WriteLog(msg);
-    const auto attempt_return = g_attempt_function_return.load(std::memory_order_acquire);
-    if (attempt_return == nullptr || rctx.completed.exchange(true, std::memory_order_acq_rel)) {
-        return;
-    }
-    BSSpinLockGuard vm_lock(rctx.vm);
-    LeaveWaitingOnLatentLocked(rctx.vm, rctx.stack_id);
-    rctx.stack->state = 0;
-    rctx.stack->return_value.raw_type = 0;
-    rctx.stack->return_value.raw_value = 0;
-    StackSmartPtr smart{rctx.stack};
-    attempt_return(rctx.vm, &smart, false, true, true);
-}
-
-class ResumableFunctionArgs final : public RE::BSScript::IFunctionArguments {
-  public:
-    explicit ResumableFunctionArgs(std::vector<RE::BSScript::Variable> vars)
-        : vars_(std::move(vars)) {
-    }
-
-    bool operator()(RE::BSScrapArray<RE::BSScript::Variable> &a_dst) const override {
-        a_dst.resize(static_cast<std::uint32_t>(vars_.size()));
-        for (std::size_t i = 0; i < vars_.size(); ++i) {
-            a_dst[static_cast<std::uint32_t>(i)] = vars_[i];
-        }
-        return true;
-    }
-
-  private:
-    std::vector<RE::BSScript::Variable> vars_;
-};
-
-void EnqueueResumableWork(std::function<void()> job) {
-    static auto *queue = new skyrim_wasm::SerialWorkQueue();
-    queue->Enqueue(std::move(job));
-}
-
-void DispatchResumableCall(const std::shared_ptr<ResumableExecContext> &rctx);
-
-int32_t ExecuteResumableStepSync(const std::shared_ptr<ResumableExecContext> &rctx,
-                                 int32_t resume_dst_local,
-                                 const skyrim_wasm::runtime::PreparedGuest::ScalarValue *resume_val,
-                                 skyrim_wasm::runtime::PreparedGuest::ScalarValue &out_return) {
-    struct Scope {
-        const G04InvocationContext *prev_ctx;
-        std::uint32_t prev_self;
-        const void *prev_obj;
-        ResumableExecContext *prev_rctx;
-        std::vector<RE::BSTSmartPointer<RE::BSScript::Array>> prev_arrays;
-        std::vector<RE::BSTSmartPointer<RE::BSScript::Object>> prev_objects;
-        ResumableExecContext *cur_rctx;
-
-        ~Scope() {
-            t_sync_arrays.swap(cur_rctx->arrays);
-            t_sync_objects.swap(cur_rctx->objects);
-            t_sync_arrays.swap(prev_arrays);
-            t_sync_objects.swap(prev_objects);
-            t_sync_ctx = prev_ctx;
-            t_sync_self_form_id = prev_self;
-            t_sync_self_obj = prev_obj;
-            t_sync_resumable_ctx = prev_rctx;
-        }
-    } scope{
-        t_sync_ctx,           t_sync_self_form_id,      t_sync_self_obj,
-        t_sync_resumable_ctx, std::move(t_sync_arrays), std::move(t_sync_objects),
-        rctx.get(),
-    };
-
-    t_sync_arrays.swap(rctx->arrays);
-    t_sync_objects.swap(rctx->objects);
-    t_sync_ctx = &rctx->sync_ctx;
-    t_sync_self_form_id = rctx->self_form_id;
-    t_sync_self_obj = rctx->self_obj_raw;
-    t_sync_resumable_ctx = rctx.get();
-    rctx->pending.active = false;
-
-    auto cb = BuildG08HostCallbacks();
-    cb.suspend_call = &G08SuspendCallCallback;
-    return rctx->guest->invokeResumableStep(rctx->memory_snapshot, rctx->state_ptr,
-                                            rctx->initial_args, resume_dst_local, resume_val,
-                                            rctx->return_kind, out_return, &cb);
-}
-
-class ResumableCallbackFunctor final : public RE::BSScript::IStackCallbackFunctor {
-  public:
-    explicit ResumableCallbackFunctor(std::shared_ptr<ResumableExecContext> rctx)
-        : rctx_(std::move(rctx)) {
-    }
-
-    void operator()(RE::BSScript::Variable a_result) override {
-        auto rctx = rctx_;
-        if (!rctx) {
-            return;
-        }
-
-        RestoreSelfUninitializedIfNeeded(*rctx);
-
-        if (rctx->epoch != g_world_epoch.load(std::memory_order_acquire)) {
-            return;
-        }
-        skyrim_wasm::runtime::PreparedGuest::ScalarValue sv{};
-        sv.kind = rctx->pending.ret_kind;
-        switch (sv.kind) {
-        case skyrim_wasm::runtime::PreparedGuest::ScalarKind::Int: {
-            const std::int32_t v = a_result.IsInt() ? a_result.GetSInt() : 0;
-            std::memcpy(&sv.raw_bits, &v, sizeof(v));
-            break;
-        }
-        case skyrim_wasm::runtime::PreparedGuest::ScalarKind::Float: {
-            const float v = a_result.IsFloat() ? a_result.GetFloat() : 0.0f;
-            std::memcpy(&sv.raw_bits, &v, sizeof(v));
-            break;
-        }
-        case skyrim_wasm::runtime::PreparedGuest::ScalarKind::Bool:
-            sv.raw_bits = (a_result.IsBool() && a_result.GetBool()) ? 1U : 0U;
-            break;
-        case skyrim_wasm::runtime::PreparedGuest::ScalarKind::String:
-            if (a_result.IsString()) {
-                const auto s = a_result.GetString();
-                sv.str_value.assign(s.data(), s.size());
-            }
-            break;
-        case skyrim_wasm::runtime::PreparedGuest::ScalarKind::Object:
-            if (a_result.IsObject()) {
-#pragma push_macro("GetObject")
-#undef GetObject
-                auto obj = a_result.GetObject();
-#pragma pop_macro("GetObject")
-                if (obj) {
-                    rctx->objects.push_back(std::move(obj));
-                    sv.raw_bits = static_cast<std::uint32_t>(rctx->objects.size());
-                }
-            }
-            break;
-        case skyrim_wasm::runtime::PreparedGuest::ScalarKind::Array:
-            if (a_result.IsArray()) {
-                auto arr = a_result.GetArray();
-                if (arr) {
-                    rctx->arrays.push_back(std::move(arr));
-                    sv.raw_bits = static_cast<std::uint32_t>(rctx->arrays.size());
-                }
-            }
-            break;
-        case skyrim_wasm::runtime::PreparedGuest::ScalarKind::None:
-            break;
-        }
-
-        const std::int32_t dst_local = rctx->pending.dst_local;
-        EnqueueResumableWork([rctx, dst_local, sv = std::move(sv)]() mutable {
-            if (rctx->epoch != g_world_epoch.load(std::memory_order_acquire)) {
-                return;
-            }
-            try {
-                skyrim_wasm::runtime::PreparedGuest::ScalarValue out_return{};
-                const int32_t status = ExecuteResumableStepSync(rctx, dst_local, &sv, out_return);
-                if (status == 0) {
-                    FinishResumableStack(*rctx, out_return);
-                } else if (rctx->pending.active) {
-                    DispatchResumableCall(rctx);
-                } else {
-                    AbortResumableStack(*rctx, "suspended without pending call");
-                }
-            } catch (const std::exception &err) {
-                AbortResumableStack(*rctx, err.what());
-            }
-        });
-    }
-
-    bool CanSave() const override {
+    const std::size_t state_ptr = entry.resumable_state_ptr;
+    const std::size_t slot_count = self->total_entries;
+    const std::size_t needed_bytes = state_ptr + 12 + slot_count * 4;
+    if (needed_bytes > memory_snapshot.size()) {
         return false;
     }
 
-    void SetObject(const RE::BSTSmartPointer<RE::BSScript::Object> &) override {
+    std::uint32_t next_ip = 0;
+    std::memcpy(&next_ip, memory_snapshot.data() + state_ptr, sizeof(next_ip));
+    if (next_ip == 0 || static_cast<std::size_t>(next_ip - 1) >= entry.step_bit_offsets.size()) {
+        return false;
     }
+    const std::uint32_t suspend_ip = next_ip - 1;
 
-  private:
-    std::shared_ptr<ResumableExecContext> rctx_;
-};
-
-template <typename Fn> class ResumableTaskDelegate final : public SKSETaskInterface::TaskDelegate {
-  public:
-    explicit ResumableTaskDelegate(Fn fn) : fn_(std::move(fn)) {
-    }
-
-    void Run() override {
-        fn_();
-    }
-
-    void Dispose() override {
-        delete this;
-    }
-
-  private:
-    Fn fn_;
-};
-
-void DispatchResumableCall(const std::shared_ptr<ResumableExecContext> &rctx) {
-    if (g_task_interface == nullptr ||
-        rctx->epoch != g_world_epoch.load(std::memory_order_acquire)) {
-        AbortResumableStack(*rctx, "stale epoch or missing task interface");
-        return;
-    }
-    g_task_interface->AddTask(new ResumableTaskDelegate([rctx]() {
-        if (rctx->epoch != g_world_epoch.load(std::memory_order_acquire)) {
-            return;
+    for (std::uint32_t i = 0; i < self->total_entries; ++i) {
+        std::uint32_t raw_bits = 0;
+        std::memcpy(&raw_bits,
+                    memory_snapshot.data() + state_ptr + 12 + static_cast<std::size_t>(i) * 4,
+                    sizeof(raw_bits));
+        auto &slot_var = re_frame->GetStackFrameVariable(i, frame_page);
+        const std::uint64_t slot_raw_type = self->desc_entries[i].raw_type;
+        skyrim_wasm::runtime::PreparedGuest::ScalarKind slot_kind{};
+        if (!ToScalarKind(slot_raw_type, slot_kind)) {
+            return false;
         }
-        auto *vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
-        if (vm == nullptr) {
-            AbortResumableStack(*rctx, "missing VirtualMachine");
-            return;
+        switch (slot_kind) {
+        case skyrim_wasm::runtime::PreparedGuest::ScalarKind::Int: {
+            std::int32_t v = 0;
+            std::memcpy(&v, &raw_bits, sizeof(v));
+            slot_var.SetSInt(v);
+            break;
         }
-        RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> cb_ptr(
-            new ResumableCallbackFunctor(rctx));
-        const RE::BSFixedString fn_bs(rctx->pending.fn_name.c_str());
-        const RE::BSFixedString cls_bs(rctx->pending.is_static ? rctx->pending.class_name.c_str()
-                                                               : "");
-        const int32_t rk = rctx->pending.receiver_kind;
-        const bool is_prop_get = (!rctx->pending.is_static && (rk == 4 || rk == 5 || rk == 6));
-        RE::BSTSmartPointer<RE::BSScript::Object> target;
-        RE::BSTSmartPointer<RE::BSScript::IFunction> target_fn;
-        if (rctx->pending.is_static) {
-            RE::BSTSmartPointer<RE::BSScript::ObjectTypeInfo> cls_type;
-            if (vm->GetScriptObjectType1(cls_bs, cls_type) && cls_type) {
-                target_fn = FindCallableFunction(cls_type.get(), {}, fn_bs, true);
-            }
-        } else {
-            if (rk == 0 || rk == 2 || rk == 4) {
-                target = rctx->self_obj;
-            } else if (rk == 3 || rk == 6) {
-                const std::size_t idx =
-                    (rctx->pending.member_or_obj > 0)
-                        ? static_cast<std::size_t>(rctx->pending.member_or_obj - 1)
-                        : static_cast<std::size_t>(-1);
-                if (idx < rctx->objects.size()) {
-                    target = rctx->objects[idx];
-                }
-            } else if ((rk == 1 || rk == 5) && rctx->self_obj && rctx->pending.member_or_obj >= 2) {
-                const auto *mem_var = reinterpret_cast<const RE::BSScript::Variable *>(
-                    reinterpret_cast<const std::byte *>(rctx->self_obj.get()) + 0x30 +
-                    static_cast<std::size_t>(rctx->pending.member_or_obj - 2) *
-                        sizeof(RE::BSScript::Variable));
-                if (mem_var->IsObject()) {
-#pragma push_macro("GetObject")
-#undef GetObject
-                    target = mem_var->GetObject();
-#pragma pop_macro("GetObject")
-                }
-            }
-            if (!target) {
-                // Calling a method or reading a property on None in Papyrus returns None/0/false.
-                (*cb_ptr)(RE::BSScript::Variable());
-                return;
-            }
-            if (!is_prop_get) {
-                target_fn =
-                    FindCallableFunction(target->GetTypeInfo(), target->currentState, fn_bs, false);
-            }
+        case skyrim_wasm::runtime::PreparedGuest::ScalarKind::Float: {
+            float v = 0.0f;
+            std::memcpy(&v, &raw_bits, sizeof(v));
+            slot_var.SetFloat(v);
+            break;
         }
-
-        std::vector<RE::BSScript::Variable> arg_vars;
-        arg_vars.resize(rctx->pending.args.size());
-        for (std::size_t i = 0; i < rctx->pending.args.size(); ++i) {
-            const auto &a = rctx->pending.args[i];
-            RE::BSScript::TypeInfo param_type;
-            if (target_fn && i < target_fn->GetParamCount()) {
-                RE::BSFixedString param_name;
-                target_fn->GetParam(static_cast<std::uint32_t>(i), param_name, param_type);
-            }
-            switch (a.kind) {
-            case skyrim_wasm::runtime::PreparedGuest::NativeArg::Kind::Int: {
-                std::int32_t v = 0;
-                std::memcpy(&v, &a.raw_bits, sizeof(v));
-                arg_vars[i].SetSInt(v);
-                break;
-            }
-            case skyrim_wasm::runtime::PreparedGuest::NativeArg::Kind::Float: {
-                float v = 0.0f;
-                std::memcpy(&v, &a.raw_bits, sizeof(v));
-                arg_vars[i].SetFloat(v);
-                break;
-            }
-            case skyrim_wasm::runtime::PreparedGuest::NativeArg::Kind::Bool:
-                arg_vars[i].SetBool(a.raw_bits != 0);
-                break;
-            case skyrim_wasm::runtime::PreparedGuest::NativeArg::Kind::String:
-                arg_vars[i].SetString(a.str);
-                break;
-            case skyrim_wasm::runtime::PreparedGuest::NativeArg::Kind::Object: {
-                const std::size_t idx = (a.raw_bits > 0) ? static_cast<std::size_t>(a.raw_bits - 1)
-                                                         : static_cast<std::size_t>(-1);
-                RE::BSTSmartPointer<RE::BSScript::Object> obj;
-                if (idx < rctx->objects.size()) {
-                    obj = rctx->objects[idx];
-                }
-                SetObjectWithType(vm, arg_vars[i], obj, param_type);
-                break;
-            }
-            case skyrim_wasm::runtime::PreparedGuest::NativeArg::Kind::Array: {
-                const auto handle = static_cast<std::int32_t>(a.raw_bits);
-                if (handle > 0) {
-                    const auto idx = static_cast<std::size_t>(handle - 1);
-                    if (idx < rctx->arrays.size() && rctx->arrays[idx]) {
-                        arg_vars[i].SetArray(rctx->arrays[idx]);
-                    } else {
-                        arg_vars[i].SetNone();
-                    }
-                } else if (handle < 0 && rctx->self_obj &&
-                           static_cast<std::uint32_t>(-handle) >= 2) {
-                    const auto *mem_var = reinterpret_cast<const RE::BSScript::Variable *>(
-                        reinterpret_cast<const std::byte *>(rctx->self_obj.get()) + 0x30 +
-                        static_cast<std::size_t>(-handle - 2) * sizeof(RE::BSScript::Variable));
-                    if (mem_var->IsArray()) {
-                        // Copy directly instead of calling SetArray(mem_var->GetArray()):
-                        // CommonLibSSE-NG's Variable::SetArray dereferences the array pointer
-                        // unconditionally, which crashes when a member array holds None.
-                        arg_vars[i] = *mem_var;
-                    } else {
-                        arg_vars[i].SetNone();
-                    }
-                } else {
-                    arg_vars[i].SetNone();
-                }
-                break;
-            }
-            default:
-                if (param_type.IsObject()) {
-                    SetObjectWithType(vm, arg_vars[i], {}, param_type);
-                } else {
-                    arg_vars[i].SetNone();
-                }
-                break;
-            }
-        }
-        ResumableFunctionArgs fn_args(std::move(arg_vars));
-        bool dispatched = false;
-        if (rctx->pending.is_static) {
-            dispatched = vm->DispatchStaticCall(cls_bs, fn_bs, &fn_args, cb_ptr);
-        } else {
-            auto dispatch_method_on_target = [&](const RE::BSFixedString &method_name) -> bool {
-                // A resumable function invoked inside OnInit executes while self_obj->initialized
-                // is still 0. OpenPapyrus stalls child kNormal stacks on kObjectInit unless
-                // initialized is set, deadlocking OnInit. Allow this child call through and
-                // restore initialized = 0 when the callback or error path completes.
-                if (rctx->self_obj != nullptr && target.get() == rctx->self_obj.get() &&
-                    target->constructed != 0 && target->initialized == 0) {
-                    target->initialized = 1;
-                    rctx->restore_uninitialized.store(true, std::memory_order_release);
-                }
-
-                const bool ok = vm->DispatchMethodCall1(target, method_name, &fn_args, cb_ptr);
-                if (!ok) {
-                    RestoreSelfUninitializedIfNeeded(*rctx);
-                }
-
-                return ok;
-            };
-            if (is_prop_get) {
-                const std::uint32_t prop_hash = HashPropNameLower(rctx->pending.fn_name.c_str());
-                if (prop_hash == HashPropNameLower("value")) {
-                    if (auto *global = static_cast<RE::TESGlobal *>(
-                            target->Resolve(static_cast<RE::VMTypeID>(RE::FormType::Global)))) {
-                        RE::BSScript::Variable gv;
-                        gv.SetFloat(global->value);
-                        (*cb_ptr)(gv);
-                        return;
-                    }
-                }
-                if (const auto *prop_var = target->GetProperty(fn_bs)) {
-                    (*cb_ptr)(*prop_var);
-                    return;
-                }
-                const auto *ti = target->GetTypeInfo();
-                while (ti != nullptr) {
-                    const auto pcount = ti->GetNumProperties();
-                    const auto *props = ti->GetPropertyIter();
-                    if (props != nullptr) {
-                        for (std::uint32_t pi = 0; pi < pcount; ++pi) {
-                            if (HashPropNameLower(props[pi].name.c_str()) == prop_hash) {
-                                const std::int32_t auto_idx =
-                                    static_cast<std::int32_t>(props[pi].info.autoVarIndex);
-                                if (auto_idx >= 0) {
-                                    const auto *var =
-                                        reinterpret_cast<const RE::BSScript::Variable *>(
-                                            reinterpret_cast<const std::byte *>(target.get()) +
-                                            0x30 +
-                                            static_cast<std::size_t>(auto_idx) *
-                                                sizeof(RE::BSScript::Variable));
-                                    (*cb_ptr)(*var);
-                                    return;
-                                }
-                                if (const auto *getter = props[pi].info.getFunction.get()) {
-                                    // CommonLibSSE-NG v3.7.0 declares GetPropertyValue's 3rd
-                                    // parameter as Variable&, but Skyrim SE/AE and OpenPapyrus
-                                    // 1.1.4 take BSTSmartPointer<IStackCallbackFunctor>& at
-                                    // IVirtualMachine vtable slot 0x21 (0x23 on VR).
-                                    if (rctx->self_obj != nullptr &&
-                                        target.get() == rctx->self_obj.get() &&
-                                        target->constructed != 0 && target->initialized == 0) {
-                                        target->initialized = 1;
-                                        rctx->restore_uninitialized.store(
-                                            true, std::memory_order_release);
-                                    }
-                                    using GetPropertyValueAsyncFn = bool (*)(
-                                        RE::BSScript::IVirtualMachine *,
-                                        RE::BSTSmartPointer<RE::BSScript::Object> &, const char *,
-                                        RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> &);
-                                    auto *ivm = static_cast<RE::BSScript::IVirtualMachine *>(vm);
-                                    auto **vtable = *reinterpret_cast<void ***>(ivm);
-                                    const std::size_t vtable_slot =
-                                        REL::Module::IsVR() ? 0x23U : 0x21U;
-                                    const auto get_prop_async =
-                                        reinterpret_cast<GetPropertyValueAsyncFn>(
-                                            vtable[vtable_slot]);
-                                    dispatched = get_prop_async(
-                                        ivm, target, rctx->pending.fn_name.c_str(), cb_ptr);
-                                    if (!dispatched) {
-                                        RestoreSelfUninitializedIfNeeded(*rctx);
-                                        char log_buf[256]{};
-                                        std::snprintf(log_buf, sizeof(log_buf),
-                                                      "Skyrim-Wasm: prop_get dispatch failed "
-                                                      "%s.%s getter=%s native=%d.\n",
-                                                      ti->GetName(), rctx->pending.fn_name.c_str(),
-                                                      getter->GetName().c_str(),
-                                                      getter->GetIsNative() ? 1 : 0);
-                                        WriteLog(log_buf);
-                                    }
-                                    goto prop_get_done;
-                                }
-                            }
-                        }
-                    }
-                    ti = ti->GetParent();
-                }
-                // Missing/unreadable property returns None/0/false instead of aborting the stack.
-                (*cb_ptr)(RE::BSScript::Variable());
-                return;
-            prop_get_done:;
+        case skyrim_wasm::runtime::PreparedGuest::ScalarKind::Bool:
+            slot_var.SetBool(raw_bits != 0);
+            break;
+        case skyrim_wasm::runtime::PreparedGuest::ScalarKind::String: {
+            const std::size_t off = static_cast<std::size_t>(raw_bits >> 16);
+            const std::size_t len = static_cast<std::size_t>(raw_bits & 0xFFFFU);
+            if (len == 0) {
+                slot_var.SetString(std::string_view{});
             } else {
-                dispatched = dispatch_method_on_target(fn_bs);
+                if (off + len > memory_snapshot.size()) {
+                    return false;
+                }
+                slot_var.SetString(std::string_view(
+                    reinterpret_cast<const char *>(memory_snapshot.data() + off), len));
             }
+            break;
         }
-        if (!dispatched) {
-            char err_buf[256]{};
-            std::snprintf(err_buf, sizeof(err_buf),
-                          "VM DispatchCall failed (%s.%s, static=%d, rk=%d)",
-                          rctx->pending.class_name.c_str(), rctx->pending.fn_name.c_str(),
-                          rctx->pending.is_static ? 1 : 0, rctx->pending.receiver_kind);
-            AbortResumableStack(*rctx, err_buf);
+        case skyrim_wasm::runtime::PreparedGuest::ScalarKind::Object: {
+            auto obj = ResolveObjectPtr(static_cast<std::int32_t>(raw_bits));
+            const RE::BSScript::TypeInfo slot_type(
+                static_cast<RE::BSScript::TypeInfo::RawType>(slot_raw_type));
+            SetObjectWithType(re_vm, slot_var, obj, slot_type);
+            break;
         }
-    }));
+        case skyrim_wasm::runtime::PreparedGuest::ScalarKind::Array: {
+            auto arr = ResolveArrayPtr(static_cast<std::int32_t>(raw_bits));
+            if (arr) {
+                slot_var.SetArray(std::move(arr));
+            } else {
+                const RE::BSScript::TypeInfo slot_type(
+                    static_cast<RE::BSScript::TypeInfo::RawType>(slot_raw_type));
+                slot_var = RE::BSScript::Variable(slot_type);
+            }
+            break;
+        }
+        case skyrim_wasm::runtime::PreparedGuest::ScalarKind::None:
+            slot_var.SetNone();
+            break;
+        }
+    }
+
+    re_frame->instructionPointer = entry.step_bit_offsets[suspend_ip];
+    return true;
 }
 #endif
 
@@ -4417,26 +3895,36 @@ std::uint32_t HookedScriptFunctionCall(skyrim_wasm::ScriptFunctionView *self,
 #else
         skyrim_wasm::IsFunctionAllowed(g_selection_config, metadata.script, metadata.function)) {
 #endif
+#if defined(SKYRIM_WASM_USE_COMMONLIB)
+        auto *re_frame = reinterpret_cast<RE::BSScript::StackFrame *>(
+            const_cast<skyrim_wasm::StackFrameView *>(stack->top));
+        const std::uint32_t frame_page = re_frame->GetPageForFrame();
+#else
         const auto *frame_vars = reinterpret_cast<const skyrim_wasm::VariableView *>(
             reinterpret_cast<const std::byte *>(stack->top) + sizeof(skyrim_wasm::StackFrameView));
+#endif
         std::vector<skyrim_wasm::runtime::PreparedGuest::ScalarValue> args;
         args.reserve(self->parameter_count);
         bool args_ok = true;
         for (std::uint16_t i = 0; i < self->parameter_count; ++i) {
+#if defined(SKYRIM_WASM_USE_COMMONLIB)
+            const auto &re_var = re_frame->GetStackFrameVariable(i, frame_page);
+            const auto *var_view = reinterpret_cast<const skyrim_wasm::VariableView *>(&re_var);
+#else
+            const auto *var_view = &frame_vars[i];
+#endif
             skyrim_wasm::runtime::PreparedGuest::ScalarKind arg_kind{};
-            if (!ToScalarKind(frame_vars[i].raw_type, arg_kind)) {
+            if (!ToScalarKind(var_view->raw_type, arg_kind)) {
                 args_ok = false;
                 break;
             }
             skyrim_wasm::runtime::PreparedGuest::ScalarValue sv{};
             sv.kind = arg_kind;
-            sv.raw_bits = static_cast<std::uint32_t>(frame_vars[i].raw_value);
+            sv.raw_bits = static_cast<std::uint32_t>(var_view->raw_value);
             if (arg_kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::String) {
 #if defined(SKYRIM_WASM_USE_COMMONLIB)
-                const auto *re_var =
-                    reinterpret_cast<const RE::BSScript::Variable *>(&frame_vars[i]);
-                if (re_var->IsString()) {
-                    const auto s = re_var->GetString();
+                if (re_var.IsString()) {
+                    const auto s = re_var.GetString();
                     sv.str_value.assign(s.data(), s.size());
                 }
 #endif
@@ -4452,148 +3940,11 @@ std::uint32_t HookedScriptFunctionCall(skyrim_wasm::ScriptFunctionView *self,
                 BatchLog(self->object_name, self->name, entry.is_resumable ? "RESUME" : "SYNC");
             }
 #endif
-#if defined(SKYRIM_WASM_USE_COMMONLIB)
-            if (entry.is_resumable && entry.guest != nullptr &&
-                g_attempt_function_return != nullptr && g_task_interface != nullptr) {
-                try {
-                    auto rctx = std::make_shared<ResumableExecContext>();
-                    rctx->guest = entry.guest;
-                    rctx->script_name = self->object_name != nullptr ? self->object_name : "?";
-                    rctx->fn_name = self->name != nullptr ? self->name : "?";
-                    rctx->vm = vm;
-                    rctx->stack = stack;
-                    rctx->stack_ref.reset(reinterpret_cast<RE::BSScript::Stack *>(stack));
-                    rctx->stack_id = stack->stack_id;
-                    rctx->return_type = self->return_type;
-                    rctx->return_kind = return_kind;
-                    rctx->epoch = g_world_epoch.load(std::memory_order_acquire);
-                    rctx->state_ptr = entry.resumable_state_ptr;
-                    rctx->sync_ctx.vm = vm;
-                    rctx->sync_ctx.stack = stack;
-                    rctx->sync_ctx.stack_id = stack->stack_id;
-                    rctx->sync_ctx.epoch = rctx->epoch;
-                    rctx->initial_args = args;
-
-                    if (stack->top != nullptr && stack->top->self.raw_type != 0 &&
-                        stack->top->self.raw_value != 0) {
-                        const auto *obj = reinterpret_cast<const skyrim_wasm::ScriptObjectView *>(
-                            stack->top->self.raw_value);
-                        rctx->self_obj_raw = obj;
-                        rctx->self_obj.reset(const_cast<RE::BSScript::Object *>(
-                            reinterpret_cast<const RE::BSScript::Object *>(obj)));
-                        if (obj->handle != 0 && obj->handle != 0x0000FFFF00000000ULL) {
-                            rctx->self_form_id =
-                                static_cast<std::uint32_t>(obj->handle & 0xFFFFFFFFULL);
-                        }
-                    }
-
-                    for (std::uint16_t i = 0; i < self->parameter_count; ++i) {
-                        if (rctx->initial_args[i].kind ==
-                            skyrim_wasm::runtime::PreparedGuest::ScalarKind::Object) {
-                            const auto *re_var =
-                                reinterpret_cast<const RE::BSScript::Variable *>(&frame_vars[i]);
-                            if (re_var->IsObject()) {
-#pragma push_macro("GetObject")
-#undef GetObject
-                                auto obj = re_var->GetObject();
-#pragma pop_macro("GetObject")
-                                if (obj) {
-                                    rctx->objects.push_back(std::move(obj));
-                                    rctx->initial_args[i].raw_bits =
-                                        static_cast<std::uint32_t>(rctx->objects.size());
-                                }
-                            } else {
-                                rctx->initial_args[i].raw_bits = 0;
-                            }
-                        } else if (rctx->initial_args[i].kind ==
-                                   skyrim_wasm::runtime::PreparedGuest::ScalarKind::Array) {
-                            const auto *re_var =
-                                reinterpret_cast<const RE::BSScript::Variable *>(&frame_vars[i]);
-                            if (re_var->IsArray()) {
-                                auto arr = re_var->GetArray();
-                                if (arr) {
-                                    rctx->arrays.push_back(std::move(arr));
-                                    rctx->initial_args[i].raw_bits =
-                                        static_cast<std::uint32_t>(rctx->arrays.size());
-                                }
-                            } else {
-                                rctx->initial_args[i].raw_bits = 0;
-                            }
-                        }
-                    }
-
-                    skyrim_wasm::runtime::PreparedGuest::ScalarValue out_return{};
-                    const int32_t status = ExecuteResumableStepSync(rctx, -1, nullptr, out_return);
-                    if (status == 0) {
-                        if (return_kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::None) {
-                            stack->return_value.raw_type = 0;
-                            stack->return_value.raw_value = 0;
-                        } else if (return_kind ==
-                                   skyrim_wasm::runtime::PreparedGuest::ScalarKind::String) {
-                            auto *re_ret =
-                                reinterpret_cast<RE::BSScript::Variable *>(&stack->return_value);
-                            re_ret->SetString(out_return.str_value);
-                        } else if (return_kind ==
-                                   skyrim_wasm::runtime::PreparedGuest::ScalarKind::Object) {
-                            auto *re_ret =
-                                reinterpret_cast<RE::BSScript::Variable *>(&stack->return_value);
-                            const std::size_t idx =
-                                (out_return.raw_bits > 0)
-                                    ? static_cast<std::size_t>(out_return.raw_bits - 1)
-                                    : static_cast<std::size_t>(-1);
-                            RE::BSTSmartPointer<RE::BSScript::Object> obj;
-                            if (idx < rctx->objects.size()) {
-                                obj = rctx->objects[idx];
-                            }
-                            const RE::BSScript::TypeInfo ret_type(
-                                static_cast<RE::BSScript::TypeInfo::RawType>(self->return_type));
-                            SetObjectWithType(
-                                reinterpret_cast<RE::BSScript::Internal::VirtualMachine *>(vm),
-                                *re_ret, obj, ret_type);
-                        } else if (return_kind ==
-                                   skyrim_wasm::runtime::PreparedGuest::ScalarKind::Array) {
-                            auto *re_ret =
-                                reinterpret_cast<RE::BSScript::Variable *>(&stack->return_value);
-                            const std::size_t idx =
-                                (out_return.raw_bits > 0)
-                                    ? static_cast<std::size_t>(out_return.raw_bits - 1)
-                                    : static_cast<std::size_t>(-1);
-                            if (idx < rctx->arrays.size() && rctx->arrays[idx]) {
-                                re_ret->SetArray(rctx->arrays[idx]);
-                            } else {
-                                re_ret->SetNone();
-                            }
-                        } else {
-                            stack->return_value.raw_type = self->return_type;
-                            stack->return_value.raw_value =
-                                (return_kind ==
-                                 skyrim_wasm::runtime::PreparedGuest::ScalarKind::Bool)
-                                    ? (out_return.raw_bits != 0 ? 1ULL : 0ULL)
-                                    : static_cast<std::uint64_t>(out_return.raw_bits);
-                        }
-#ifdef SKYRIM_BATCH_VALIDATION
-                        BatchLog(self->object_name, self->name, "DONE");
-#endif
-                        return skyrim_wasm::kCallResultCompleted;
-                    }
-                    if (!rctx->pending.active) {
-                        return skyrim_wasm::kCallResultFailedAbort;
-                    }
-                    EnterWaitingOnLatent(vm, stack);
-                    DispatchResumableCall(rctx);
-                    return skyrim_wasm::kCallResultInProgress;
-                } catch (const std::exception &err) {
-                    char message[512]{};
-                    std::snprintf(message, sizeof(message),
-                                  "Skyrim-Wasm: Resumable %s.%s failed: %s\n", self->object_name,
-                                  self->name, err.what());
-                    WriteLog(message);
-                    return skyrim_wasm::kCallResultFailedAbort;
-                }
-            }
-#endif
-            const auto guest = entry.guest;
-            if (guest != nullptr) {
+            const bool can_run = entry.guest != nullptr &&
+                                 (!entry.is_resumable || (stack->top->size >= self->total_entries &&
+                                                          !entry.step_bit_offsets.empty()));
+            if (can_run) {
+                bool osr_handoff = false;
                 try {
                     std::uint32_t self_form_id = 0;
                     const void *self_obj = nullptr;
@@ -4608,12 +3959,16 @@ std::uint32_t HookedScriptFunctionCall(skyrim_wasm::ScriptFunctionView *self,
                     }
 
                     G04InvocationContext sync_ctx{};
+                    sync_ctx.vm = vm;
+                    sync_ctx.stack = stack;
+                    sync_ctx.stack_id = stack->stack_id;
                     sync_ctx.epoch = g_world_epoch.load(std::memory_order_acquire);
 
                     struct SyncScope {
                         const G04InvocationContext *prev_ctx;
                         std::uint32_t prev_self;
                         const void *prev_obj;
+                        bool prev_osr_suspended;
 #if defined(SKYRIM_WASM_USE_COMMONLIB)
                         std::vector<RE::BSTSmartPointer<RE::BSScript::Array>> prev_arrays;
                         std::vector<RE::BSTSmartPointer<RE::BSScript::Object>> prev_objects;
@@ -4623,6 +3978,7 @@ std::uint32_t HookedScriptFunctionCall(skyrim_wasm::ScriptFunctionView *self,
                             t_sync_ctx = prev_ctx;
                             t_sync_self_form_id = prev_self;
                             t_sync_self_obj = prev_obj;
+                            t_osr_suspended = prev_osr_suspended;
 #if defined(SKYRIM_WASM_USE_COMMONLIB)
                             t_sync_arrays.swap(prev_arrays);
                             t_sync_objects.swap(prev_objects);
@@ -4632,6 +3988,7 @@ std::uint32_t HookedScriptFunctionCall(skyrim_wasm::ScriptFunctionView *self,
                         t_sync_ctx,
                         t_sync_self_form_id,
                         t_sync_self_obj,
+                        t_osr_suspended,
 #if defined(SKYRIM_WASM_USE_COMMONLIB)
                         std::move(t_sync_arrays),
                         std::move(t_sync_objects),
@@ -4641,17 +3998,17 @@ std::uint32_t HookedScriptFunctionCall(skyrim_wasm::ScriptFunctionView *self,
                     t_sync_ctx = &sync_ctx;
                     t_sync_self_form_id = self_form_id;
                     t_sync_self_obj = self_obj;
+                    t_osr_suspended = false;
 
 #if defined(SKYRIM_WASM_USE_COMMONLIB)
                     for (std::uint16_t i = 0; i < self->parameter_count; ++i) {
                         if (args[i].kind ==
                             skyrim_wasm::runtime::PreparedGuest::ScalarKind::Object) {
-                            const auto *re_var =
-                                reinterpret_cast<const RE::BSScript::Variable *>(&frame_vars[i]);
-                            if (re_var->IsObject()) {
+                            const auto &re_var = re_frame->GetStackFrameVariable(i, frame_page);
+                            if (re_var.IsObject()) {
 #pragma push_macro("GetObject")
 #undef GetObject
-                                auto obj = re_var->GetObject();
+                                auto obj = re_var.GetObject();
 #pragma pop_macro("GetObject")
                                 args[i].raw_bits =
                                     static_cast<std::uint32_t>(InternObjectPtr(obj.get()));
@@ -4660,11 +4017,10 @@ std::uint32_t HookedScriptFunctionCall(skyrim_wasm::ScriptFunctionView *self,
                             }
                         } else if (args[i].kind ==
                                    skyrim_wasm::runtime::PreparedGuest::ScalarKind::Array) {
-                            const auto *re_var =
-                                reinterpret_cast<const RE::BSScript::Variable *>(&frame_vars[i]);
-                            if (re_var->IsArray()) {
+                            const auto &re_var = re_frame->GetStackFrameVariable(i, frame_page);
+                            if (re_var.IsArray()) {
                                 args[i].raw_bits =
-                                    static_cast<std::uint32_t>(InternArrayPtr(re_var->GetArray()));
+                                    static_cast<std::uint32_t>(InternArrayPtr(re_var.GetArray()));
                             } else {
                                 args[i].raw_bits = 0;
                             }
@@ -4672,79 +4028,91 @@ std::uint32_t HookedScriptFunctionCall(skyrim_wasm::ScriptFunctionView *self,
                     }
 #endif
 
-                    const auto g08_callbacks = BuildG08HostCallbacks();
-                    const auto t_start = std::chrono::steady_clock::now();
-                    const auto timed = guest->invokeScalarTimed(args, return_kind, &g08_callbacks);
-                    const auto t_end = std::chrono::steady_clock::now();
-                    const auto total_ns = static_cast<std::uint64_t>(
-                        std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t_start)
-                            .count());
-
-                    if (return_kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::None) {
-                        stack->return_value.raw_type = 0;
-                        stack->return_value.raw_value = 0;
-                    } else if (return_kind ==
-                               skyrim_wasm::runtime::PreparedGuest::ScalarKind::String) {
+                    auto g08_callbacks = BuildG08HostCallbacks();
+                    if (entry.is_resumable) {
 #if defined(SKYRIM_WASM_USE_COMMONLIB)
-                        auto *re_ret =
-                            reinterpret_cast<RE::BSScript::Variable *>(&stack->return_value);
-                        re_ret->SetString(timed.value.str_value);
+                        g08_callbacks.suspend_call = &G08OsrSuspendCallback;
+                        std::vector<std::uint8_t> memory_snapshot;
+                        skyrim_wasm::runtime::PreparedGuest::ScalarValue out_return{};
+                        const int32_t status = entry.guest->invokeResumableStep(
+                            memory_snapshot, entry.resumable_state_ptr, args, -1, nullptr,
+                            return_kind, out_return, &g08_callbacks);
+                        if (status == 0) {
+                            WriteG08ReturnValue(vm, stack, self->return_type, return_kind,
+                                                out_return);
+#ifdef SKYRIM_BATCH_VALIDATION
+                            if (fixture) {
+                                BatchLog(self->object_name, self->name, "DONE");
+                            }
 #endif
-                    } else if (return_kind ==
-                               skyrim_wasm::runtime::PreparedGuest::ScalarKind::Object) {
-#if defined(SKYRIM_WASM_USE_COMMONLIB)
-                        auto *re_ret =
-                            reinterpret_cast<RE::BSScript::Variable *>(&stack->return_value);
-                        auto obj =
-                            ResolveObjectPtr(static_cast<std::int32_t>(timed.value.raw_bits));
-                        const RE::BSScript::TypeInfo ret_type(
-                            static_cast<RE::BSScript::TypeInfo::RawType>(self->return_type));
-                        SetObjectWithType(
-                            reinterpret_cast<RE::BSScript::Internal::VirtualMachine *>(vm), *re_ret,
-                            obj, ret_type);
-#endif
-                    } else if (return_kind ==
-                               skyrim_wasm::runtime::PreparedGuest::ScalarKind::Array) {
-#if defined(SKYRIM_WASM_USE_COMMONLIB)
-                        auto *re_ret =
-                            reinterpret_cast<RE::BSScript::Variable *>(&stack->return_value);
-                        auto arr = ResolveArrayPtr(static_cast<std::int32_t>(timed.value.raw_bits));
-                        if (arr) {
-                            re_ret->SetArray(arr);
-                        } else {
-                            re_ret->SetNone();
+                            return skyrim_wasm::kCallResultCompleted;
                         }
+                        if (status == 1 && t_osr_suspended) {
+                            auto *re_vm =
+                                reinterpret_cast<RE::BSScript::Internal::VirtualMachine *>(vm);
+                            if (MaterializeOsrFrame(self, entry, memory_snapshot, re_frame,
+                                                    frame_page, re_vm)) {
+                                osr_handoff = true;
+                            } else {
+                                char message[256]{};
+                                std::snprintf(
+                                    message, sizeof(message),
+                                    "Skyrim-Wasm: OSR frame materialization failed for %s.%s "
+                                    "(aborting).\n",
+                                    self->object_name != nullptr ? self->object_name : "?",
+                                    self->name != nullptr ? self->name : "?");
+                                WriteLog(message);
+                                return skyrim_wasm::kCallResultFailedAbort;
+                            }
+                        } else {
+                            char message[256]{};
+                            std::snprintf(
+                                message, sizeof(message),
+                                "Skyrim-Wasm: OSR unexpected status=%d suspended=%d for %s.%s "
+                                "(aborting).\n",
+                                status, t_osr_suspended ? 1 : 0,
+                                self->object_name != nullptr ? self->object_name : "?",
+                                self->name != nullptr ? self->name : "?");
+                            WriteLog(message);
+                            return skyrim_wasm::kCallResultFailedAbort;
+                        }
+#else
+                        osr_handoff = true;
 #endif
                     } else {
-                        stack->return_value.raw_type = self->return_type;
-                        stack->return_value.raw_value =
-                            (return_kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::Bool)
-                                ? (timed.value.raw_bits != 0 ? 1ULL : 0ULL)
-                                : static_cast<std::uint64_t>(timed.value.raw_bits);
-                    }
+                        const auto t_start = std::chrono::steady_clock::now();
+                        const auto timed =
+                            entry.guest->invokeScalarTimed(args, return_kind, &g08_callbacks);
+                        const auto t_end = std::chrono::steady_clock::now();
+                        const auto total_ns = static_cast<std::uint64_t>(
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t_start)
+                                .count());
 
-                    if (entry.rust_probe && args.size() == 1 &&
-                        args[0].kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::Int &&
-                        return_kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::Int) {
-                        char message[128]{};
-                        std::snprintf(message, sizeof(message), "SWASM_RUST|RETURN|%d|%d\n",
-                                      static_cast<std::int32_t>(args[0].raw_bits),
-                                      static_cast<std::int32_t>(timed.value.raw_bits));
-                        WriteLog(message);
-                    }
+                        WriteG08ReturnValue(vm, stack, self->return_type, return_kind, timed.value);
+
+                        if (entry.rust_probe && args.size() == 1 &&
+                            args[0].kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::Int &&
+                            return_kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::Int) {
+                            char message[128]{};
+                            std::snprintf(message, sizeof(message), "SWASM_RUST|RETURN|%d|%d\n",
+                                          static_cast<std::int32_t>(args[0].raw_bits),
+                                          static_cast<std::int32_t>(timed.value.raw_bits));
+                            WriteLog(message);
+                        }
 
 #ifdef SKYRIM_BATCH_VALIDATION
-                    if (fixture) {
-                        BatchLog(self->object_name, self->name, "DONE", timed.exec_ns);
-                    }
+                        if (fixture) {
+                            BatchLog(self->object_name, self->name, "DONE", timed.exec_ns);
+                        }
 #endif
-                    if (IsG09BenchmarkEnabled() && args.size() == 1 &&
-                        args[0].kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::Int) {
-                        RecordG09Sample(self->object_name, self->name,
-                                        static_cast<std::int32_t>(args[0].raw_bits), timed.store_ns,
-                                        timed.exec_ns, total_ns);
+                        if (IsG09BenchmarkEnabled() && args.size() == 1 &&
+                            args[0].kind == skyrim_wasm::runtime::PreparedGuest::ScalarKind::Int) {
+                            RecordG09Sample(self->object_name, self->name,
+                                            static_cast<std::int32_t>(args[0].raw_bits),
+                                            timed.store_ns, timed.exec_ns, total_ns);
+                        }
+                        return skyrim_wasm::kCallResultCompleted;
                     }
-                    return skyrim_wasm::kCallResultCompleted;
                 } catch (const std::exception &err) {
                     char message[512]{};
                     std::snprintf(message, sizeof(message),
@@ -4755,6 +4123,9 @@ std::uint32_t HookedScriptFunctionCall(skyrim_wasm::ScriptFunctionView *self,
                 } catch (...) {
                     WriteLog("Skyrim-Wasm: G08 execution failed with unknown error (aborting).\n");
                     return skyrim_wasm::kCallResultFailedAbort;
+                }
+                if (osr_handoff) {
+                    return original(self, stack_ptr, error_logger, vm, in_script_tasklet);
                 }
             }
         }

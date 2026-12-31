@@ -68,6 +68,7 @@ TranslatedEntry CompileBatchFixture(const skyrim_wasm::ScriptFunctionView *self,
                 entry.guest = std::make_shared<PreparedGuest>(plan->wasm);
                 entry.is_resumable = true;
                 entry.resumable_state_ptr = plan->state_ptr;
+                entry.step_bit_offsets = std::move(plan->step_bit_offsets);
             }
         } else {
             auto bytes = TranslateRustScalar(packed, nullptr, nullptr, &reason);

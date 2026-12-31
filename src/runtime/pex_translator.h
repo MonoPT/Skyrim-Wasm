@@ -56,6 +56,8 @@ struct ResumablePlan {
     std::uint32_t state_ptr{1028};
     std::uint32_t local_count{0};
     std::vector<std::uint64_t> var_raw_types;
+    std::vector<std::uint32_t> step_bit_offsets;
+    bool first_step_suspends{false};
 };
 
 // Decodes OpenPapyrus packed bytecode and compiles a direct scalar Wasm module via Rust.

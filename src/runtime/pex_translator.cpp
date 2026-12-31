@@ -809,10 +809,11 @@ bool EncodeRustHost(const PackedFunctionView &fn, const Instruction &ins,
     return true;
 }
 
-std::optional<std::vector<std::uint8_t>> CompileRustProgram(const PackedFunctionView &fn,
-                                                            bool resumable, NativeCallFilter filter,
-                                                            void *filter_data,
-                                                            std::string *reject_reason) {
+std::optional<std::vector<std::uint8_t>>
+CompileRustProgram(const PackedFunctionView &fn, bool resumable, NativeCallFilter filter,
+                   void *filter_data, std::string *reject_reason,
+                   std::vector<std::uint32_t> *out_step_bit_offsets = nullptr,
+                   bool *out_first_step_suspends = nullptr) {
     auto fail = [&](const char *msg) -> std::optional<std::vector<std::uint8_t>> {
         if (reject_reason != nullptr) {
             *reject_reason = msg;
@@ -850,6 +851,7 @@ std::optional<std::vector<std::uint8_t>> CompileRustProgram(const PackedFunction
     args.reserve(body.size() * 3);
     std::vector<std::uint8_t> text;
     std::vector<std::uint8_t> sync_flags(resumable ? body.size() : 0, 0);
+    bool first_step_suspends = false;
 
     for (std::size_t i = 0; i < body.size(); ++i) {
         const auto &ins = body[i];
@@ -875,6 +877,9 @@ std::optional<std::vector<std::uint8_t>> CompileRustProgram(const PackedFunction
             }
             if (!EncodeRustDispatch(fn, ins, args, text, filter, filter_data, sync_flags[i])) {
                 return fail("unsupported method or property dispatch");
+            }
+            if (i == 0 && (ins.opcode == Opcode::kPropGet || sync_flags[i] == 0)) {
+                first_step_suspends = true;
             }
             steps.push_back({static_cast<std::uint32_t>(ins.opcode),
                              static_cast<std::uint32_t>(arg_start),
@@ -986,14 +991,12 @@ std::optional<std::vector<std::uint8_t>> CompileRustProgram(const PackedFunction
                 if (!resumable && !sync) {
                     return fail("call requires resumable suspension");
                 }
-                if (!is_static && !sync) {
-                    // IVirtualMachine has no DispatchParentCall API; DispatchMethodCall1 on self
-                    // would resolve back to the overriding child method and recurse infinitely.
-                    return fail("non-sync parent call requires VM parent dispatch");
-                }
                 if (resumable) {
                     sync_flags[i] = sync ? 1 : 0;
                 }
+            }
+            if (resumable && i == 0 && sync_flags[i] == 0) {
+                first_step_suspends = true;
             }
         }
 
@@ -1042,6 +1045,16 @@ std::optional<std::vector<std::uint8_t>> CompileRustProgram(const PackedFunction
         throw;
     }
     skyrim_compile_buffer_free_v8(out_buf);
+    if (out_step_bit_offsets != nullptr) {
+        out_step_bit_offsets->clear();
+        out_step_bit_offsets->reserve(body.size());
+        for (const auto &ins : body) {
+            out_step_bit_offsets->push_back(ins.bit_offset);
+        }
+    }
+    if (out_first_step_suspends != nullptr) {
+        *out_first_step_suspends = first_step_suspends;
+    }
     return wasm;
 }
 
@@ -1101,7 +1114,10 @@ std::optional<ResumablePlan> TranslateRustResumable(const PackedFunctionView &fn
                                                     NativeCallFilter native_filter,
                                                     void *native_filter_user_data,
                                                     std::string *reject_reason) {
-    auto wasm = CompileRustProgram(fn, true, native_filter, native_filter_user_data, reject_reason);
+    std::vector<std::uint32_t> step_bit_offsets;
+    bool first_step_suspends = false;
+    auto wasm = CompileRustProgram(fn, true, native_filter, native_filter_user_data, reject_reason,
+                                   &step_bit_offsets, &first_step_suspends);
     if (!wasm) {
         return std::nullopt;
     }
@@ -1109,6 +1125,8 @@ std::optional<ResumablePlan> TranslateRustResumable(const PackedFunctionView &fn
     plan.wasm = std::move(*wasm);
     plan.local_count = static_cast<std::uint32_t>(fn.var_raw_types.size());
     plan.var_raw_types.assign(fn.var_raw_types.begin(), fn.var_raw_types.end());
+    plan.step_bit_offsets = std::move(step_bit_offsets);
+    plan.first_step_suspends = first_step_suspends;
     return plan;
 }
 

@@ -1325,13 +1325,16 @@ bool TestPropertyFilterRouting() {
         }
     }
 
-    // 3. Non-sync CALLPARENT rejected when filter is active; sync CALLPARENT stays eligible.
+    // 3. Non-sync CALLPARENT suspends for OSR (with first_step_suspends=true at ip=0);
+    // sync CALLPARENT stays non-suspending.
     {
         BitWriter bw;
+        const std::uint32_t ip0_bit = bw.position();
         bw.write_opcode(24); // CALLPARENT "OnConfigManagerReady", none
         bw.write_bits(9, 0);
         bw.write_string("OnConfigManagerReady");
         bw.write_none();
+        const std::uint32_t ip1_bit = bw.position();
         bw.write_opcode(26);
         bw.write_none();
 
@@ -1343,12 +1346,17 @@ bool TestPropertyFilterRouting() {
         auto allow_parent = [](void *, const NativeCallQuery &q) -> bool {
             return q.is_parent && q.fn_name == "OnConfigManagerReady";
         };
-        if (!Check(!TranslateRustResumable(view, reject_all, nullptr).has_value(),
-                   "Non-sync CALLPARENT must be rejected when filter rejects it")) {
+        const auto suspend_plan = TranslateRustResumable(view, reject_all, nullptr);
+        if (!Check(suspend_plan.has_value() && suspend_plan->first_step_suspends &&
+                       suspend_plan->step_bit_offsets.size() == 2 &&
+                       suspend_plan->step_bit_offsets[0] == ip0_bit &&
+                       suspend_plan->step_bit_offsets[1] == ip1_bit,
+                   "Non-sync CALLPARENT at ip=0 must record first_step_suspends and bit offsets")) {
             return false;
         }
-        if (!Check(TranslateRustResumable(view, allow_parent, nullptr).has_value(),
-                   "Sync CALLPARENT must remain eligible in resumable mode")) {
+        const auto sync_plan = TranslateRustResumable(view, allow_parent, nullptr);
+        if (!Check(sync_plan.has_value() && !sync_plan->first_step_suspends,
+                   "Sync CALLPARENT must remain non-suspending in resumable mode")) {
             return false;
         }
     }
@@ -1387,6 +1395,175 @@ bool TestPropertyFilterRouting() {
     return true;
 }
 
+bool TestOsrDeoptimizationMetadataAndSnapshot() {
+    // Function with early-return fast path and suspending OSR path that mutates
+    // Int, Float, Bool, String, Object, and Array locals before CALLSTATIC Utility.Wait.
+    // Slots:
+    //   0: param flag (Bool)
+    //   1: param obj  (Object)
+    //   2: param arr  (Int[])
+    //   3: local i    (Int)
+    //   4: local f    (Float)
+    //   5: local s    (String)
+    BitWriter bw;
+    std::vector<std::uint32_t> expected_offsets;
+
+    // ip 0: ASSIGN i(3), 42
+    expected_offsets.push_back(bw.position());
+    bw.write_opcode(13);
+    bw.write_local(3, 3);
+    bw.write_int(42);
+
+    // ip 1: ASSIGN f(4), 3.5f
+    expected_offsets.push_back(bw.position());
+    bw.write_opcode(13);
+    bw.write_local(3, 4);
+    bw.write_float(3.5f);
+
+    // ip 2: STRCAT s(5), "osr-", "ok"
+    expected_offsets.push_back(bw.position());
+    bw.write_opcode(27);
+    bw.write_local(3, 5);
+    bw.write_string("osr-");
+    bw.write_string("ok");
+
+    // ip 3: JMPF flag(0) -> ip 7 (early return when flag == false)
+    expected_offsets.push_back(bw.position());
+    bw.write_opcode(22);
+    bw.write_local(3, 0);
+    const std::uint32_t jmpf_target_pos = bw.position();
+    bw.write_bits(10, 0); // patched below
+
+    // ip 4: IADD i(3), i(3), 8  => i = 50
+    expected_offsets.push_back(bw.position());
+    bw.write_opcode(1);
+    bw.write_local(3, 3);
+    bw.write_local(3, 3);
+    bw.write_int(8);
+
+    // ip 5: CALLSTATIC Utility.Wait(0.1f) -> none (suspending OSR point!)
+    expected_offsets.push_back(bw.position());
+    const std::uint32_t suspend_ip = 5;
+    bw.write_opcode(25);
+    bw.write_bits(9, 1); // 1 arg
+    bw.write_string("Utility");
+    bw.write_string("Wait");
+    bw.write_none();
+    bw.write_float(0.1f);
+
+    // ip 6: RETURN i(3)
+    expected_offsets.push_back(bw.position());
+    bw.write_opcode(26);
+    bw.write_local(3, 3);
+
+    // ip 7: RETURN 99 (fast early-return path)
+    const std::uint32_t fast_ret_bit = bw.position();
+    expected_offsets.push_back(fast_ret_bit);
+    bw.write_opcode(26);
+    bw.write_int(99);
+
+    // Patch JMPF target bit offset (10 bits at jmpf_target_pos).
+    bw.patch_bits(jmpf_target_pos, 10, fast_ret_bit);
+
+    const std::array<std::uint64_t, 6> types{
+        kTypeBool, kTypeObject, kTypeIntArray, kTypeInt, kTypeFloat, kTypeString,
+    };
+    const PackedFunctionView view{
+        bw.position(), 10, 3, 0, bw.data(), 3, types, kTypeInt, "OsrTest",
+    };
+
+    auto reject_all = [](void *, const NativeCallQuery &) -> bool { return false; };
+    const auto plan = TranslateRustResumable(view, reject_all, nullptr);
+    if (!Check(plan.has_value(), "OSR test function must translate")) {
+        return false;
+    }
+    if (!Check(!plan->first_step_suspends, "OSR test function must not mark first_step_suspends")) {
+        return false;
+    }
+    if (!Check(plan->step_bit_offsets == expected_offsets,
+               "OSR step_bit_offsets must match packed bytecode positions 1-to-1")) {
+        return false;
+    }
+
+    const PreparedGuest guest(plan->wasm);
+    bool saw_suspend = false;
+    PreparedGuest::HostCallbacks cb{};
+    cb.user_data = &saw_suspend;
+    cb.suspend_call = [](void *ud, bool, std::int32_t, std::uint32_t, const char *, size_t,
+                         const char *, size_t, const PreparedGuest::NativeArg *, size_t,
+                         PreparedGuest::ScalarKind, std::int32_t) -> bool {
+        *static_cast<bool *>(ud) = true;
+        return true;
+    };
+
+    // 1. Fast path (flag == false): completes synchronously with status=0, return=99, no suspend.
+    {
+        saw_suspend = false;
+        std::vector<std::uint8_t> mem;
+        PreparedGuest::ScalarValue out_ret{};
+        const std::array<PreparedGuest::ScalarValue, 3> args{
+            PreparedGuest::ScalarValue{PreparedGuest::ScalarKind::Bool, 0},
+            PreparedGuest::ScalarValue{PreparedGuest::ScalarKind::Object, 11},
+            PreparedGuest::ScalarValue{PreparedGuest::ScalarKind::Array, 22},
+        };
+        const int32_t st = guest.invokeResumableStep(mem, plan->state_ptr, args, -1, nullptr,
+                                                     PreparedGuest::ScalarKind::Int, out_ret, &cb);
+        if (!Check(st == 0 && !saw_suspend && out_ret.raw_bits == 99,
+                   "OSR early-return fast path must finish synchronously without suspending")) {
+            return false;
+        }
+    }
+
+    // 2. OSR path (flag == true): suspends at ip=5 with exact next_ip and materialized slot values.
+    {
+        saw_suspend = false;
+        std::vector<std::uint8_t> mem;
+        PreparedGuest::ScalarValue out_ret{};
+        const std::array<PreparedGuest::ScalarValue, 3> args{
+            PreparedGuest::ScalarValue{PreparedGuest::ScalarKind::Bool, 1},
+            PreparedGuest::ScalarValue{PreparedGuest::ScalarKind::Object, 11},
+            PreparedGuest::ScalarValue{PreparedGuest::ScalarKind::Array, 22},
+        };
+        const int32_t st = guest.invokeResumableStep(mem, plan->state_ptr, args, -1, nullptr,
+                                                     PreparedGuest::ScalarKind::Int, out_ret, &cb);
+        if (!Check(st == 1 && saw_suspend, "OSR path must suspend cleanly at Utility.Wait")) {
+            return false;
+        }
+        const auto read_u32 = [&](std::size_t off) -> std::uint32_t {
+            std::uint32_t v = 0;
+            std::memcpy(&v, mem.data() + off, sizeof(v));
+            return v;
+        };
+        const std::uint32_t next_ip = read_u32(plan->state_ptr);
+        if (!Check(next_ip == suspend_ip + 1 &&
+                       plan->step_bit_offsets[next_ip - 1] == expected_offsets[suspend_ip],
+                   "OSR next_ip must map to the exact suspending call bit offset")) {
+            return false;
+        }
+        const std::uint32_t slot0_bool = read_u32(plan->state_ptr + 12 + 0 * 4);
+        const std::uint32_t slot1_obj = read_u32(plan->state_ptr + 12 + 1 * 4);
+        const std::uint32_t slot2_arr = read_u32(plan->state_ptr + 12 + 2 * 4);
+        const std::uint32_t slot3_int = read_u32(plan->state_ptr + 12 + 3 * 4);
+        const std::uint32_t slot4_flt_bits = read_u32(plan->state_ptr + 12 + 4 * 4);
+        const std::uint32_t slot5_str = read_u32(plan->state_ptr + 12 + 5 * 4);
+        float slot4_flt = 0.0f;
+        std::memcpy(&slot4_flt, &slot4_flt_bits, sizeof(slot4_flt));
+        const std::size_t str_off = slot5_str >> 16;
+        const std::size_t str_len = slot5_str & 0xFFFFU;
+        const std::string slot5_text(str_off + str_len <= mem.size()
+                                         ? reinterpret_cast<const char *>(mem.data() + str_off)
+                                         : "",
+                                     str_off + str_len <= mem.size() ? str_len : 0);
+        if (!Check(slot0_bool == 1 && slot1_obj == 11 && slot2_arr == 22 && slot3_int == 50 &&
+                       slot4_flt == 3.5f && slot5_text == "osr-ok",
+                   "OSR memory snapshot must preserve all mutated local slot values")) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -1396,7 +1573,7 @@ int main() {
             !TestHostCallbacks() || !TestMixedCallEligibility() || !TestResumableLoop() ||
             !TestConstReturnAndRejections() || !TestPhase1OpcodeParity() ||
             !TestLargePackedFunctions() || !TestFullPackedOpcodeCoverage() ||
-            !TestPropertyFilterRouting()) {
+            !TestPropertyFilterRouting() || !TestOsrDeoptimizationMetadataAndSnapshot()) {
             return 1;
         }
         std::puts("Translator checks passed.");
