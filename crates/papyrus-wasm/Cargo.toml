@@ -1,0 +1,12 @@
+[package]
+name = "papyrus-wasm"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+papyrus-ir = { path = "../papyrus-ir" }
+wasm-encoder = "0.240"
+
+[dev-dependencies]
+wasmparser = "0.240"

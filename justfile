@@ -29,7 +29,7 @@ dist:
 deploy:
     @deploy
 
-# Check formatting, static analysis, build and tests.
+# Check formatting, static analysis, the Rust workspace and native tests.
 check:
     @check
 
@@ -56,6 +56,14 @@ test-compatibility:
 # Compare a captured VM trace with both standalone paths.
 compare-trace file:
     @compare-trace {{ file }}
+
+# Prepare a local Windows Rust probe without deploying or launching Skyrim.
+prepare-rust-probe:
+    @prepare-rust-probe
+
+# Prepare the isolated Windows comparison harness.
+prepare-rust-validation:
+    @prepare-rust-validation
 
 # Compile seven standalone Papyrus fixtures with Caprica.
 compile-papyrus:

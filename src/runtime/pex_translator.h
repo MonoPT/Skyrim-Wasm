@@ -21,6 +21,7 @@ struct PackedFunctionView {
     std::string_view object_name{};
     std::span<const std::uint64_t> member_raw_types{};
     std::span<const std::string_view> var_type_names{};
+    std::span<const std::string_view> member_type_names{};
 };
 
 struct NativeCallQuery {
@@ -31,6 +32,7 @@ struct NativeCallQuery {
     std::string_view class_name{};
     std::uint32_t member_index{0};
     bool receiver_is_self{false};
+    bool receiver_is_local{false};
     std::string_view fn_name{};
 };
 
@@ -46,39 +48,30 @@ struct ConstReturnValue {
     std::uint32_t member_index{0};
 };
 
+// Decodes a trivial single-RETURN constant or member getter directly from OpenPapyrus bytecode.
 std::optional<ConstReturnValue> TryDecodeConstReturn(const PackedFunctionView &fn);
-
-// Translates an eligible scalar OpenPapyrus PackedInstructionStream into a standalone
-// WASM module exporting `run(...)`. Returns std::nullopt if ineligible.
-std::optional<std::vector<std::uint8_t>>
-TranslatePackedFunction(const PackedFunctionView &fn, std::string *reject_reason = nullptr,
-                        NativeCallFilter native_filter = nullptr,
-                        void *native_filter_user_data = nullptr);
-
-struct LatentPlan {
-    std::vector<std::uint8_t> stage1_wasm; // run(params...) -> retained scalar
-    std::vector<std::uint8_t> stage2_wasm; // run(retained scalar) -> return_raw_type
-    std::uint64_t retained_raw_type{3};
-    float wait_seconds{0.0f};
-};
-
-// Lowers a linear scalar function containing one `Utility.Wait(const_float)` call into two
-// resumable WASM stages with one retained scalar local. Returns std::nullopt if ineligible.
-std::optional<LatentPlan> TranslateLatentFunction(const PackedFunctionView &fn,
-                                                  std::string *reject_reason = nullptr);
 
 struct ResumablePlan {
     std::vector<std::uint8_t> wasm; // exports `run(state_ptr: i32) -> i32` (0=done, 1=suspended)
     std::uint32_t state_ptr{1028};
     std::uint32_t local_count{0};
     std::vector<std::uint64_t> var_raw_types;
+    std::vector<std::uint32_t> step_bit_offsets;
+    bool first_step_suspends{false};
 };
 
-// Translates a general function with arbitrary CFG and suspending calls (latent or
-// Papyrus-to-Papyrus) into a resumable WASM state machine.
-std::optional<ResumablePlan> TranslateResumableFunction(const PackedFunctionView &fn,
-                                                        std::string *reject_reason = nullptr,
-                                                        NativeCallFilter native_filter = nullptr,
-                                                        void *native_filter_user_data = nullptr);
+// Decodes OpenPapyrus packed bytecode and compiles a direct scalar Wasm module via Rust.
+// When `native_filter` is provided, calls rejected by the filter cause scalar compilation to
+// return std::nullopt so the caller can compile a resumable state machine instead.
+std::optional<std::vector<std::uint8_t>>
+TranslateRustScalar(const PackedFunctionView &fn, NativeCallFilter native_filter = nullptr,
+                    void *native_filter_user_data = nullptr, std::string *reject_reason = nullptr);
+
+// Decodes OpenPapyrus packed bytecode and compiles a resumable Wasm state machine via Rust.
+// Generic method, parent and static calls suspend unless `native_filter` selects synchronous mode.
+std::optional<ResumablePlan> TranslateRustResumable(const PackedFunctionView &fn,
+                                                    NativeCallFilter native_filter = nullptr,
+                                                    void *native_filter_user_data = nullptr,
+                                                    std::string *reject_reason = nullptr);
 
 } // namespace skyrim_wasm::runtime

@@ -1,0 +1,12 @@
+[package]
+name = "papyrus-pex"
+version.workspace = true
+edition.workspace = true
+publish = false
+license = "GPL-3.0-or-later"
+
+[dependencies]
+papyrus-ir = { path = "../papyrus-ir" }
+
+[dev-dependencies]
+papyrus-wasm = { path = "../papyrus-wasm" }

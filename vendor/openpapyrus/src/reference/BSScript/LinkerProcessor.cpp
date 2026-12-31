@@ -44,7 +44,7 @@ namespace
 		}
 	}
 
-	RE::BSScrapArray<std::uint16_t>* FindFunctionDebugLines(BSScript::UnlinkedTypes::Object& a_object, const BSFixedString& a_stateName, const BSFixedString& a_fnName, const BSScript::UnlinkedTypes::Function* a_function)
+	RE::BSScrapArray<std::uint32_t>* FindFunctionDebugLines(BSScript::UnlinkedTypes::Object& a_object, const BSFixedString& a_stateName, const BSFixedString& a_fnName, const BSScript::UnlinkedTypes::Function* a_function)
 	{
 		if (!static_cast<bool>(a_object.loadDebugInformation)) {
 			return nullptr;
@@ -447,7 +447,7 @@ namespace Source::BSScript
 			char message[0x400];
 			std::snprintf(message, sizeof(message), "Error: Cannot link class \"%s\" without a loader", a_className.c_str());
 
-			errorHandler->PostErrorImpl(message, RE::BSScript::ErrorLogger::Severity::kFatal);
+			errorHandler->PostMessageBySeverity(message, RE::BSScript::ErrorLogger::Severity::kFatal);
 			return false;
 		}
 
@@ -548,6 +548,12 @@ namespace Source::BSScript
 				}
 			}
 			CopyFromLinkedType(objectTypeInfo, linkedType, errorHandler);
+			// `~LinkContext` only gives back the memory of these maps, their entries still hold a reference to every state function
+			for (const auto& [stateName, stateFunctions] : linkedType.stateMap) {
+				if (stateFunctions != nullptr) {
+					std::destroy_at(stateFunctions);
+				}
+			}
 			delete unlinkedObject;
 		}
 	}
@@ -571,7 +577,7 @@ namespace Source::BSScript
 				"Error: Class \"%s\" found more then once in objects derived "
 				"from \"%s\" - circular inheritance isn't allowed.",
 				a_parentClassName.c_str(), a_linkedType.className.c_str());
-			this->errorHandler->PostErrorImpl(message, RE::BSScript::ErrorLogger::Severity::kError);
+			this->errorHandler->PostMessageBySeverity(message, RE::BSScript::ErrorLogger::Severity::kError);
 			return false;
 		}
 
@@ -601,7 +607,7 @@ namespace Source::BSScript
 			snprintf(message, sizeof(message),
 				R"(Error: Unable to link "%s" - the parent of "%s".)",
 				a_parentClassName.c_str(), a_linkedType.className.c_str());
-			this->errorHandler->PostErrorImpl(message, RE::BSScript::ErrorLogger::Severity::kError);
+			this->errorHandler->PostMessageBySeverity(message, RE::BSScript::ErrorLogger::Severity::kError);
 		}
 
 		return parentLinked;
@@ -640,7 +646,7 @@ namespace Source::BSScript
 				char message[0x400];
 				std::snprintf(message, 0x400, R"(Error: Unable to link type of variable "%s" on object "%s")",
 					variableName.c_str(), a_unlinkedObject.className.c_str());
-				errorHandler->PostErrorImpl(message, RE::BSScript::ErrorLogger::Severity::kError);
+				errorHandler->PostMessageBySeverity(message, RE::BSScript::ErrorLogger::Severity::kError);
 				result = false;
 			}
 
@@ -665,7 +671,7 @@ namespace Source::BSScript
 				char message[0x400];
 				std::snprintf(message, 0x400, R"(Error: Unable to convert the initial value for variable "%s" on object "%s")",
 					variableName.c_str(), a_unlinkedObject.className.c_str());
-				errorHandler->PostErrorImpl(message, RE::BSScript::ErrorLogger::Severity::kError);
+				errorHandler->PostMessageBySeverity(message, RE::BSScript::ErrorLogger::Severity::kError);
 				result = false;
 				break;
 			}
@@ -674,7 +680,7 @@ namespace Source::BSScript
 				char message[0x400];
 				std::snprintf(message, 0x400, R"(Error: Initial value for variable "%s" on object "%s" does not match variable's type")",
 					variableName.c_str(), a_unlinkedObject.className.c_str());
-				errorHandler->PostErrorImpl(message, RE::BSScript::ErrorLogger::Severity::kError);
+				errorHandler->PostMessageBySeverity(message, RE::BSScript::ErrorLogger::Severity::kError);
 				result = false;
 				initialValue = RE::BSScript::Variable();
 			}
@@ -892,14 +898,17 @@ namespace Source::BSScript
 				}
 			}
 
-			function->~Function();
+			// The block came from the scrap heap that is stored right in front of it. The map it came from (`memberFunctions` or the state's own map) was emptied above, so `~Object` does not give it back
+			auto* const block = reinterpret_cast<std::byte*>(function) - sizeof(ScrapHeap*);
+			std::destroy_at(function);
+			(*reinterpret_cast<ScrapHeap**>(block))->Deallocate(block);
 		}
 
 		return result;
 	}
 
 	// TODO: Should be part of unlinked function class, not here
-	bool LinkerProcessor::ConvertFunction(UnlinkedTypes::Function* a_this, const BSFixedString& a_fileName, const BSFixedString& a_typeName, const BSFixedString& a_stateName, const BSFixedString& a_fnName, BSTScrapHashMap<BSFixedString, uint32_t>* a_variableSlotMap, UnlinkedTypes::ConvertTypeFunctor* a_functor, BSScrapArray<std::uint16_t>* a_debugLines, ErrorLogger* a_logger, BSTSmartPointer<IFunction>& a_convertedFunction)
+	bool LinkerProcessor::ConvertFunction(UnlinkedTypes::Function* a_this, const BSFixedString& a_fileName, const BSFixedString& a_typeName, const BSFixedString& a_stateName, const BSFixedString& a_fnName, BSTScrapHashMap<BSFixedString, uint32_t>* a_variableSlotMap, UnlinkedTypes::ConvertTypeFunctor* a_functor, BSScrapArray<std::uint32_t>* a_debugLines, ErrorLogger* a_logger, BSTSmartPointer<IFunction>& a_convertedFunction)
 	{
 		a_convertedFunction = nullptr;
 

@@ -21,6 +21,8 @@ $nativeSources = @(
     'tests/skse_loader.cpp'
     'tests/g10_consumer_plugin.cpp'
     'tests/translator.cpp'
+    'tests/rust_bridge.cpp'
+    'tests/rust_runtime.cpp'
 )
 $portableNativeSources = $nativeSources | Where-Object {
     $_ -notin @('src/plugin/skse_entry.cpp', 'tests/skse_loader.cpp', 'tests/g10_consumer_plugin.cpp')
@@ -28,7 +30,10 @@ $portableNativeSources = $nativeSources | Where-Object {
 $nativeHeaders = @(
     'src/runtime/guest_call.h'
     'src/runtime/pex_translator.h'
+    'src/runtime/rust_bridge.h'
+    'src/runtime/rust_runtime.h'
     'src/plugin/openpapyrus_abi.h'
+    'src/plugin/batch_validation.inl'
     'src/plugin/selection.h'
     'src/plugin/skse_abi.h'
     'src/plugin/skyrim_wasm_api.h'
@@ -96,6 +101,7 @@ function Test-Compatibility {
 }
 
 function Test-Project {
+    Invoke-ProjectTool cargo @('test', '--workspace', '--locked')
     Build-Project
     Test-Papyrus
     Test-Wasm
@@ -120,6 +126,7 @@ function Format-Rust([switch]$Check) {
 }
 
 function Test-Formatting {
+    Invoke-ProjectTool cargo @('fmt', '--all', '--check')
     Format-Rust -Check
     Invoke-ProjectTool just @('--unstable', '--fmt', '--check')
     Invoke-ProjectTool git @('diff', '--check')
@@ -128,15 +135,14 @@ function Test-Formatting {
     Invoke-ProjectTool "$bin/ruff" @('check', 'tools', 'tests')
     Invoke-ProjectTool "$bin/clang-format" (@('--dry-run', '--Werror') + $nativeSources + $nativeHeaders)
     Invoke-ProjectTool "$bin/clang-tidy" ($portableNativeSources + @(
-        '--header-filter=(guest_call|pex_translator|selection)\.h$', '--', '-std=c++20', '-Isrc/runtime',
-        '-isystem', ".tools/wasmtime-$platform/include"
+        '--header-filter=(guest_call|pex_translator|rust_bridge|rust_runtime|selection)\.h$', '--', '-std=c++20', '-Isrc/runtime'
     ))
 }
 
 function Show-Environment {
     $missing = @()
 
-    foreach ($tool in @('git', 'just', 'xmake', 'rustfmt', 'uv')) {
+    foreach ($tool in @('git', 'just', 'xmake', 'cargo', 'rustfmt', 'uv')) {
         $path = Get-Command $tool -CommandType Application -ErrorAction SilentlyContinue |
             Select-Object -First 1
 
@@ -170,6 +176,109 @@ function Show-Environment {
     }
 
     Invoke-ProjectTool uv @('--version')
+}
+
+function Prepare-RustProbe {
+    if (!$IsWindows) {
+        throw 'The Rust probe requires Windows x64, MSVC and Caprica.'
+    }
+
+    if (!$env:CAPRICA -or !(Test-Path -LiteralPath $env:CAPRICA -PathType Leaf)) {
+        throw 'Set CAPRICA to the full path of Caprica.exe.'
+    }
+
+    $caprica = (Resolve-Path -LiteralPath $env:CAPRICA).Path
+    $root = Join-Path $PWD "build/rust-probe/$([guid]::NewGuid())"
+    $source = Join-Path $root 'source'
+    $data = Join-Path $root 'Data'
+    $scripts = Join-Path $data 'Scripts'
+    $plugins = Join-Path $data 'SKSE/Plugins'
+    New-Item -ItemType Directory -Path $source, $scripts | Out-Null
+    Copy-Item tests/RustPortProbe.psc, tests/rust-probe/*.psc, docs/research/phase-b/Probe.flg $source
+
+    Push-Location $source
+    try {
+        foreach ($name in @('RustPortProbe', 'RustPortCaller')) {
+            Invoke-ProjectTool $caprica @('-g', 'skyrim', '-f', 'Probe.flg', '--enable-debug-info=0', "$name.psc")
+            Copy-Item -LiteralPath "$name.pex" -Destination $scripts
+        }
+    }
+    finally {
+        Pop-Location
+    }
+
+    Invoke-ProjectTool xmake @('config', '-y', '-m', 'release', '-o', 'build', '--plat=windows', '--arch=x64', '--toolchain=msvc')
+    Invoke-ProjectTool xmake @('build', 'rust-probe-plugin')
+    Invoke-ProjectTool xmake @('install', '-o', $data, 'rust-probe-plugin')
+    Copy-Item tests/rust-probe/Skyrim-Wasm.ini $plugins
+    Invoke-ProjectTool $python @(
+        '-c',
+        "import pathlib, sys, wasmtime; pathlib.Path(sys.argv[1]).write_bytes(wasmtime.wat2wasm(pathlib.Path('tests/fixtures/fixed_return.wat').read_text()))",
+        (Join-Path $plugins 'skyrim-wasm-guest.wasm')
+    )
+
+    foreach ($file in @('Skyrim-Wasm.dll', 'Skyrim-Wasm.ini', 'skyrim-wasm-guest.wasm')) {
+        if (!(Test-Path -LiteralPath (Join-Path $plugins $file) -PathType Leaf)) {
+            throw "Missing probe component $file"
+        }
+    }
+
+    Get-ChildItem -LiteralPath $data -File -Recurse | Get-FileHash -Algorithm SHA256 |
+        Export-Csv -NoTypeInformation -Path (Join-Path $root 'sha256.csv')
+    Write-Host "Prepared local probe at $root. Nothing deployed."
+}
+
+function Prepare-RustValidation {
+    if (!$IsWindows -or !$env:CAPRICA -or !$env:SKYRIM_SCRIPT_SOURCE -or !$env:SR25_QUEST) {
+        throw 'Set CAPRICA, SKYRIM_SCRIPT_SOURCE and SR25_QUEST on Windows.'
+    }
+
+    $questHash = 'FAE9DA43C646A5A5A13C66A135B44B8B85ABD6F20FED7417CED8950830415E55'
+    if ((Get-FileHash -LiteralPath $env:SR25_QUEST).Hash -ne $questHash) {
+        throw 'Expected the original D09 manual quest.'
+    }
+
+    $root = Join-Path $PWD "build/validation/$([guid]::NewGuid())"
+    $source = Join-Path $root 'source'
+    $data = Join-Path $root 'Data'
+    $scripts = Join-Path $data 'Scripts'
+    $plugins = Join-Path $data 'SKSE/Plugins'
+    New-Item -ItemType Directory -Path $source, $scripts | Out-Null
+    Copy-Item tests/validation/BatchHelper.psc, tests/validation/BatchParent.psc $source
+    Copy-Item tests/RustPortProbe.psc, tests/rust-probe/RustPortCaller.psc $source
+    Invoke-ProjectTool $python @('-B', 'tools/validation_cases.py', $source)
+
+    $imports = (Resolve-Path -LiteralPath $env:SKYRIM_SCRIPT_SOURCE).Path
+    $flags = Join-Path $imports 'TESV_Papyrus_Flags.flg'
+    Push-Location $source
+    try {
+        Invoke-ProjectTool $env:CAPRICA @('-g', 'skyrim', '-i', $imports, '-f', $flags, '--enable-debug-info=0', '.')
+        foreach ($script in Get-ChildItem -File -Filter '*.psc') {
+            Copy-Item -LiteralPath "$($script.BaseName).pex" -Destination $scripts
+        }
+    }
+    finally {
+        Pop-Location
+    }
+
+    Copy-Item -LiteralPath $env:SR25_QUEST -Destination "$data/PhaseEBaselineManual.esp"
+    Invoke-ProjectTool xmake @('config', '-y', '-m', 'release', '-o', 'build', '--plat=windows', '--arch=x64', '--toolchain=msvc')
+    Invoke-ProjectTool xmake @('build', 'rust-validation-plugin')
+    Invoke-ProjectTool xmake @('install', '-o', $data, 'rust-validation-plugin')
+    Copy-Item tests/rust-probe/Skyrim-Wasm.ini $plugins
+    Invoke-ProjectTool $python @(
+        '-c',
+        "import pathlib, sys, wasmtime; pathlib.Path(sys.argv[1]).write_bytes(wasmtime.wat2wasm(pathlib.Path('tests/fixtures/fixed_return.wat').read_text()))",
+        (Join-Path $plugins 'skyrim-wasm-guest.wasm')
+    )
+
+    $files = Get-ChildItem -LiteralPath $data -File -Recurse
+    if ($files.Count -ne 11 -or $files.Name -contains 'Debug.pex') {
+        throw 'Unexpected validation kit contents.'
+    }
+
+    $files | Get-FileHash -Algorithm SHA256 | Export-Csv -Path "$root/sha256.csv"
+    Write-Host "Prepared validation kit at $root. Nothing deployed."
 }
 
 function Compile-Fixtures {
@@ -246,7 +355,7 @@ switch ($command) {
             "import pathlib, wasmtime; pathlib.Path('dist/SKSE/Plugins/skyrim-wasm-guest.wasm').write_bytes(wasmtime.wat2wasm(pathlib.Path('tests/fixtures/fixed_return.wat').read_text()))"
         )
 
-        foreach ($required in @('dist/SKSE/Plugins/Skyrim-Wasm.dll', 'dist/SKSE/Plugins/wasmtime.dll', 'dist/SKSE/Plugins/skyrim-wasm-guest.wasm')) {
+        foreach ($required in @('dist/SKSE/Plugins/Skyrim-Wasm.dll', 'dist/SKSE/Plugins/skyrim-wasm-guest.wasm')) {
             if (!(Test-Path -LiteralPath $required -PathType Leaf)) {
                 throw "Expected staged file $required was not created."
             }
@@ -296,6 +405,7 @@ switch ($command) {
         Test-Project
     }
     'fmt' {
+        Invoke-ProjectTool cargo @('fmt', '--all')
         Format-Rust
         Invoke-ProjectTool just @('--unstable', '--fmt')
         Invoke-ProjectTool "$bin/ruff" @('format', 'tools', 'tests')
@@ -314,6 +424,12 @@ switch ($command) {
     'test-compatibility' {
         Build-Project
         Test-Compatibility
+    }
+    'prepare-rust-probe' {
+        Prepare-RustProbe
+    }
+    'prepare-rust-validation' {
+        Prepare-RustValidation
     }
     'compile-papyrus' {
         Compile-Fixtures

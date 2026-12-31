@@ -27,8 +27,9 @@ namespace
 		// cautious than needed by design. Long-term, each function will be thoroughly checked to see
 		// what better, targeted fix could be applied, or removed outright if it is truly safe
 		//
-		// Every entry is in one of three groups, marked inside each class:
+		// Every entry is in one of four groups, marked inside each class:
 		//  - SKSE: read in the SKSE 2.3.1 source, queues its work and returns
+		//  - Mod: read in the source of a third-party plugin, queues its work and returns
 		//  - Verified: found to break scripts that poll for its result, or that run it back-to-back on one object (see the `Compatibility` README)
 		//  - Inferred: found by a shallow scan of every `papyrus::` native in the SE database. AI-scanned and inferred. This doesn't outright confirm a specific function needs to be here
 
@@ -62,6 +63,20 @@ namespace
 				"UnequipItemSlot",
 				"UnequipAll",
 
+				// Verified: SKSE's versions skip an item that is still worn, and the unequip before them is applied later. A back-to-back pair loses the equip
+				"EquipItemEx",
+				"UnequipItemEx",
+				"EquipItemById",
+
+				// Verified: only sets a flag, and the combat ends later in the frame. A `StartCombat` or `SendAssaultAlarm` right after it is lost with it, which is what
+				// `DGIntimidateAliasScript` does
+				"StopCombat",
+
+				// Verified: the kill is queued (task pool). `IsDead` and everything done to the body still see a living actor until then
+				"Kill",
+				"KillSilent",
+				"EndDeferredKill",  // Queues the same kill if a lethal hit was held back since `StartDeferredKill`
+
 				// Inferred: queued as a VM functor
 				"AttachAshPile",
 				"MoveToPackageLocation",
@@ -81,6 +96,10 @@ namespace
 				"UpdateHairColor",       // Queued
 				"SaveGame",              // Request flag, the save happens later in the main loop
 				"LoadGame",              // Request flag, the load happens later in the main loop
+
+				// Verified: only stores the destination on the player, who travels at the start of the next frame. `RPDefault_CarriageSystem` compares the player's
+				// location with the destination right after it, and calls `MoveTo` if they differ
+				"FastTravel",
 
 				// Inferred: queued as a VM functor
 				"AddHavokBallAndSocketConstraint",
@@ -109,6 +128,10 @@ namespace
 				// Verified: starts a menu (container), dialogue (actor), door movement or furniture use, polled with `UI.IsMenuOpen`, `Utility.IsInMenuMode`,
 				// `IsInDialogueWithPlayer` or `GetOpenState`
 				"Activate",
+
+				// Verified: returns the new reference, but its 3D is loaded later (task queue), polled with `Is3DLoaded`. A script that checks a fixed number of times
+				// with no wait used up every try in one frame
+				"PlaceAtMe",
 
 				// Inferred: queued as a VM functor instead of completing in the call. Part of the work can still run inline, and `DisableNoWait` and
 				// `EnableNoWait` queue as well, "NoWait" does not mean synchronous
@@ -143,6 +166,15 @@ namespace
 				// Inferred: changes the marker state inline, queues the HUD notification
 				"AddToMap"
 			} },
+			{ "EffectShader", {
+				// Verified: queues the effect (task pool), while `Stop` only looks at effects that are already playing. A back-to-back pair leaves the effect on
+				// forever, see `MQKillDragonScript` (a dragon's death)
+				"Play"
+			} },
+			{ "VisualEffect", {
+				// Verified: adds its effect the same way as `EffectShader.Play`
+				"Play"
+			} },
 			{ "Scene", {
 				// Verified: scene start is polled with `Scene.IsPlaying`
 				"Start",
@@ -168,7 +200,8 @@ namespace
 				// Inferred: inline state change, and on some paths a story manager pending list insertion
 				"Reset",
 				"SetCurrentStageID",
-				"Start"
+				"Start",
+				"Stop" // Verified: "Buy a Round In Inns" mod breaks without this deferred marked
 			} },
 			{ "Scroll", {
 				// Inferred: queued as a VM functor
@@ -234,7 +267,10 @@ namespace
 			{ "ModEvent", { "Send" } },
 			{ "Form", { "SendModEvent" } },
 			{ "Alias", { "SendModEvent" } },
-			{ "ActiveMagicEffect", { "SendModEvent" } }
+			{ "ActiveMagicEffect", { "SendModEvent" } },
+
+			// Mod (ConsoleUtilSSE): `SetSelectedReference` with a reference only queues a console UI message (`UIMessageQueue::AddMessage`)
+			{ "ConsoleUtil", { "SetSelectedReference" } }
 		};
 
 		return table;
@@ -253,7 +289,8 @@ namespace Engine
 {
 	bool CompatibilityHelper::IsBlockedForUpdateWindow(const IFunction* a_function, const BSTSmartPointer<Stack>& a_stack) const
 	{
-		if (stacksCallingDeferredLogic.empty() && sensitiveObjectsCalled.empty()) {
+		const bool anyWorkerCalls = hasWorkerCalls.load(std::memory_order_acquire);
+		if (stacksCallingDeferredLogic.empty() && sensitiveObjectsCalled.empty() && !anyWorkerCalls) {
 			return false;
 		}
 
@@ -262,6 +299,13 @@ namespace Engine
 			// Tasklet natives are OK from a general concept, but it is not confirmed if any tasklet native could
 			// read a part of game state that a non-tasklet defers in an unexpected way
 			return false;
+		}
+
+		if (anyWorkerCalls) {
+			BSSpinLockGuard guard(workerCallsLock);
+			if (workerStacksCallingDeferredLogic.contains(a_stack.get())) {
+				return true;
+			}
 		}
 
 		if (stacksCallingDeferredLogic.contains(a_stack.get())) {
@@ -298,8 +342,23 @@ namespace Engine
 		}
 	}
 
+	void CompatibilityHelper::NoteWorkerCall(const IFunction* a_function, const BSTSmartPointer<Stack>& a_stack)
+	{
+		if (a_function->GetIsNative() && IsDeferredFunction(a_function)) {
+			BSSpinLockGuard guard(workerCallsLock);
+			workerStacksCallingDeferredLogic.insert(a_stack.get());
+			hasWorkerCalls.store(true, std::memory_order_release);
+		}
+	}
+
 	void CompatibilityHelper::MarkUpdateStart()
 	{
+		if (hasWorkerCalls.load(std::memory_order_acquire)) {
+			BSSpinLockGuard guard(workerCallsLock);
+			workerStacksCallingDeferredLogic.clear();
+			hasWorkerCalls.store(false, std::memory_order_release);
+		}
+
 		stacksCallingDeferredLogic.clear();
 		sensitiveObjectsCalled.clear();
 	}

@@ -29,12 +29,38 @@ from pex import Reader, fixture  # noqa: E402
 from reference import interpret  # noqa: E402
 
 
+def compile_rust_pex(pex_path, function_name):
+    return subprocess.check_output(
+        [
+            "cargo",
+            "run",
+            "--locked",
+            "-q",
+            "-p",
+            "papyrus-pex",
+            "--example",
+            "compile_scalar",
+            "--",
+            str(pex_path),
+            "--function",
+            function_name,
+        ],
+        cwd=ROOT,
+        stderr=subprocess.PIPE,
+        timeout=120,
+    )
+
+
 def inspect_pex(path):
     if path.stat().st_size > 4 * 1024 * 1024:
         raise ValueError("PEX exceeds the 4 MiB inspection limit")
 
     data = path.read_bytes()
-    report = {"scripts": Inspector(data).read(), "translation": {}}
+    report = {
+        "scripts": Inspector(data).read(),
+        "translation": {},
+        "rust_translation": {},
+    }
 
     try:
         _, functions = Reader(data).read()
@@ -50,6 +76,15 @@ def inspect_pex(path):
                 status = "accepted by the experimental translator"
 
             report["translation"][function.name] = status
+
+            try:
+                compile_rust_pex(path, function.name)
+            except subprocess.CalledProcessError:
+                rust_status = "rejected by the Rust compiler"
+            else:
+                rust_status = "accepted by the Rust compiler"
+
+            report["rust_translation"][function.name] = rust_status
 
     print(json.dumps(report, indent=4))
 
@@ -73,7 +108,8 @@ def prepare(data):
         )
 
     OUTPUT.mkdir(parents=True, exist_ok=True)
-    (OUTPUT / "Probe.pex").write_bytes(data)
+    pex_path = OUTPUT / "Probe.pex"
+    pex_path.write_bytes(data)
 
     by_name = {function.name: function for function in functions}
     results = {}
@@ -82,6 +118,8 @@ def prepare(data):
         function = by_name[name]
         binary = lower(function)
         (OUTPUT / f"{name}.wasm").write_bytes(binary)
+        rust_binary = compile_rust_pex(pex_path, name)
+        (OUTPUT / f"{name}.rust.wasm").write_bytes(rust_binary)
 
         rows = []
 
@@ -103,9 +141,13 @@ def prepare(data):
 
 def compare_native(name, cases):
     module = OUTPUT / f"{name}.wasm"
+    rust_module = OUTPUT / f"{name}.rust.wasm"
 
     print(f"Checking {name}", flush=True)
     subprocess.run([EXECUTABLE, module, cases], check=True, timeout=30)
+    if rust_module.exists():
+        print(f"Checking {name} (Rust compiler)", flush=True)
+        subprocess.run([EXECUTABLE, rust_module, cases], check=True, timeout=30)
 
 
 def compare_trace(path, expected, openpapyrus_dll=None):

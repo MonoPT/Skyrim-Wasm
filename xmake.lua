@@ -7,59 +7,70 @@ if is_plat("windows") then
     add_requires("commonlibsse-ng")
 end
 
+target("rust-runtime")
+    set_kind("phony")
+    on_build(function ()
+        os.vrunv("cargo", {"build", "--locked", "--release", "-p", "skyrim-ffi", "--features", "runtime"})
+    end)
+
+local function use_rust_runtime()
+    add_deps("rust-runtime")
+    add_linkdirs("target/release")
+    add_links("skyrim_ffi")
+    before_build(function (target)
+        local lib = is_plat("windows") and "target/release/skyrim_ffi.lib" or "target/release/libskyrim_ffi.a"
+        local out = target:targetfile()
+        if os.isfile(lib) and os.isfile(out) and os.mtime(lib) > os.mtime(out) then
+            os.rm(out)
+        end
+    end)
+    if is_plat("windows") then
+        add_syslinks("ws2_32", "userenv", "bcrypt", "ntdll", "advapi32", "dbghelp", "synchronization")
+    else
+        add_syslinks("dl", "pthread", "m")
+    end
+end
+
 target("replay")
     set_kind("binary")
     set_targetdir("build/bin")
+    use_rust_runtime()
     add_files("tools/replay.cpp", "src/runtime/guest_call.cpp")
     add_includedirs("src/runtime")
-    add_sysincludedirs(".tools/wasmtime-$(plat)/include")
-    add_linkdirs(".tools/wasmtime-$(plat)/lib")
     add_tests("smoke")
-
-    if is_plat("windows") then
-        add_links("wasmtime.dll")
-
-        after_build(function (target)
-            os.cp(".tools/wasmtime-windows/lib/wasmtime.dll", target:targetdir())
-        end)
-    else
-        add_links("wasmtime")
-        add_rpathdirs(path.absolute(".tools/wasmtime-linux/lib"))
-    end
 
 target("windows-replay")
     set_kind("phony")
     set_default(false)
 
     on_build(function ()
-        local sdk = ".tools/wasmtime-windows"
+        os.vrunv("cargo", {
+            "build", "--locked", "--release", "-p", "skyrim-ffi",
+            "--features", "runtime", "--target", "x86_64-pc-windows-gnu"
+        })
         os.mkdir("build/windows")
 
-        os.vrunv("zig", {
+        local args = {
             "c++", "-target", "x86_64-windows-gnu", "-O2", "-std=c++20",
-            "-I" .. sdk .. "/include", "-Isrc/runtime", "tools/replay.cpp",
-            "src/runtime/guest_call.cpp",
-            sdk .. "/lib/wasmtime.dll.lib", "-o", "build/windows/replay.exe"
-        })
-
-        os.cp(sdk .. "/lib/wasmtime.dll", "build/windows")
+            "-Isrc/runtime", "tools/replay.cpp", "src/runtime/guest_call.cpp",
+            "target/x86_64-pc-windows-gnu/release/libskyrim_ffi.a",
+            "-lws2_32", "-luserenv", "-lbcrypt", "-lntdll", "-ladvapi32", "-ldbghelp",
+        }
+        if os.isfile("/usr/x86_64-w64-mingw32/lib/libsynchronization.a") then
+            table.insert(args, "/usr/x86_64-w64-mingw32/lib/libsynchronization.a")
+        end
+        table.insert(args, "-o")
+        table.insert(args, "build/windows/replay.exe")
+        os.vrunv("zig", args)
     end)
 
 target("translator-tests")
+    use_rust_runtime()
     set_kind("binary")
     set_targetdir("build/bin")
     add_files("tests/translator.cpp", "src/runtime/pex_translator.cpp", "src/runtime/guest_call.cpp")
     add_includedirs("src/runtime")
-    add_sysincludedirs(".tools/wasmtime-$(plat)/include")
-    add_linkdirs(".tools/wasmtime-$(plat)/lib")
     add_tests("translator")
-
-    if is_plat("windows") then
-        add_links("wasmtime.dll")
-    else
-        add_links("wasmtime")
-        add_rpathdirs(path.absolute(".tools/wasmtime-linux/lib"))
-    end
 
 target("selection-tests")
     set_kind("binary")
@@ -74,28 +85,34 @@ target("concurrency-tests")
     add_tests("concurrency")
 
 if is_plat("windows") then
-    target("skyrim-wasm-plugin")
+    local function define_plugin(name, output)
+        target(name)
         set_kind("shared")
         set_basename("Skyrim-Wasm")
-        set_targetdir("build/bin")
+        use_rust_runtime()
+        set_targetdir(output)
         set_default(false)
         set_languages("c++23")
         add_defines("SKYRIM_WASM_USE_COMMONLIB", "NOMINMAX")
         add_packages("commonlibsse-ng")
         add_files("src/plugin/skse_entry.cpp", "src/runtime/guest_call.cpp", "src/runtime/pex_translator.cpp")
         add_includedirs("src/runtime")
-        add_sysincludedirs(".tools/wasmtime-windows/include")
-        add_linkdirs(".tools/wasmtime-windows/lib")
-        add_links("wasmtime.dll", "delayimp")
-        add_shflags("/DELAYLOAD:wasmtime.dll", {force = true})
         add_syslinks("kernel32", "bcrypt", "shell32", "ole32")
 
         on_install(function (target)
             local plugins_dir = path.join(target:installdir(), "SKSE", "Plugins")
             os.mkdir(plugins_dir)
             os.cp(target:targetfile(), plugins_dir)
-            os.cp(".tools/wasmtime-windows/lib/wasmtime.dll", plugins_dir)
         end)
+        target_end()
+    end
+
+    define_plugin("skyrim-wasm-plugin", "build/bin")
+    define_plugin("rust-probe-plugin", "build/probe-bin")
+    define_plugin("rust-validation-plugin", "build/validation-bin")
+    target("rust-validation-plugin")
+        add_defines("SKYRIM_BATCH_VALIDATION")
+    target_end()
 end
 
 target("windows-plugin")
@@ -103,17 +120,25 @@ target("windows-plugin")
     set_default(false)
 
     on_build(function ()
-        local sdk = ".tools/wasmtime-windows"
-        os.mkdir("build/windows")
-        os.vrunv("zig", {
-            "c++", "-target", "x86_64-windows-gnu", "-O2", "-std=c++20",
-            "-I" .. sdk .. "/include", "-Isrc/runtime",
-            "-shared", "src/plugin/skse_entry.cpp", "src/runtime/guest_call.cpp",
-            "src/runtime/pex_translator.cpp", sdk .. "/lib/wasmtime.dll.lib",
-            "-lbcrypt", "-lshell32", "-lole32",
-            "-o", "build/windows/Skyrim-Wasm.dll"
+        os.vrunv("cargo", {
+            "build", "--locked", "--release", "-p", "skyrim-ffi",
+            "--features", "runtime", "--target", "x86_64-pc-windows-gnu"
         })
-        os.cp(sdk .. "/lib/wasmtime.dll", "build/windows")
+        os.mkdir("build/windows")
+        local args = {
+            "c++", "-target", "x86_64-windows-gnu", "-O2", "-std=c++20",
+            "-Isrc/runtime", "-shared", "src/plugin/skse_entry.cpp",
+            "src/runtime/guest_call.cpp", "src/runtime/pex_translator.cpp",
+            "target/x86_64-pc-windows-gnu/release/libskyrim_ffi.a",
+            "-lws2_32", "-luserenv", "-lbcrypt", "-lntdll", "-ladvapi32",
+            "-ldbghelp", "-lshell32", "-lole32",
+        }
+        if os.isfile("/usr/x86_64-w64-mingw32/lib/libsynchronization.a") then
+            table.insert(args, "/usr/x86_64-w64-mingw32/lib/libsynchronization.a")
+        end
+        table.insert(args, "-o")
+        table.insert(args, "build/windows/Skyrim-Wasm.dll")
+        os.vrunv("zig", args)
     end)
 
 if is_plat("windows") then
@@ -145,3 +170,17 @@ target("windows-loader-test")
             "tests/skse_loader.cpp", "-o", "build/windows/skse-loader-test.exe"
         })
     end)
+
+target("rust-bridge-tests")
+    set_kind("binary")
+    set_targetdir("build/bin")
+    use_rust_runtime()
+    add_files("tests/rust_bridge.cpp", "src/runtime/pex_translator.cpp", "src/runtime/guest_call.cpp")
+    add_tests("rust-bridge")
+
+target("rust-runtime-tests")
+    set_kind("binary")
+    set_targetdir("build/bin")
+    use_rust_runtime()
+    add_files("tests/rust_runtime.cpp")
+    add_tests("rust-runtime")

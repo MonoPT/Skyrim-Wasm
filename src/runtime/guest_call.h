@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -17,7 +18,7 @@ class GuestCall {
     GuestCall(const GuestCall &) = delete;
     GuestCall &operator=(const GuestCall &) = delete;
 
-    // Calls run in the same instance and throw on Wasmtime errors, traps or non-i32 results.
+    // Calls run in the same instance and throws on Wasmtime errors, traps or non-i32 results.
     int32_t invoke(int32_t input);
 
   private:
@@ -34,7 +35,15 @@ class PreparedGuest {
     PreparedGuest(const PreparedGuest &) = delete;
     PreparedGuest &operator=(const PreparedGuest &) = delete;
 
-    enum class ScalarKind { Int, Float, Bool, None, String, Object, Array };
+    enum class ScalarKind : uint32_t {
+        Int = 0,
+        Float = 1,
+        Bool = 2,
+        None = 3,
+        String = 4,
+        Object = 5,
+        Array = 6
+    };
 
     struct ScalarValue {
         ScalarKind kind{ScalarKind::Int};
@@ -59,6 +68,8 @@ class PreparedGuest {
         size_t str_len{0};
     };
 
+    static_assert(sizeof(NativeArg) == 24);
+
     struct TimedResult {
         int32_t value{};
         uint64_t store_ns{};
@@ -71,6 +82,7 @@ class PreparedGuest {
         uint64_t exec_ns{};
     };
 
+    // Layout matches `wasm_runtime::host::RawHostCallbacks` across the C ABI boundary.
     struct HostCallbacks {
         void *user_data{nullptr};
         // Returns true on success and writes out_value; false traps the guest.
@@ -123,12 +135,12 @@ class PreparedGuest {
         bool (*start_quest)(void *user_data, uint32_t form_id, bool *out_started){nullptr};
         // Generic synchronous native static/method call fallback.
         bool (*call_native_static)(void *user_data, const char *class_name, size_t class_len,
-                                   const char *fn_name, size_t fn_len,
-                                   std::span<const NativeArg> args, ScalarKind ret_kind,
+                                   const char *fn_name, size_t fn_len, const NativeArg *args_ptr,
+                                   size_t args_len, ScalarKind ret_kind,
                                    uint32_t *out_raw_bits){nullptr};
         bool (*call_native_method)(void *user_data, int32_t receiver_kind, uint32_t member_index,
-                                   const char *fn_name, size_t fn_len,
-                                   std::span<const NativeArg> args, ScalarKind ret_kind,
+                                   const char *fn_name, size_t fn_len, const NativeArg *args_ptr,
+                                   size_t args_len, ScalarKind ret_kind,
                                    uint32_t *out_raw_bits){nullptr};
         // Optional Papyrus array helpers (handle > 0 = local array, < 0 = -member_index).
         bool (*array_create)(void *user_data, uint32_t elem_raw_type, int32_t length,
@@ -167,19 +179,24 @@ class PreparedGuest {
                          ScalarKind val_kind, uint32_t raw_bits, const char *str_ptr,
                          size_t str_len){nullptr};
         bool (*call_native_static_str)(void *user_data, const char *class_ptr, size_t class_len,
-                                       const char *fn_ptr, size_t fn_len,
-                                       std::span<const NativeArg> args, char *out_buf,
-                                       size_t out_cap, size_t *out_len){nullptr};
+                                       const char *fn_ptr, size_t fn_len, const NativeArg *args_ptr,
+                                       size_t args_len, char *out_buf, size_t out_cap,
+                                       size_t *out_len){nullptr};
         bool (*call_native_method_str)(void *user_data, int32_t receiver_kind,
                                        uint32_t member_index, const char *fn_ptr, size_t fn_len,
-                                       std::span<const NativeArg> args, char *out_buf,
+                                       const NativeArg *args_ptr, size_t args_len, char *out_buf,
                                        size_t out_cap, size_t *out_len){nullptr};
         // Records a suspending call (latent native or Papyrus-to-Papyrus) before guest returns 1.
         bool (*suspend_call)(void *user_data, bool is_static, int32_t receiver_kind,
                              uint32_t member_or_obj, const char *class_ptr, size_t class_len,
-                             const char *fn_ptr, size_t fn_len, std::span<const NativeArg> args,
-                             ScalarKind ret_kind, int32_t dst_local){nullptr};
+                             const char *fn_ptr, size_t fn_len, const NativeArg *args_ptr,
+                             size_t args_len, ScalarKind ret_kind, int32_t dst_local){nullptr};
+        // Element-wise Papyrus array equality (null array equals empty array).
+        bool (*array_eq)(void *user_data, int32_t lhs_handle, int32_t rhs_handle,
+                         bool *out_equal){nullptr};
     };
+
+    static_assert(sizeof(HostCallbacks) == 46 * sizeof(void *));
 
     // Thread-safe for concurrent callers: each call owns an isolated store and instance.
     int32_t invoke(int32_t input) const;

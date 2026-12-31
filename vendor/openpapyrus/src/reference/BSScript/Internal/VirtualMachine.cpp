@@ -31,7 +31,13 @@ namespace
 			if (!a_shouldErase(a_array[cur])) {
 				++cur;
 			} else {
-				a_array.erase(&a_array[cur]);  // the smart pointer releases the array's reference (original: decrement + free on zero)
+				// Move the last entry into the gap like the original, so an erase does not shift the whole list
+				auto dead = std::move(a_array[cur]);
+				if (cur + 1 < a_array.size()) {
+					a_array[cur] = std::move(a_array[a_array.size() - 1]);
+				}
+				a_array.pop_back();
+				dead = nullptr;  // releases the array's reference (original: decrement + free on zero)
 				empty = a_array.empty();
 				if (!empty && a_cursor >= a_array.size()) {
 					a_cursor = a_array.size() - 1;
@@ -439,7 +445,7 @@ namespace Source::BSScript::Internal
 	{
 		char message[0x400];
 		FormatMessage(a_message, a_severity, message, sizeof(message));  // sub_141241020
-		errorLogger->PostErrorImpl(message, a_severity);
+		errorLogger->PostMessageBySeverity(message, a_severity);
 	}
 
 	void VirtualMachine::Update(float a_budget)
@@ -466,7 +472,7 @@ namespace Source::BSScript::Internal
 
 			if (!freezeQuery->GetIsFrozen()) {
 				if (isFreezingOrFrozen) {
-					errorLogger->PostErrorImpl("VM is thawing...", Severity::kInfo);
+					errorLogger->PostMessageBySeverity("VM is thawing...", Severity::kInfo);
 
 					BSSpinLockGuard runningStacksGuard(runningStacksLock);
 					for (const auto& [stackID, stack] : allRunningStacks) {
@@ -517,7 +523,7 @@ namespace Source::BSScript::Internal
 
 				shouldSendStatsEvent = true;
 			} else if (!isFreezingOrFrozen) {
-				errorLogger->PostErrorImpl("VM is freezing...", Severity::kInfo);
+				errorLogger->PostMessageBySeverity("VM is freezing...", Severity::kInfo);
 				BSSpinLockGuard runningStacksGuard(runningStacksLock);
 
 				for (const auto& [stackID, stack] : allRunningStacks) {
@@ -526,7 +532,7 @@ namespace Source::BSScript::Internal
 
 				freezeState = FreezeState::kFreezing;
 			} else if (AllStacksFrozen() && freezeState != FreezeState::kFrozen) {
-				errorLogger->PostErrorImpl("VM is frozen", Severity::kInfo);
+				errorLogger->PostMessageBySeverity("VM is frozen", Severity::kInfo);
 				freezeState = FreezeState::kFrozen;
 			}
 		}
@@ -830,7 +836,7 @@ namespace Source::BSScript::Internal
 		BSTSmartPointer<IFunction> outFunc = nullptr;
 
 		if (!stateName.empty()) {
-			bool found = typeInfo->LookupMemberFunction(stateName, functionName, outFunc, false);
+			bool found = typeInfo->LookupDeclaredMemberFunction(stateName, functionName, outFunc, false);
 
 			if (found && outFunc != nullptr) {
 				outFunc->SetCallableFromTasklets(a_callable);
@@ -839,14 +845,14 @@ namespace Source::BSScript::Internal
 
 			FormatAndPostErrorNoStack(errorLogger, Severity::kError, "Function %s in state %s on type %s does not exist. Function will not be flagged as callable from tasklets.", functionName.c_str(), stateName.c_str(), className.c_str());
 		} else {
-			bool found = typeInfo->LookupStaticFunction(functionName, outFunc, false);
+			bool found = typeInfo->LookupDeclaredStaticFunction(functionName, outFunc, false);
 
 			if (found && outFunc != nullptr) {
 				outFunc->SetCallableFromTasklets(a_callable);
 				return;
 			}
 
-			found = typeInfo->LookupMemberFunction(stateName, functionName, outFunc, false);
+			found = typeInfo->LookupDeclaredMemberFunction(stateName, functionName, outFunc, false);
 
 			if (found && outFunc != nullptr) {
 				outFunc->SetCallableFromTasklets(a_callable);
@@ -1194,7 +1200,7 @@ namespace Source::BSScript::Internal
 
 		// NOTE: Skyrim does not check the lookup result or method not being nullptr.
 		// This seems like a real oversight/bug, but keeping as-is to match Skyrim
-		type->LookupStaticFunction(a_fnName, method, true);
+		type->LookupDeclaredStaticFunction(a_fnName, method, true);
 		if (method->GetIsEmpty()) {
 			// Method is empty/stub, call with None result
 			if (a_result != nullptr) {
@@ -2276,7 +2282,7 @@ namespace Source::BSScript::Internal
 			}
 		case IFuncCallQuery::CallType::kStatic:
 			{
-				objectTypeInfo->LookupStaticFunction(fnName, function, true);
+				objectTypeInfo->LookupDeclaredStaticFunction(fnName, function, true);
 
 				if (function == nullptr) {
 					FormatAndPostError(errorLogger, a_stack, Severity::kError, "Static function %s not found on object %s. Aborting call and returning None", fnName.c_str(), objectTypeInfo->GetName());
@@ -3016,7 +3022,7 @@ namespace Source::BSScript::Internal
 
 		auto* currentObjectType = a_objectType.get();
 		while (currentObjectType != nullptr) {
-			currentObjectType->LookupMemberFunction(a_stateName, a_fnName, a_outFunc, true);
+			currentObjectType->LookupDeclaredMemberFunction(a_stateName, a_fnName, a_outFunc, true);
 			if (a_outFunc != nullptr) {
 				a_outType = BSTSmartPointer(currentObjectType);
 				return true;

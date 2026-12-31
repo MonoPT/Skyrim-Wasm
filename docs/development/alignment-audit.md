@@ -74,3 +74,16 @@ These results cover Steam Skyrim 1.6.1170, SKSE 2.2.6 and OpenPapyrus AE 1.1.0. 
 2. Restore the Linux build and share fixtures across translators.
 3. Extend CI, reconcile the status documents and document the Rust guest installation and WIT mapping.
 4. Keep G10 and G11 open until each has its own recorded evidence.
+
+## Resolution status (2026-12-30 on `rust-port`)
+
+| Audit item | Status | Evidence |
+| --- | --- | --- |
+| 1. Integer comparisons at signed boundaries | **Resolved** | `papyrus-wasm` (`program.rs`) compares the 32-bit wrapping difference (`i32.sub; i32.const 0; i32.{lt,le,gt,ge}_s`), verified in `opcode_conformance.rs`, `host_execution.rs`, and `tests/translator.cpp`. |
+| 2. Guest initialization vs. selection rules | **Resolved** | `skse_entry.cpp` loads selection policy independently of optional guest files and enforces fail-safe fallback. |
+| 3. Linux cross-build omits plugin dependencies | **Resolved** | `xmake.lua` `windows-plugin` and `windows-replay` link `libskyrim_ffi.a` and Windows system libraries; `.github/workflows/standalone.yml` installs `gcc-mingw-w64-x86-64` and `skse_entry.cpp` guards CommonLib logging. |
+| 4. Compatibility checks exercise different translators | **Resolved** | `tools/lab.py` (`prepare`, `compare`, `compare_trace`, `inspect-pex`) now compiles and replays `Probe.pex` through both the Phase B reference compiler and the production Rust compiler (`papyrus-pex` + `papyrus-wasm`), verified across all 2,326 cases in `tests/test_lab.py`. |
+| 5. CI leaves several paths unchecked | **Partially resolved** | `.github/workflows/standalone.yml` runs Linux + Windows `just check`, Rust guest build, Linux `just cross`, Windows `just dist`, and `skse-loader-test`. WIT contract validation remains tracked under `SR06`. |
+| 6. Rust example instructions | **Deferred** | Tracked with `SR06` guest SDK work. |
+| 7. WIT target interface mapping | **Deferred** | Tracked in `.agents/tasks/pending/SR06-sdk.md`. |
+| 8. Status documents vs. recorded validation | **Resolved** | `README.md`, `docs/compatibility/opcodes.md`, `docs/proposals/rust-parity-and-performance.md`, and `.agents/tasks/` reconciled; `G11` (SE 1.5.97 / 1.7.104) remains explicitly blocked in `.agents/tasks/blocked/G11-commonlib-multi-runtime.md`. |

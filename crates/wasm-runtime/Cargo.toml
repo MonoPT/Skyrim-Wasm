@@ -1,0 +1,15 @@
+[package]
+name = "wasm-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.95"
+publish = false
+
+[dependencies]
+wasmtime = { version = "=48.0.11", default-features = false, features = ["cranelift", "pooling-allocator", "runtime", "std"] }
+wasmparser = { version = "0.254", default-features = false, features = ["std"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+papyrus-ir = { path = "../papyrus-ir" }
+papyrus-wasm = { path = "../papyrus-wasm" }

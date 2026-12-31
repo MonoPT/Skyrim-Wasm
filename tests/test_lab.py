@@ -340,3 +340,13 @@ class ReplayTests(unittest.TestCase):
 
                 with self.assertRaises(ValueError):
                     lab.compare_trace(path, expected)
+
+    def test_prepare_and_compare_include_rust_compiler(self):
+        with patch.object(lab, "OUTPUT", self.folder):
+            expected = lab.prepare(lab.fixture())
+            for name in ("Sum", "Affine"):
+                rust_wasm = self.folder / f"{name}.rust.wasm"
+                self.assertTrue(rust_wasm.is_file())
+                self.assertGreater(rust_wasm.stat().st_size, 0)
+                lab.compare_native(name, self.folder / f"{name}.txt")
+            self.assertEqual(expected[("Sum", 10)], 45)

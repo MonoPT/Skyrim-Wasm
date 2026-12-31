@@ -1,0 +1,16 @@
+[package]
+name = "skyrim-ffi"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+papyrus-ir = { path = "../papyrus-ir" }
+papyrus-wasm = { path = "../papyrus-wasm" }
+wasm-runtime = { path = "../wasm-runtime", optional = true }
+
+[features]
+runtime = ["dep:wasm-runtime"]
